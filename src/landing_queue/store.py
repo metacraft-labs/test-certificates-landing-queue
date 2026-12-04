@@ -39,6 +39,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from landing_queue import gitcmd
+from landing_queue.processes import process_exists
 from landing_queue.refnames import is_branch_name
 
 #: How many times a write is retried after losing the race to another writer.
@@ -118,6 +119,24 @@ class RecordStore:
         self.checkout = checkout
         self.branch = branch
         self.remote = remote
+
+    def prune_private_refs(self) -> int:
+        """Delete private refs left by processes that no longer exist here.
+
+        :meth:`snapshot` deletes its ref when it ends, but a process killed
+        outright (SIGKILL, the OOM killer) cannot. Each ref is named after
+        its process id, so a ref whose process is gone, or whose name holds
+        no process id, is a leftover. Returns how many were deleted.
+        """
+        listed = gitcmd.git(self.checkout, "for-each-ref", "--format=%(refname)", _PRIVATE_REFS)
+        pruned = 0
+        for ref in listed.splitlines():
+            owner = ref.removeprefix(_PRIVATE_REFS).split("-", 1)[0]
+            if owner.isdigit() and process_exists(int(owner)):
+                continue
+            gitcmd.run(self.checkout, "update-ref", "-d", ref)
+            pruned += 1
+        return pruned
 
     @contextmanager
     def snapshot(self) -> Iterator[Snapshot]:
