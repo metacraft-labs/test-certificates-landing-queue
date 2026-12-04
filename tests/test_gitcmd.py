@@ -20,13 +20,23 @@ class GitEnvTest(unittest.TestCase):
         pin_git_environment()
 
     def test_ssh_never_prompts_by_default(self) -> None:
-        os.environ.pop("GIT_SSH_COMMAND", None)
+        for name in ("GIT_SSH_COMMAND", "GIT_SSH"):
+            saved = os.environ.pop(name, None)
+            if saved is not None:
+                self.addCleanup(os.environ.__setitem__, name, saved)
         self.assertEqual(gitcmd.git_env()["GIT_SSH_COMMAND"], "ssh -o BatchMode=yes")
 
     def test_a_callers_ssh_command_is_kept(self) -> None:
         os.environ["GIT_SSH_COMMAND"] = "ssh -i key"
         self.addCleanup(os.environ.pop, "GIT_SSH_COMMAND", None)
         self.assertEqual(gitcmd.git_env()["GIT_SSH_COMMAND"], "ssh -i key")
+
+    def test_no_askpass_dialog(self) -> None:
+        os.environ["SSH_ASKPASS"] = "some-dialog"
+        self.addCleanup(os.environ.pop, "SSH_ASKPASS", None)
+        env = gitcmd.git_env()
+        self.assertEqual(env["GIT_ASKPASS"], "false")
+        self.assertEqual(env["SSH_ASKPASS_REQUIRE"], "never")
 
     def test_object_store_redirections_are_dropped(self) -> None:
         for name in ("GIT_REPLACE_REF_BASE", "GIT_NO_REPLACE_OBJECTS", "GIT_GRAFT_FILE",

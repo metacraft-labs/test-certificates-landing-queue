@@ -216,11 +216,11 @@ def _require_idle(pin: SiblingPin, checkout: Path) -> None:
     # Tracked changes and untracked files that are not ignored both make
     # the gate build something other than the pinned tree. Ignored files
     # (build output) may stay.
-    changes = gitcmd.git(checkout, "status", "--porcelain", "--untracked-files=all")
+    changes = gitcmd.git(checkout, "status", "--porcelain", "--untracked-files=normal")
     if changes:
-        kind = "tracked changes" if any(not line.startswith("??") for line in changes.splitlines()) else "untracked files"
         raise SiblingError(
-            f"{pin.path}: has {kind}, so it was not moved to {pin.commit[:12]}:\n{changes}"
+            f"{pin.path}: has {_describe_changes(changes)}, so it was not moved to "
+            f"{pin.commit[:12]}:\n{_capped(changes)}"
         )
     # Files flagged skip-worktree ("S") or assume-unchanged (lower case) hide
     # their changes from `git status`; see git-ls-files(1), option -v. A
@@ -244,6 +244,23 @@ def _require_idle(pin: SiblingPin, checkout: Path) -> None:
         # --git-path prints a path relative to the checkout, not to us.
         if (checkout / gitcmd.git(checkout, "rev-parse", "--git-path", marker)).exists():
             raise SiblingError(f"{pin.path}: has an operation in progress ({marker})")
+
+
+def _describe_changes(porcelain: str) -> str:
+    lines = porcelain.splitlines()
+    untracked = any(line.startswith("??") for line in lines)
+    tracked = any(not line.startswith("??") for line in lines)
+    if tracked and untracked:
+        return "tracked changes and untracked files"
+    return "tracked changes" if tracked else "untracked files"
+
+
+def _capped(text: str, limit: int = 20) -> str:
+    """At most ``limit`` lines of a listing, then a count of the rest."""
+    lines = text.splitlines()
+    if len(lines) <= limit:
+        return text
+    return "\n".join(lines[:limit] + [f"... and {len(lines) - limit} more"])
 
 
 def _ensure_commit(pin: SiblingPin, checkout: Path, timeout: float) -> None:
@@ -304,7 +321,9 @@ def _restore_one(checkout: Path, original: _Position) -> str | None:
     # A checkout whose own move failed before touching anything is already
     # where it was; restoring it would only meet the same fault. A status
     # that cannot be read is not "clean": fall through to the restore.
-    clean = gitcmd.try_git(checkout, "status", "--porcelain", "--untracked-files=no") == ""
+    # Untracked files count: the checkout had none that were not ignored
+    # before it moved, so any now are the failed move's leftovers.
+    clean = gitcmd.try_git(checkout, "status", "--porcelain", "--untracked-files=normal") == ""
     if clean and _current_position(checkout) == original:
         return None
     done = gitcmd.run(checkout, "checkout", "--quiet", "--detach", original.commit)
@@ -313,12 +332,12 @@ def _restore_one(checkout: Path, original: _Position) -> str | None:
             return f"{checkout}: {original.ref} no longer points at {original.commit[:12]}"
         done = gitcmd.run(checkout, "symbolic-ref", "HEAD", original.ref)
     now = _current_position(checkout)
-    dirty = gitcmd.try_git(checkout, "status", "--porcelain", "--untracked-files=no")
+    dirty = gitcmd.try_git(checkout, "status", "--porcelain", "--untracked-files=normal")
     if done.returncode != 0 or now != original or dirty != "":
         return (
             f"{checkout}: wanted {original.ref or 'detached'} at {original.commit[:12]}, "
             f"is {now.ref or 'detached'} at {now.commit[:12]}"
-            + ("" if dirty == "" else " with changes, or an unreadable status")
+            + ("" if dirty == "" else f" with changes, or an unreadable status: {_capped(dirty or '')}")
             + (f": {gitcmd.text(done.stderr)}" if done.returncode != 0 else "")
         )
     return None

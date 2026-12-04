@@ -82,6 +82,12 @@ def git_env(cwd: Path | None = None) -> dict[str, str]:
         if not key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
     }
     env["GIT_TERMINAL_PROMPT"] = "0"
+    # GIT_TERMINAL_PROMPT does not stop askpass helpers (GIT_ASKPASS,
+    # core.askPass, SSH_ASKPASS), which can open a dialog and wait. An
+    # environment GIT_ASKPASS outranks core.askPass; one that always fails
+    # means "no credentials" at once.
+    env["GIT_ASKPASS"] = "false"
+    env["SSH_ASKPASS_REQUIRE"] = "never"
     if "GIT_SSH_COMMAND" not in env and "GIT_SSH" not in env:
         configured = _configured_ssh_command(cwd, env) if cwd is not None else None
         env["GIT_SSH_COMMAND"] = f"{configured or 'ssh'} -o BatchMode=yes"
@@ -133,18 +139,40 @@ def run_command(
     try:
         stdout, stderr = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        # A grandchild that left the group could still hold the pipes;
-        # never wait on it for long.
-        try:
-            process.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass
+        leader_exited = process.poll() is not None
+        _stop_group(process)
+        if leader_exited:
+            raise CommandTimeout(
+                f"{argv[0]} exited, but a process it started kept its output open "
+                f"for longer than {timeout:g} s"
+            ) from None
         raise CommandTimeout(f"{argv[0]} ran longer than {timeout:g} s") from None
+    except BaseException:
+        # An interrupt must not leave the group running: it is in its own
+        # session, so it never sees the terminal's Ctrl-C.
+        _stop_group(process)
+        raise
     return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+
+
+def _stop_group(process: subprocess.Popen[bytes]) -> None:
+    """Stop a command's process group: SIGTERM, a short grace, then SIGKILL.
+
+    git removes its lock files (``index.lock``) when it gets SIGTERM, so
+    the grace keeps a timed-out checkout from wedging the repository.
+    """
+    for sig, grace in ((signal.SIGTERM, 2.0), (signal.SIGKILL, 5.0)):
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            return
+        try:
+            # A grandchild that left the group could still hold the pipes;
+            # never wait on it for long.
+            process.communicate(timeout=grace)
+            return
+        except subprocess.TimeoutExpired:
+            continue
 
 
 def run(cwd: Path, *args: str, timeout: float = DEFAULT_TIMEOUT) -> subprocess.CompletedProcess[bytes]:

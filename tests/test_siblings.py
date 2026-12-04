@@ -196,6 +196,25 @@ class MoveSiblingsTest(unittest.TestCase):
         self.assertIn("scratch.rs", str(caught.exception))
         self.assertEqual(self.head(), self.first)
 
+    def test_both_kinds_of_change_are_named_and_the_listing_capped(self) -> None:
+        (self.sibling / "README").write_text("edited\n")
+        for index in range(30):
+            (self.sibling / f"stray{index:02}").write_text("x\n")
+        with self.assertRaises(SiblingError) as caught:
+            move_siblings([SiblingPin("libs/lib", self.first)], self.workspace)
+        message = str(caught.exception)
+        self.assertIn("tracked changes and untracked files", message)
+        self.assertIn("... and 11 more", message)
+
+    def test_an_untracked_directory_is_listed_once(self) -> None:
+        (self.sibling / "node_modules" / "deep").mkdir(parents=True)
+        for index in range(50):
+            (self.sibling / "node_modules" / "deep" / f"m{index}").write_text("x\n")
+        with self.assertRaises(SiblingError) as caught:
+            move_siblings([SiblingPin("libs/lib", self.first)], self.workspace)
+        self.assertIn("?? node_modules/", str(caught.exception))
+        self.assertNotIn("m49", str(caught.exception))
+
     def test_ignored_files_do_not_block(self) -> None:
         second = self.scratch.commit_on_origin("lib", "f", "2\n")
         (Path(git(self.sibling, "rev-parse", "--absolute-git-dir")) / "info" / "exclude").write_text("/build/\n")
