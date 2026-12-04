@@ -39,6 +39,35 @@ class GitEnvTest(unittest.TestCase):
             self.assertNotIn(name, env)
 
 
+class SshChoiceTest(unittest.TestCase):
+    """Batch mode is added without overriding how the host reaches origin."""
+
+    def setUp(self) -> None:
+        pin_git_environment()
+        for name in ("GIT_SSH_COMMAND", "GIT_SSH"):
+            saved = os.environ.pop(name, None)
+            if saved is not None:
+                self.addCleanup(os.environ.__setitem__, name, saved)
+        self.scratch = Scratch()
+        self.addCleanup(self.scratch.close)
+        self.scratch.origin("lib")
+        self.clone = self.scratch.clone("lib", self.scratch.root / "clone")
+
+    def test_a_configured_ssh_command_is_kept_and_made_batch(self) -> None:
+        git(self.clone, "config", "core.sshCommand", "ssh -i /keys/deploy")
+        self.assertEqual(
+            gitcmd.git_env(self.clone)["GIT_SSH_COMMAND"], "ssh -i /keys/deploy -o BatchMode=yes"
+        )
+
+    def test_git_ssh_is_left_alone(self) -> None:
+        os.environ["GIT_SSH"] = "/usr/local/bin/ssh-wrapper"
+        self.addCleanup(os.environ.pop, "GIT_SSH", None)
+        self.assertNotIn("GIT_SSH_COMMAND", gitcmd.git_env(self.clone))
+
+    def test_without_configuration_plain_ssh_in_batch_mode(self) -> None:
+        self.assertEqual(gitcmd.git_env(self.clone)["GIT_SSH_COMMAND"], "ssh -o BatchMode=yes")
+
+
 class TimeoutTest(unittest.TestCase):
     def setUp(self) -> None:
         pin_git_environment()

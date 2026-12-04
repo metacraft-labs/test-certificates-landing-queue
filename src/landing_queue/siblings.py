@@ -290,26 +290,35 @@ def _restore(moved: list[tuple[Path, _Position]]) -> list[str]:
     """
     failures = []
     for checkout, original in reversed(moved):
-        # A checkout whose own move failed before touching anything is
-        # already where it was; restoring it would only meet the same fault.
-        if _current_position(checkout) == original and not gitcmd.try_git(
-            checkout, "status", "--porcelain", "--untracked-files=no"
-        ):
-            continue
-        done = gitcmd.run(checkout, "checkout", "--quiet", "--detach", original.commit)
-        if done.returncode == 0 and original.ref is not None:
-            if gitcmd.try_git(checkout, "rev-parse", "--verify", "--quiet", original.ref) == original.commit:
-                done = gitcmd.run(checkout, "symbolic-ref", "HEAD", original.ref)
-            else:
-                failures.append(f"{checkout}: {original.ref} no longer points at {original.commit[:12]}")
-                continue
-        now = _current_position(checkout)
-        dirty = gitcmd.try_git(checkout, "status", "--porcelain", "--untracked-files=no")
-        if done.returncode != 0 or now != original or dirty:
-            failures.append(
-                f"{checkout}: wanted {original.ref or 'detached'} at {original.commit[:12]}, "
-                f"is {now.ref or 'detached'} at {now.commit[:12]}"
-                + (" with changes" if dirty else "")
-                + (f": {gitcmd.text(done.stderr)}" if done.returncode != 0 else "")
-            )
+        try:
+            failure = _restore_one(checkout, original)
+        except gitcmd.GitError as error:
+            failure = f"{checkout}: {error}"
+        if failure:
+            failures.append(failure)
     return failures
+
+
+def _restore_one(checkout: Path, original: _Position) -> str | None:
+    """Restore one checkout; return what is wrong afterwards, or None."""
+    # A checkout whose own move failed before touching anything is already
+    # where it was; restoring it would only meet the same fault. A status
+    # that cannot be read is not "clean": fall through to the restore.
+    clean = gitcmd.try_git(checkout, "status", "--porcelain", "--untracked-files=no") == ""
+    if clean and _current_position(checkout) == original:
+        return None
+    done = gitcmd.run(checkout, "checkout", "--quiet", "--detach", original.commit)
+    if done.returncode == 0 and original.ref is not None:
+        if gitcmd.try_git(checkout, "rev-parse", "--verify", "--quiet", original.ref) != original.commit:
+            return f"{checkout}: {original.ref} no longer points at {original.commit[:12]}"
+        done = gitcmd.run(checkout, "symbolic-ref", "HEAD", original.ref)
+    now = _current_position(checkout)
+    dirty = gitcmd.try_git(checkout, "status", "--porcelain", "--untracked-files=no")
+    if done.returncode != 0 or now != original or dirty != "":
+        return (
+            f"{checkout}: wanted {original.ref or 'detached'} at {original.commit[:12]}, "
+            f"is {now.ref or 'detached'} at {now.commit[:12]}"
+            + ("" if dirty == "" else " with changes, or an unreadable status")
+            + (f": {gitcmd.text(done.stderr)}" if done.returncode != 0 else "")
+        )
+    return None

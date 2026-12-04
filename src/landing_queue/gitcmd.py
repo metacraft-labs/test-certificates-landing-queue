@@ -60,8 +60,21 @@ class GitError(Exception):
     """A git command could not run, or exited non-zero."""
 
 
-def git_env() -> dict[str, str]:
-    """The process environment, minus repository redirections, never prompting."""
+def git_env(cwd: Path | None = None) -> dict[str, str]:
+    """The process environment, minus repository redirections, never prompting.
+
+    ssh is put in batch mode without taking away the host's own choice of
+    ssh. ``GIT_SSH_COMMAND`` outranks both ``core.sshCommand`` and
+    ``GIT_SSH`` (git-config(1), core.sshCommand; git(1), GIT_SSH), so:
+
+    * when the caller set ``GIT_SSH_COMMAND`` or ``GIT_SSH``, it is left
+      alone;
+    * when the repository at ``cwd`` configures ``core.sshCommand`` (a
+      deploy key, say), that command is kept, with ``-o BatchMode=yes``
+      appended. ssh takes the first value it sees for an option, so a
+      command that sets BatchMode itself keeps its own value;
+    * otherwise it is ``ssh -o BatchMode=yes``.
+    """
     env = {key: value for key, value in os.environ.items() if key not in _REDIRECTING}
     env = {
         key: value
@@ -69,8 +82,27 @@ def git_env() -> dict[str, str]:
         if not key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
     }
     env["GIT_TERMINAL_PROMPT"] = "0"
-    env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+    if "GIT_SSH_COMMAND" not in env and "GIT_SSH" not in env:
+        configured = _configured_ssh_command(cwd, env) if cwd is not None else None
+        env["GIT_SSH_COMMAND"] = f"{configured or 'ssh'} -o BatchMode=yes"
     return env
+
+
+def _configured_ssh_command(cwd: Path, env: dict[str, str]) -> str | None:
+    """``core.sshCommand`` as the repository at ``cwd`` resolves it, if set."""
+    try:
+        done = subprocess.run(
+            ["git", "config", "--get", "core.sshCommand"],
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            env=env,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    value = done.stdout.decode("utf-8", errors="replace").strip()
+    return value if done.returncode == 0 and value else None
 
 
 class CommandTimeout(Exception):
@@ -95,7 +127,7 @@ def run_command(
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        env=git_env(),
+        env=git_env(cwd),
         start_new_session=True,
     )
     try:
