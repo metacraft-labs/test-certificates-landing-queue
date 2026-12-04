@@ -39,7 +39,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from landing_queue import gitcmd
-from landing_queue.processes import process_exists
+from landing_queue.processes import ProcessIdentity, is_gone, local_identity
 from landing_queue.refnames import is_branch_name
 
 #: How many times a write is retried after losing the race to another writer.
@@ -121,31 +121,142 @@ class RecordStore:
         self.remote = remote
 
     def prune_private_refs(self) -> int:
-        """Delete private refs left by processes that no longer exist here.
+        """Delete private refs left by processes that are provably gone.
 
         :meth:`snapshot` deletes its ref when it ends, but a process killed
-        outright (SIGKILL, the OOM killer) cannot. Each ref is named after
-        its process id, so a ref whose process is gone, or whose name holds
-        no process id, is a leftover. Returns how many were deleted.
+        outright (SIGKILL, the OOM killer) cannot. Each ref's name carries
+        its process's identity (:mod:`landing_queue.processes`), so a ref is
+        deleted only when that process is provably gone: same machine, boot
+        and pid namespace as this one, and no such process. A ref named in
+        any other form was not made by this code and is left alone. Returns
+        how many were deleted.
         """
         listed = gitcmd.git(self.checkout, "for-each-ref", "--format=%(refname)", _PRIVATE_REFS)
         pruned = 0
         for ref in listed.splitlines():
-            owner = ref.removeprefix(_PRIVATE_REFS).split("-", 1)[0]
-            if owner.isdigit() and process_exists(int(owner)):
-                continue
-            gitcmd.run(self.checkout, "update-ref", "-d", ref)
-            pruned += 1
+            owner = _owner_of(ref.removeprefix(_PRIVATE_REFS))
+            if owner is not None and is_gone(owner):
+                gitcmd.run(self.checkout, "update-ref", "-d", ref)
+                pruned += 1
         return pruned
+
+    def read_ref_file(self, ref: str, filename: str) -> tuple[bytes | None, str] | None:
+        """A one-file ref's content and commit message, or None if the ref does not exist.
+
+        The content is None when the ref's commit holds no such file.
+        """
+        _check_path(filename)
+        for _ in range(MAX_ATTEMPTS):
+            commit = self._remote_ref(ref)
+            if commit is None:
+                return None
+            with self._fetched(ref) as fetched:
+                if fetched != commit:
+                    continue
+                content = Snapshot(self.checkout, fetched).read(filename)
+                return content, gitcmd.git(self.checkout, "show", "-s", "--format=%B", fetched)
+        raise StoreError(f"cannot read {ref}: it kept moving")
+
+    def update_ref_file(
+        self,
+        ref: str,
+        filename: str,
+        edit: Callable[[bytes | None, str | None], bytes | None],
+        message: str,
+    ) -> None:
+        """Replace a ref that holds one small file, by compare-and-swap.
+
+        For state rewritten often, such as a lease, which must not add a
+        commit to the store's branch each time. The ref points at a commit
+        with no parent whose tree holds only ``filename``. ``edit`` receives
+        the file's content and the commit message as the ref now has them
+        (None, None if the ref does not exist; None and a message if its
+        commit holds no such file), and returns the new content, or None to
+        delete the ref. The push names the value it expects to replace
+        (``--force-with-lease``), so a writer that lost the race retries
+        on the new value.
+
+        Raises:
+            StoreError: as :meth:`update`.
+        """
+        if not ref.startswith("refs/") or not is_branch_name(ref.removeprefix("refs/")):
+            raise StoreError(f"{ref!r} is not a ref name")
+        _check_path(filename)
+        for attempt in range(MAX_ATTEMPTS):
+            old_commit = self._remote_ref(ref)
+            old_content, old_message = None, None
+            if old_commit is not None:
+                with self._fetched(f"{ref}") as fetched:
+                    if fetched != old_commit:
+                        continue  # it moved between the two reads; start again
+                    snap = Snapshot(self.checkout, fetched)
+                    old_content = snap.read(filename)
+                    old_message = gitcmd.git(self.checkout, "show", "-s", "--format=%B", fetched)
+            new = edit(old_content, old_message)
+            if old_commit is not None and new == old_content:
+                return
+            if new is None:
+                if old_commit is None:
+                    return
+                spec = f":{ref}"
+            else:
+                spec = f"{self._single_file_commit(filename, new, message)}:{ref}"
+            pushed = gitcmd.run(
+                self.checkout, "-c", "core.hooksPath=/dev/null", "push", "--porcelain",
+                f"--force-with-lease={ref}:{old_commit or ''}", self.remote, spec,
+            )
+            if pushed.returncode == 0:
+                return
+            if self._remote_ref(ref) == old_commit:
+                raise StoreError(f"cannot write {ref}: {gitcmd.text(pushed.stderr)}")
+            time.sleep(random.uniform(0, min(2.0, 0.05 * 2**attempt)))
+        raise StoreError(f"cannot write {ref}: lost the race {MAX_ATTEMPTS} times")
 
     @contextmanager
     def snapshot(self) -> Iterator[Snapshot]:
         """Fetch the store's branch once, and read from that tip."""
-        ref = f"{_PRIVATE_REFS}{os.getpid()}-{uuid.uuid4().hex}"
+        ref = _private_ref()
         try:
             yield Snapshot(self.checkout, self._fetch(ref))
         finally:
             gitcmd.run(self.checkout, "update-ref", "-d", ref)
+
+    @contextmanager
+    def _fetched(self, remote_ref: str) -> Iterator[str | None]:
+        """Fetch one ref of the remote into a private ref; yield its commit."""
+        ref = _private_ref()
+        try:
+            done = gitcmd.run(
+                self.checkout, "fetch", "--quiet", "--no-tags", "--refmap=", self.remote, f"+{remote_ref}:{ref}"
+            )
+            yield gitcmd.git(self.checkout, "rev-parse", ref) if done.returncode == 0 else None
+        finally:
+            gitcmd.run(self.checkout, "update-ref", "-d", ref)
+
+    def _remote_ref(self, ref: str) -> str | None:
+        """The commit the remote's ``ref`` points at, or None."""
+        listed = gitcmd.run(self.checkout, "ls-remote", self.remote, ref)
+        if listed.returncode != 0:
+            raise StoreError(f"cannot read {ref} from the record store: {gitcmd.text(listed.stderr)}")
+        for line in gitcmd.text(listed.stdout).splitlines():
+            commit, name = line.split("\t", 1)
+            if name == ref:
+                return commit
+        return None
+
+    def _single_file_commit(self, filename: str, content: bytes, message: str) -> str:
+        done = gitcmd.run(self.checkout, "hash-object", "-w", "--stdin", input_bytes=content)
+        if done.returncode != 0:
+            raise StoreError(f"cannot store {filename}: {gitcmd.text(done.stderr)}")
+        blob = gitcmd.text(done.stdout)
+        made = gitcmd.run(self.checkout, "mktree", input_bytes=f"100644 blob {blob}\t{filename}\n".encode())
+        if made.returncode != 0:
+            raise StoreError(f"cannot store {filename}: {gitcmd.text(made.stderr)}")
+        identity = {} if self._has_identity() else _FALLBACK_IDENTITY
+        return gitcmd.git(
+            self.checkout, "commit-tree", "--no-gpg-sign", gitcmd.text(made.stdout), "-m", message,
+            extra_env=identity,
+        )
 
     def read(self, path: str) -> bytes | None:
         """The file's content at the store's tip, fetched now."""
@@ -255,6 +366,23 @@ def _remote_moved(store: "RecordStore", parent: str | None) -> bool:
     tips = [l.split("\t", 1)[0] for l in gitcmd.text(listed.stdout).splitlines() if l.split("\t", 1)[-1] == ref]
     current = tips[0] if tips else None
     return current != parent
+
+
+def _private_ref() -> str:
+    """A ref name no other call uses, carrying this process's identity."""
+    me = local_identity()
+    return f"{_PRIVATE_REFS}{me.machine or 'unknown'}-{me.pidns or 'unknown'}-{me.pid}-{me.start}-{uuid.uuid4().hex}"
+
+
+def _owner_of(name: str) -> ProcessIdentity | None:
+    """The identity a private ref's name carries, if it is in this code's form."""
+    parts = name.split("-")
+    if len(parts) != 5 or not all(p.isascii() and p.isdecimal() for p in parts[2:4]):
+        return None
+    machine, pidns, pid, start, _ = parts
+    if machine == "unknown" or pidns == "unknown":
+        return None
+    return ProcessIdentity(host="", machine=machine, pidns=pidns, pid=int(pid), start=int(start))
 
 
 def _check_path(path: str) -> None:

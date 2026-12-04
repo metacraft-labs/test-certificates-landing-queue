@@ -1,16 +1,75 @@
-"""Facts about processes on this host."""
+"""Who a process is, and whether it still runs.
+
+A pid alone does not identify a process: pids are reused, are local to a
+pid namespace (a container, a sandbox), and two machines can share a host
+name. :class:`ProcessIdentity` records enough to tell one process from
+another:
+
+* ``machine``: ``/etc/machine-id`` and the boot id
+  (``/proc/sys/kernel/random/boot_id``), so another machine, or this one
+  after a reboot, never matches;
+* ``pidns``: the pid namespace's inode (``/proc/self/ns/pid``);
+* ``pid`` and ``start``: the process id and its start time in clock ticks
+  since boot (``/proc/<pid>/stat``, field 22; proc(5)), so a reused pid
+  never matches.
+
+:func:`is_gone` answers only when it can be sure. Off Linux, where these
+files do not exist, the machine identity is empty and nothing is ever
+judged gone.
+"""
 
 from __future__ import annotations
 
 import os
+import socket
+from dataclasses import dataclass
+from pathlib import Path
+
+# The kernel's limit on pid values is well under this; larger is not a pid.
+_MAX_PID = 2**22
+
+
+@dataclass(frozen=True)
+class ProcessIdentity:
+    host: str
+    machine: str
+    pidns: str
+    pid: int
+    start: int
+
+
+def local_identity(pid: int | None = None) -> ProcessIdentity:
+    """This process's identity (or another local process's, by pid)."""
+    pid = os.getpid() if pid is None else pid
+    return ProcessIdentity(
+        host=socket.gethostname(),
+        machine=_machine(),
+        pidns=_pidns(),
+        pid=pid,
+        start=_start_time(pid) or 0,
+    )
+
+
+def is_gone(identity: ProcessIdentity) -> bool:
+    """True only on proof that the process no longer runs.
+
+    Proof needs the same machine and boot and the same pid namespace as
+    this process, and then either no process with that pid, or one that
+    started at another time (the pid was reused). Anything else, including
+    a process this one cannot see, is not proof.
+    """
+    here = local_identity()
+    if not here.machine or (identity.machine, identity.pidns) != (here.machine, here.pidns):
+        return False
+    if not process_exists(identity.pid):
+        return True
+    started = _start_time(identity.pid)
+    return started is not None and identity.start != 0 and started != identity.start
 
 
 def process_exists(pid: int) -> bool:
-    """Whether a process with this id exists on this host, under any user.
-
-    Uses signal 0, which checks without sending anything (kill(2)).
-    """
-    if pid <= 0:
+    """Whether a process with this id exists here, under any user (kill(2), signal 0)."""
+    if pid <= 0 or pid >= _MAX_PID:
         return False
     try:
         os.kill(pid, 0)
@@ -19,3 +78,34 @@ def process_exists(pid: int) -> bool:
     except PermissionError:
         return True  # it exists, under another user
     return True
+
+
+def _machine() -> str:
+    parts = []
+    for path in ("/etc/machine-id", "/proc/sys/kernel/random/boot_id"):
+        try:
+            parts.append(Path(path).read_text().strip().replace("-", ""))
+        except OSError:
+            return ""
+    return ".".join(parts)
+
+
+def _pidns() -> str:
+    try:
+        return str(os.stat("/proc/self/ns/pid").st_ino)
+    except OSError:
+        return ""
+
+
+def _start_time(pid: int) -> int | None:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    # The command name (field 2) is in parentheses and may hold spaces, so
+    # count fields after the last ')'. Field 22 is the 20th after it.
+    fields = stat[stat.rfind(")") + 2:].split()
+    try:
+        return int(fields[19])
+    except (IndexError, ValueError):
+        return None

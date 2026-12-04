@@ -1,24 +1,40 @@
-"""The queue lease: one instance lands a repository at a time.
+"""The queue lease: one process lands a repository at a time.
 
-Uses a real record store (a git repository) and real threads; nothing is
-mocked. Time is passed in explicitly, so staleness is tested without
-sleeping.
+Uses a real record store (git repositories), real child processes for the
+"gone" proof, and real threads; nothing is mocked. Time is passed in
+explicitly, so expiry is tested without sleeping.
 """
 
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
 import threading
 import unittest
+from dataclasses import replace
 
-from gitfixture import Scratch, pin_git_environment
+from gitfixture import Scratch, git, pin_git_environment
 
-from landing_queue.lease import Lease, LeaseHeld, LeaseLost, acquire, read, release, renew
+from landing_queue.lease import (
+    LeaseError, LeaseHeld, LeaseLost, acquire, check_cadence, lease_ref, read, release, renew,
+)
+from landing_queue.processes import ProcessIdentity, local_identity
 from landing_queue.store import RecordStore
 
 TTL = 300
+
+
+def gone_identity() -> ProcessIdentity:
+    """The identity of a local process that has exited and been reaped."""
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.2)"])
+    identity = local_identity(child.pid)
+    child.wait()
+    return identity
+
+
+def elsewhere(pid: int = 4242) -> ProcessIdentity:
+    """A process on another machine: nothing here can prove it gone."""
+    return ProcessIdentity(host="gate-2", machine="ab12.cd34", pidns="1", pid=pid, start=7)
 
 
 class LeaseTest(unittest.TestCase):
@@ -27,74 +43,117 @@ class LeaseTest(unittest.TestCase):
         self.scratch = Scratch()
         self.addCleanup(self.scratch.close)
         self.scratch.origin("records")
-        self.store = RecordStore(self.scratch.clone("records", self.scratch.root / "records"), branch="main")
+        self.checkout = self.scratch.clone("records", self.scratch.root / "records")
+        self.store = RecordStore(self.checkout, branch="main")
+        self.me = local_identity()
 
-    def acquire(self, instance: str, now: int, host: str = "gate-1", pid: int = 1) -> Lease:
-        return acquire(self.store, "proj", instance, host=host, pid=pid, now=now, ttl=TTL)
+    def take(self, holder: str, identity: ProcessIdentity, now: int):
+        return acquire(self.store, "proj", holder, identity, now=now, ttl=TTL)
 
     def test_an_empty_store_grants_the_lease(self) -> None:
-        lease = self.acquire("gate-1", now=1000)
-        self.assertEqual((lease.holder, lease.generation, lease.expires_at), ("gate-1", 1, 1300))
-        self.assertFalse(lease.reclaimed)
-        self.assertEqual(read(self.store, "proj").holder, "gate-1")
+        lease = self.take("gate", self.me, now=1000)
+        self.assertEqual((lease.holder, lease.generation, lease.expires_at, lease.reclaimed), ("gate", 1, 1300, None))
+        self.assertEqual(read(self.store, "proj", TTL), lease)
+
+    def test_renewals_never_touch_the_store_branch(self) -> None:
+        before = git(self.checkout, "ls-remote", "origin", "refs/heads/main")
+        lease = self.take("gate", self.me, now=1000)
+        for now in range(1100, 2000, 100):
+            lease = renew(self.store, "proj", lease, now=now, ttl=TTL)
+        self.assertEqual(git(self.checkout, "ls-remote", "origin", "refs/heads/main"), before)
+        self.assertNotEqual(git(self.checkout, "ls-remote", "origin", lease_ref("proj")), "")
 
     def test_a_fresh_lease_is_not_taken_over(self) -> None:
-        self.acquire("gate-1", now=1000)
-        with self.assertRaises(LeaseHeld) as caught:
-            self.acquire("standby", now=1200, host="gate-2")
-        self.assertEqual(caught.exception.lease.holder, "gate-1")
+        self.take("gate", elsewhere(), now=1000)
+        with self.assertRaises(LeaseHeld):
+            self.take("standby", self.me, now=1200)
 
-    def test_a_stale_lease_is_taken_over_and_counted(self) -> None:
-        self.acquire("gate-1", now=1000)
-        lease = self.acquire("standby", now=1301, host="gate-2")
-        self.assertEqual((lease.holder, lease.generation), ("standby", 2))
-        self.assertTrue(lease.reclaimed)
+    def test_an_expired_lease_is_taken_over_and_says_so(self) -> None:
+        self.take("gate", elsewhere(), now=1000)
+        lease = self.take("standby", self.me, now=1301)
+        self.assertEqual((lease.holder, lease.generation, lease.reclaimed), ("standby", 2, "expired"))
+
+    def test_a_gone_holder_here_is_reclaimed_at_once(self) -> None:
+        self.take("gate", gone_identity(), now=1000)
+        lease = self.take("gate-new", self.me, now=1010)
+        self.assertEqual((lease.holder, lease.reclaimed), ("gate-new", "gone"))
+
+    def test_a_live_holder_here_is_not_reclaimed(self) -> None:
+        self.take("gate", self.me, now=1000)
+        with self.assertRaises(LeaseHeld):
+            self.take("gate-new", replace(self.me, pid=self.me.pid + 1), now=1010)
+
+    def test_a_holder_elsewhere_is_never_judged_gone(self) -> None:
+        self.take("gate", elsewhere(pid=999_999), now=1000)
+        with self.assertRaises(LeaseHeld):
+            self.take("gate-new", self.me, now=1010)
+
+    def test_a_second_live_process_under_the_same_name_is_refused(self) -> None:
+        sibling = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        self.addCleanup(sibling.wait)
+        self.addCleanup(sibling.kill)
+        self.take("gate", local_identity(sibling.pid), now=1000)
+        with self.assertRaises(LeaseHeld):
+            self.take("gate", self.me, now=1010)
+
+    def test_a_restart_under_the_same_name_takes_a_new_generation(self) -> None:
+        old = self.take("gate", gone_identity(), now=1000)
+        new = self.take("gate", self.me, now=1010)
+        self.assertEqual((new.generation, new.reclaimed), (old.generation + 1, "gone"))
 
     def test_the_old_holder_learns_it_lost_the_lease(self) -> None:
-        mine = self.acquire("gate-1", now=1000)
-        self.acquire("standby", now=1301, host="gate-2")
+        mine = self.take("gate", elsewhere(), now=1000)
+        self.take("standby", self.me, now=1301)
         with self.assertRaises(LeaseLost):
             renew(self.store, "proj", mine, now=1310, ttl=TTL)
 
+    def test_a_duplicate_under_the_same_name_cannot_renew(self) -> None:
+        mine = self.take("gate", self.me, now=1000)
+        impostor = replace(mine, identity=elsewhere())
+        with self.assertRaises(LeaseLost):
+            renew(self.store, "proj", impostor, now=1010, ttl=TTL)
+
     def test_renewing_extends_the_lease(self) -> None:
-        mine = self.acquire("gate-1", now=1000)
+        mine = self.take("gate", self.me, now=1000)
         mine = renew(self.store, "proj", mine, now=1250, ttl=TTL)
         self.assertEqual(mine.expires_at, 1550)
-        with self.assertRaises(LeaseHeld):
-            self.acquire("standby", now=1400, host="gate-2")
 
-    def test_a_holder_reacquiring_its_own_lease_keeps_it(self) -> None:
-        self.acquire("gate-1", now=1000)
-        again = self.acquire("gate-1", now=1100)
-        self.assertEqual((again.generation, again.reclaimed), (1, False))
-
-    def test_release_frees_it_at_once(self) -> None:
-        mine = self.acquire("gate-1", now=1000)
-        release(self.store, "proj", mine)
-        lease = self.acquire("standby", now=1001, host="gate-2")
-        self.assertEqual((lease.holder, lease.reclaimed), ("standby", False))
+    def test_release_frees_it_and_renew_after_release_is_lost(self) -> None:
+        mine = self.take("gate", elsewhere(), now=1000)
+        release(self.store, "proj", mine, TTL)
+        with self.assertRaises(LeaseLost):
+            renew(self.store, "proj", mine, now=1001, ttl=TTL)
+        lease = self.take("standby", self.me, now=1002)
+        self.assertEqual((lease.reclaimed, lease.generation), (None, 2))
 
     def test_releasing_a_lost_lease_changes_nothing(self) -> None:
-        mine = self.acquire("gate-1", now=1000)
-        theirs = self.acquire("standby", now=1301, host="gate-2")
-        release(self.store, "proj", mine)
-        self.assertEqual(read(self.store, "proj"), theirs)
+        mine = self.take("gate", elsewhere(), now=1000)
+        theirs = self.take("standby", self.me, now=1301)
+        release(self.store, "proj", mine, TTL)
+        self.assertEqual(read(self.store, "proj", TTL), theirs)
 
-    def test_a_dead_holder_on_the_same_host_is_reclaimed_at_once(self) -> None:
-        child = subprocess.Popen([sys.executable, "-c", "pass"])
-        child.wait()
-        self.acquire("gate-1", now=1000, host="this-host", pid=child.pid)
-        lease = acquire(self.store, "proj", "gate-1b", host="this-host", pid=os.getpid(),
-                        now=1010, ttl=TTL, local_host="this-host")
-        self.assertEqual((lease.holder, lease.reclaimed), ("gate-1b", True))
+    def test_agent_harbors_lease_holds_the_new_queue_off_while_fresh(self) -> None:
+        self.write_foreign("holder=bare-004:31337 heartbeat=1000")
+        with self.assertRaises(LeaseHeld) as caught:
+            self.take("new-queue", self.me, now=1100)
+        self.assertIn("bare-004", str(caught.exception))
+        lease = self.take("new-queue", self.me, now=1301)
+        self.assertEqual(lease.reclaimed, "expired")
 
-    def test_a_live_holder_on_the_same_host_is_not(self) -> None:
-        self.acquire("gate-1", now=1000, host="this-host", pid=os.getpid())
-        with self.assertRaises(LeaseHeld):
-            acquire(self.store, "proj", "gate-1b", host="this-host", pid=os.getpid() + 0,
-                    now=1010, ttl=TTL, local_host="this-host")
+    def test_an_unreadable_lease_is_an_error_not_a_takeover(self) -> None:
+        self.write_foreign("no holder here")
+        with self.assertRaises(LeaseError):
+            self.take("new-queue", self.me, now=5000)
 
-    def test_two_instances_racing_for_an_empty_lease_get_one_holder(self) -> None:
+    def test_bad_names_are_refused_before_writing(self) -> None:
+        for holder in ("", "a\rb", 'q"x', "x" * 200):
+            with self.subTest(holder=holder):
+                with self.assertRaises(LeaseError):
+                    self.take(holder, self.me, now=1000)
+        with self.assertRaises(LeaseError):
+            self.take("gate", replace(self.me, pid=2**40), now=1000)
+
+    def test_racing_for_an_empty_lease_gives_one_holder(self) -> None:
         stores = [
             RecordStore(self.scratch.clone("records", self.scratch.root / f"r{i}"), branch="main")
             for i in range(4)
@@ -103,7 +162,7 @@ class LeaseTest(unittest.TestCase):
 
         def contend(index: int, store: RecordStore) -> None:
             try:
-                won.append(acquire(store, "proj", f"inst-{index}", host=f"h{index}", pid=1, now=1000, ttl=TTL))
+                won.append(acquire(store, "proj", f"inst-{index}", elsewhere(pid=100 + index), now=1000, ttl=TTL))
             except LeaseHeld:
                 lost.append(index)
 
@@ -113,10 +172,24 @@ class LeaseTest(unittest.TestCase):
         for thread in threads:
             thread.join()
         self.assertEqual((len(won), len(lost)), (1, 3))
-        self.assertEqual(read(self.store, "proj").holder, won[0].holder)
+        self.assertEqual(read(self.store, "proj", TTL).holder, won[0].holder)
+
+    def test_cadence(self) -> None:
+        check_cadence(180, 60)
+        check_cadence(120, 60)
+        for ttl, every in ((100, 60), (0, 1), (60, 0)):
+            with self.subTest(ttl=ttl, every=every):
+                with self.assertRaises(LeaseError):
+                    check_cadence(ttl, every)
 
     def test_no_lease_reads_as_none(self) -> None:
-        self.assertIsNone(read(self.store, "proj"))
+        self.assertIsNone(read(self.store, "proj", TTL))
+
+    def write_foreign(self, message: str) -> None:
+        """A lease commit in agent-harbor's form: holder and heartbeat in the message."""
+        tree = git(self.checkout, "mktree", "--missing")
+        commit = git(self.checkout, "commit-tree", tree, "-m", message)
+        git(self.checkout, "push", "--quiet", "origin", f"{commit}:{lease_ref('proj')}")
 
 
 class PrivateRefCleanupTest(unittest.TestCase):
@@ -128,20 +201,20 @@ class PrivateRefCleanupTest(unittest.TestCase):
         self.checkout = self.scratch.clone("records", self.scratch.root / "records")
         self.store = RecordStore(self.checkout, branch="main")
 
-    def test_refs_of_dead_processes_are_pruned_and_live_ones_kept(self) -> None:
-        from gitfixture import git
-
-        child = subprocess.Popen([sys.executable, "-c", "pass"])
-        child.wait()
+    def test_only_refs_of_provably_gone_processes_are_pruned(self) -> None:
         head = git(self.checkout, "rev-parse", "HEAD")
-        dead = f"refs/landing-queue/store/{child.pid}-deadbeef"
-        live = f"refs/landing-queue/store/{os.getpid()}-cafe"
-        odd = "refs/landing-queue/store/not-a-pid"
-        for ref in (dead, live, odd):
+        me, dead = local_identity(), gone_identity()
+        refs = {
+            "dead": f"refs/landing-queue/store/{dead.machine}-{dead.pidns}-{dead.pid}-{dead.start}-aa",
+            "live": f"refs/landing-queue/store/{me.machine}-{me.pidns}-{me.pid}-{me.start}-bb",
+            "other-ns": f"refs/landing-queue/store/{me.machine}-1-2-3-cc",
+            "foreign": "refs/landing-queue/store/not-ours",
+        }
+        for ref in refs.values():
             git(self.checkout, "update-ref", ref, head)
-        self.assertEqual(self.store.prune_private_refs(), 2)
-        left = git(self.checkout, "for-each-ref", "--format=%(refname)", "refs/landing-queue/store/")
-        self.assertEqual(left, live)
+        self.assertEqual(self.store.prune_private_refs(), 1)
+        left = set(git(self.checkout, "for-each-ref", "--format=%(refname)", "refs/landing-queue/store/").split())
+        self.assertEqual(left, {refs["live"], refs["other-ns"], refs["foreign"]})
 
 
 if __name__ == "__main__":

@@ -1,171 +1,240 @@
 """The queue lease: one instance lands a repository at a time.
 
 A repository's queue runs as one primary instance and, on another host, a
-standby. The lease decides which one works: a file in the record store,
-``landing/<repo>/lease.toml``, taken and renewed by compare-and-swap
-(:mod:`landing_queue.store`). The holder renews it well before it expires;
-the standby takes it over only when it is stale.
+standby. The lease decides which one works. It lives on its own ref of the
+record store's remote, ``refs/landing/<repo>/lease``: a commit with no
+parent whose tree holds one file, ``lease.toml``, replaced by
+compare-and-swap (:meth:`RecordStore.update_ref_file`). Renewals therefore
+never add commits to the store's branch, where registrations race.
 
 The lease only avoids duplicated work. Safety rests on the landing push's
 own compare-and-swap, so a mistake here costs a wasted gate run, never a
-bad landing. Even so, a lease is reclaimed only on positive proof that its
-holder is gone, and every reclaim is reported (``Lease.reclaimed``) so it
-can be counted:
+bad landing. Within that, the lease is careful about who holds it:
 
-* its expiry has passed, so the holder stopped renewing it; or
-* its holder ran on this same host and that process no longer exists.
+* **The holder is a process, not a name.** The lease records the
+  instance name and the holding process's identity
+  (:class:`~landing_queue.processes.ProcessIdentity`). A second process
+  under the same instance name (a manual run beside the service, a name
+  configured twice) is another holder: it is refused, or it takes over,
+  like any other instance.
+* **A takeover needs a reason, and says which.** Either the lease has
+  **expired**, because its holder stopped renewing it (a stalled or
+  partitioned holder may still be alive: expiry is staleness, not proof
+  of death); or its holder is **gone**: the same machine, boot and pid
+  namespace as the caller, and that exact process no longer runs.
+  ``Lease.reclaimed`` names the reason, so every takeover can be counted.
+* **Every takeover increments ``generation``,** and a holder renews only
+  its own generation, so one that was taken over learns it
+  (:class:`LeaseLost`) and must stop. Releasing sets the expiry to 0
+  rather than deleting the ref, so generations keep counting up.
 
-Every takeover increments ``generation``. A holder renews only the lease of
-its own generation, so one that was taken over learns it (:class:`LeaseLost`)
-and must stop. Releasing sets the expiry to 0 rather than deleting the
-file, so generations keep counting up.
+Expiry compares the holder's clock with the standby's, so hosts must keep
+their clocks synchronised (NTP), and ``ttl`` must exceed the renewal
+interval by more than the expected clock skew plus one store round trip.
+:func:`check_cadence` enforces a renewal interval of at most half the ttl.
+
+agent-harbor's queue keeps its lease on the same ref name, as a commit
+whose message carries ``holder=<host>:<pid>`` and ``heartbeat=<unix s>``.
+Such a lease is read as held by that queue until its heartbeat is older
+than the ttl, so the two queues never land one repository at once while
+agent-harbor moves to this one.
 
 Times are whole Unix seconds, passed in by the caller.
 """
 
 from __future__ import annotations
 
+import re
 import tomllib
 from dataclasses import dataclass, field
 
-from landing_queue.processes import process_exists
+from landing_queue.processes import ProcessIdentity, is_gone
 from landing_queue.refnames import is_repo_name
 from landing_queue.store import RecordStore
 
 SCHEMA = "landing-queue.lease.v1"
+LEASE_FILE = "lease.toml"
+
+_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}")
+_MAX_PID = 2**22
 
 
 class LeaseError(Exception):
-    """The lease file is invalid."""
+    """The lease cannot be read or written; an operator must look."""
 
 
 class LeaseHeld(Exception):
-    """Another live instance holds the lease."""
+    """Another live holder has the lease."""
 
     def __init__(self, lease: "Lease") -> None:
         super().__init__(
-            f"the lease is held by {lease.holder} on {lease.host} until {lease.expires_at}"
+            f"the lease is held by {lease.holder} ({lease.identity.host}, pid {lease.identity.pid}) "
+            f"until {lease.expires_at}"
         )
         self.lease = lease
 
 
 class LeaseLost(Exception):
-    """This instance no longer holds the lease: another took it over."""
+    """This process no longer holds the lease: another took it over."""
 
 
 @dataclass(frozen=True)
 class Lease:
-    """The lease as stored. ``reclaimed`` says whether taking it was a reclaim."""
+    """The lease as stored.
+
+    ``reclaimed`` is how this call got it: ``None`` (it was free, or
+    already this process's), ``"expired"`` or ``"gone"``. ``foreign`` marks
+    a lease read from agent-harbor's format.
+    """
 
     holder: str
-    host: str
-    pid: int
+    identity: ProcessIdentity
     generation: int
     acquired_at: int
     expires_at: int
-    reclaimed: bool = field(default=False, compare=False)
+    reclaimed: str | None = field(default=None, compare=False)
+    foreign: bool = field(default=False, compare=False)
 
 
-def lease_path(repo: str) -> str:
+def lease_ref(repo: str) -> str:
     if not is_repo_name(repo):
         raise LeaseError(f"{repo!r} is not a repository name")
-    return f"landing/{repo}/lease.toml"
+    return f"refs/landing/{repo}/lease"
 
 
-def read(store: RecordStore, repo: str) -> Lease | None:
-    """The repository's lease, or None if no instance ever held it."""
-    data = store.read(lease_path(repo))
-    return None if data is None else _parse(data)
+def check_cadence(ttl: int, renew_every: int) -> None:
+    """Refuse a ttl and renewal interval that would let a live lease lapse."""
+    if ttl <= 0 or renew_every <= 0 or renew_every * 2 > ttl:
+        raise LeaseError(
+            f"the lease is renewed every {renew_every} s with a ttl of {ttl} s; "
+            "renew at most every ttl/2"
+        )
+
+
+def read(store: RecordStore, repo: str, ttl: int) -> Lease | None:
+    """The repository's lease, or None if no instance ever held it.
+
+    ``ttl`` is used only for agent-harbor's format, which records a
+    heartbeat rather than an expiry.
+    """
+    stored = store.read_ref_file(lease_ref(repo), LEASE_FILE)
+    return None if stored is None else _decode(*stored, ttl)
 
 
 def acquire(
-    store: RecordStore,
-    repo: str,
-    instance: str,
-    host: str,
-    pid: int,
-    now: int,
-    ttl: int,
-    local_host: str | None = None,
+    store: RecordStore, repo: str, holder: str, identity: ProcessIdentity, now: int, ttl: int
 ) -> Lease:
-    """Take the lease, or renew it if ``instance`` already holds it.
-
-    Args:
-        instance: This instance's name, unique among the repository's
-            instances.
-        host, pid: Where this instance runs, recorded for the same-host
-            proof below.
-        now, ttl: The current time and how long the lease lasts.
-        local_host: The host this call runs on. A lease whose holder ran
-            here, in a process that no longer exists, is reclaimed at once.
+    """Take the lease, or renew it if this very process already holds it.
 
     Raises:
-        LeaseHeld: another instance holds a lease that is neither expired
-            nor provably abandoned.
+        LeaseHeld: another live holder has a lease that has neither
+            expired nor provably lost its process.
+        LeaseError: the names or times are invalid, or the stored lease
+            cannot be read.
     """
-    _check(instance, ttl)
+    _check(holder, identity, ttl)
     taken: list[Lease] = []
 
     def edit(old: Lease | None) -> Lease:
-        if old is None or old.expires_at == 0:
-            new = Lease(instance, host, pid, (old.generation + 1) if old else 1, now, now + ttl)
-        elif old.holder == instance:
-            new = Lease(instance, host, pid, old.generation, old.acquired_at, now + ttl)
-        elif old.expires_at < now or (local_host is not None and old.host == local_host and not process_exists(old.pid)):
-            new = Lease(instance, host, pid, old.generation + 1, now, now + ttl, reclaimed=True)
+        if old is None or (old.expires_at == 0 and not old.foreign):
+            new = Lease(holder, identity, (old.generation + 1) if old else 1, now, now + ttl)
+        elif (old.holder, old.identity) == (holder, identity):
+            new = Lease(holder, identity, old.generation, old.acquired_at, now + ttl)
+        elif old.expires_at < now:
+            new = Lease(holder, identity, old.generation + 1, now, now + ttl, reclaimed="expired")
+        elif not old.foreign and is_gone(old.identity):
+            new = Lease(holder, identity, old.generation + 1, now, now + ttl, reclaimed="gone")
         else:
             raise LeaseHeld(old)
         taken[:] = [new]
         return new
 
-    _update(store, repo, edit, f"landing: {instance} takes the {repo} lease")
+    _update(store, repo, ttl, edit, f"landing: {holder} takes the {repo} lease")
     return taken[0]
 
 
 def renew(store: RecordStore, repo: str, lease: Lease, now: int, ttl: int) -> Lease:
-    """Extend a lease this instance holds.
+    """Extend a lease this process holds.
 
     Raises:
-        LeaseLost: the stored lease is another instance's, or a later
-            generation of this one's.
+        LeaseLost: the stored lease is another holder's, another process's
+            under the same name, a later generation, or released.
     """
-    _check(lease.holder, ttl)
+    _check(lease.holder, lease.identity, ttl)
     renewed: list[Lease] = []
 
     def edit(old: Lease | None) -> Lease:
-        if old is None or (old.holder, old.generation) != (lease.holder, lease.generation) or old.expires_at == 0:
+        if not _same_holding(old, lease) or old.expires_at == 0:
             raise LeaseLost(f"{lease.holder} no longer holds the {repo} lease")
-        new = Lease(old.holder, old.host, old.pid, old.generation, old.acquired_at, now + ttl)
+        new = Lease(old.holder, old.identity, old.generation, old.acquired_at, now + ttl)
         renewed[:] = [new]
         return new
 
-    _update(store, repo, edit, f"landing: {lease.holder} renews the {repo} lease")
+    _update(store, repo, ttl, edit, f"landing: {lease.holder} renews the {repo} lease")
     return renewed[0]
 
 
-def release(store: RecordStore, repo: str, lease: Lease) -> None:
-    """Give the lease up at once, if this instance still holds it."""
+def release(store: RecordStore, repo: str, lease: Lease, ttl: int) -> None:
+    """Give the lease up at once, if this process still holds it."""
 
     def edit(old: Lease | None) -> Lease | None:
-        if old is None or (old.holder, old.generation) != (lease.holder, lease.generation):
+        if not _same_holding(old, lease):
             return old
-        return Lease(old.holder, old.host, old.pid, old.generation, old.acquired_at, 0)
+        return Lease(old.holder, old.identity, old.generation, old.acquired_at, 0)
 
-    _update(store, repo, edit, f"landing: {lease.holder} releases the {repo} lease")
+    _update(store, repo, ttl, edit, f"landing: {lease.holder} releases the {repo} lease")
 
 
-def _update(store: RecordStore, repo: str, edit, message: str) -> None:
-    def edit_bytes(old: bytes | None) -> bytes | None:
-        before = None if old is None else _parse(old)
+def _same_holding(old: Lease | None, lease: Lease) -> bool:
+    return old is not None and not old.foreign and (old.holder, old.identity, old.generation) == (
+        lease.holder, lease.identity, lease.generation,
+    )
+
+
+def _update(store: RecordStore, repo: str, ttl: int, edit, message: str) -> None:
+    def edit_file(content: bytes | None, old_message: str | None) -> bytes | None:
+        before = _decode(content, old_message, ttl)
         after = edit(before)
-        return None if after is None else _serialize(after)
+        if after is before:
+            return content
+        data = _serialize(after)
+        if _parse(data) != after:  # never write a lease that would not read back
+            raise LeaseError("the lease would not read back as written")
+        return data
 
-    store.update(lease_path(repo), edit_bytes, message)
+    store.update_ref_file(lease_ref(repo), LEASE_FILE, edit_file, message)
 
 
-def _check(instance: str, ttl: int) -> None:
-    if not instance or any(c in instance for c in '"\\\n'):
-        raise LeaseError(f"{instance!r} is not an instance name")
+def _decode(content: bytes | None, message: str | None, ttl: int) -> Lease | None:
+    if content is not None:
+        return _parse(content)
+    if message is None:
+        return None
+    return _parse_foreign(message, ttl)
+
+
+# agent-harbor's lease commit message: "holder=<host>:<pid>" and
+# "heartbeat=<unix seconds>", anywhere in the message.
+_FOREIGN_HOLDER = re.compile(r"holder=([^\s:]+):(\d+)")
+_FOREIGN_HEARTBEAT = re.compile(r"heartbeat=(\d+)")
+
+
+def _parse_foreign(message: str, ttl: int) -> Lease:
+    holder, heartbeat = _FOREIGN_HOLDER.search(message), _FOREIGN_HEARTBEAT.search(message)
+    if holder is None or heartbeat is None:
+        raise LeaseError("the lease ref holds neither a lease file nor a holder and heartbeat")
+    beat = int(heartbeat.group(1))
+    identity = ProcessIdentity(host=holder.group(1), machine="", pidns="", pid=int(holder.group(2)), start=0)
+    return Lease(f"{holder.group(1)}:{holder.group(2)}", identity, 0, beat, beat + ttl, foreign=True)
+
+
+def _check(holder: str, identity: ProcessIdentity, ttl: int) -> None:
+    if not _NAME.fullmatch(holder):
+        raise LeaseError(f"{holder!r} is not an instance name")
+    if not _NAME.fullmatch(identity.host or "-"):
+        raise LeaseError(f"{identity.host!r} is not a host name")
+    if not 0 < identity.pid < _MAX_PID:
+        raise LeaseError(f"{identity.pid} is not a process id")
     if ttl <= 0:
         raise LeaseError("the lease's ttl must be positive")
 
@@ -177,33 +246,40 @@ def _parse(data: bytes) -> Lease:
         raise LeaseError(f"the lease file is not valid TOML: {error}") from error
     if values.get("schema") != SCHEMA:
         raise LeaseError(f"the lease file's schema is not {SCHEMA}")
-    try:
-        lease = Lease(
-            holder=values["holder"], host=values["host"], pid=values["pid"],
-            generation=values["generation"], acquired_at=values["acquired_at"],
-            expires_at=values["expires_at"],
-        )
-    except KeyError as error:
-        raise LeaseError(f"the lease file lacks {error}") from error
-    for name in ("holder", "host"):
-        if not isinstance(getattr(lease, name), str):
+    strings = ("holder", "host", "machine", "pidns")
+    integers = ("pid", "start", "generation", "acquired_at", "expires_at")
+    for name in strings:
+        if not isinstance(values.get(name), str):
             raise LeaseError(f"the lease's {name} must be a string")
-    for name in ("pid", "generation", "acquired_at", "expires_at"):
-        value = getattr(lease, name)
-        if not isinstance(value, int) or isinstance(value, bool):
-            raise LeaseError(f"the lease's {name} must be an integer")
-    return lease
+    for name in integers:
+        value = values.get(name)
+        if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value < 2**63:
+            raise LeaseError(f"the lease's {name} must be a non-negative integer")
+    if not 0 < values["pid"] < _MAX_PID:
+        raise LeaseError("the lease's pid is out of range")
+    identity = ProcessIdentity(
+        host=values["host"], machine=values["machine"], pidns=values["pidns"],
+        pid=values["pid"], start=values["start"],
+    )
+    return Lease(values["holder"], identity, values["generation"], values["acquired_at"], values["expires_at"])
 
 
 def _serialize(lease: Lease) -> bytes:
-    def string(value: str) -> str:
-        return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
-
+    # Every string was checked against a pattern with no character TOML
+    # would need to escape, except machine and pidns, which are hex, digits
+    # and dots read from the kernel.
+    for value in (lease.identity.machine, lease.identity.pidns):
+        if not re.fullmatch(r"[0-9a-f.]*", value):
+            raise LeaseError(f"{value!r} is not a machine or namespace id")
+    i = lease.identity
     return (
-        f"schema = {string(SCHEMA)}\n"
-        f"holder = {string(lease.holder)}\n"
-        f"host = {string(lease.host)}\n"
-        f"pid = {lease.pid}\n"
+        f'schema = "{SCHEMA}"\n'
+        f'holder = "{lease.holder}"\n'
+        f'host = "{i.host}"\n'
+        f'machine = "{i.machine}"\n'
+        f'pidns = "{i.pidns}"\n'
+        f"pid = {i.pid}\n"
+        f"start = {i.start}\n"
         f"generation = {lease.generation}\n"
         f"acquired_at = {lease.acquired_at}\n"
         f"expires_at = {lease.expires_at}\n"
