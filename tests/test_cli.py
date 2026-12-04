@@ -64,8 +64,29 @@ class CliTest(unittest.TestCase):
             "close", "--store", str(self.records), "--repo", "proj", "--branch", "gone",
             "--project", str(self.project),
         )
-        self.assertEqual(code, 1)
-        self.assertIn("gone", out)
+        self.assertEqual(code, 0, out)
+        self.assertIn("nothing is left to land", out)
+        got = entry(self.store(), "proj", "gone")
+        self.assertEqual((got.state, got.closed_tip), ("closed", None))
+
+    def test_close_takes_the_exact_branch(self) -> None:
+        # A ref that ends like the branch's must not be mistaken for it.
+        git(self.project, "push", "--quiet", "origin", "HEAD~0:refs/heads/x/refs/heads/feat")
+        self.run_cli(
+            "register", "--store", str(self.records), "--repo", "proj", "--branch", "feat",
+            "--session", "h:w",
+        )
+        (self.project / "g").write_text("g\n")
+        git(self.project, "add", "g")
+        git(self.project, "commit", "--quiet", "-m", "g")
+        git(self.project, "push", "--quiet", "origin", "feat")
+        tip = git(self.project, "rev-parse", "HEAD")
+        code, out = self.run_cli(
+            "close", "--store", str(self.records), "--repo", "proj", "--branch", "feat",
+            "--project", str(self.project),
+        )
+        self.assertEqual(code, 0, out)
+        self.assertEqual(entry(self.store(), "proj", "feat").closed_tip, tip)
 
     def test_a_bad_name_is_a_clear_error(self) -> None:
         code, out = self.run_cli(

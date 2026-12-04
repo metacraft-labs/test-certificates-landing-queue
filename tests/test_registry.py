@@ -53,7 +53,7 @@ class RegistryTest(unittest.TestCase):
 
     def test_close_records_the_tip_and_keeps_the_rest(self) -> None:
         register(self.store, "proj", "b", session="s", registered_by="m", now=NOW)
-        record_landing(self.store, "proj", "b", snapshot=A, merge=B)
+        record_landing(self.store, "proj", "b", snapshot=A, merge=B, now=NOW)
         close(self.store, "proj", "b", tip=C)
         got = entry(self.store, "proj", "b")
         self.assertEqual((got.state, got.closed_tip), ("closed", C))
@@ -62,7 +62,7 @@ class RegistryTest(unittest.TestCase):
 
     def test_record_landing_changes_only_its_own_field(self) -> None:
         register(self.store, "proj", "b", session="s1", registered_by="m", now=NOW)
-        record_landing(self.store, "proj", "b", snapshot=A, merge=B)
+        record_landing(self.store, "proj", "b", snapshot=A, merge=B, now=NOW)
         register(self.store, "proj", "b", session="s2", registered_by="m", now=NOW)
         got = entry(self.store, "proj", "b")
         self.assertEqual(got.session, "s2")
@@ -79,13 +79,39 @@ class RegistryTest(unittest.TestCase):
         with self.assertRaises(RegistryError):
             close(self.store, "proj", "nope", tip=C)
         with self.assertRaises(RegistryError):
-            record_landing(self.store, "proj", "nope", snapshot=A, merge=B)
+            record_landing(self.store, "proj", "nope", snapshot=A, merge=B, now=NOW)
 
     def test_entries_lists_every_branch_of_one_repo(self) -> None:
         for name in ("a", "feat/b"):
             register(self.store, "proj", name, session="s", registered_by="m", now=NOW)
         register(self.store, "other", "c", session="s", registered_by="m", now=NOW)
-        self.assertEqual(sorted(e.branch for e in entries(self.store, "proj")), ["a", "feat/b"])
+        found, bad = entries(self.store, "proj")
+        self.assertEqual(sorted(e.branch for e in found), ["a", "feat/b"])
+        self.assertEqual(bad, [])
+
+    def test_one_bad_entry_does_not_hide_the_others(self) -> None:
+        register(self.store, "proj", "good", session="s", registered_by="m", now=NOW)
+        self.store.update(entry_path("proj", "bad"), lambda old: b"repo = \n", "hand edit")
+        found, bad = entries(self.store, "proj")
+        self.assertEqual([e.branch for e in found], ["good"])
+        self.assertEqual([path for path, _ in bad], ["landing/proj/branches/bad.toml"])
+
+    def test_closing_a_branch_the_remote_lacks(self) -> None:
+        register(self.store, "proj", "b", session="s", registered_by="m", now=NOW)
+        close(self.store, "proj", "b", tip=None)
+        got = entry(self.store, "proj", "b")
+        self.assertEqual((got.state, got.closed_tip), ("closed", None))
+
+    def test_a_landing_records_its_time(self) -> None:
+        register(self.store, "proj", "b", session="s", registered_by="m", now=NOW)
+        record_landing(self.store, "proj", "b", snapshot=A, merge=B, now=NOW)
+        self.assertEqual(entry(self.store, "proj", "b").last_landed_at, "2026-12-04T10:00:00Z")
+
+    def test_closing_twice_keeps_the_first_closing_tip(self) -> None:
+        register(self.store, "proj", "b", session="s", registered_by="m", now=NOW)
+        close(self.store, "proj", "b", tip=A)
+        close(self.store, "proj", "b", tip=B)
+        self.assertEqual(entry(self.store, "proj", "b").closed_tip, A)
 
     def test_names_are_validated(self) -> None:
         for repo, branch in (("../x", "b"), ("proj", "a..b"), ("proj", "HEAD"), ("", "b"), ("p/q", "b")):
@@ -115,6 +141,48 @@ class EntryFormatTest(unittest.TestCase):
         )) + 'added_later = "kept"\n'
         parsed = parse_entry(text)
         self.assertIn('added_later = "kept"', serialize_entry(parsed))
+
+    def test_unknown_keys_of_any_type_survive_a_rewrite(self) -> None:
+        text = serialize_entry(BranchEntry(
+            repo="proj", branch="b", target="agents", session="s",
+            registered_at="t", registered_by="m", state="active",
+        )) + 'count = 3\nflags = [true, "x"]\nwhen = 2026-12-04T10:00:00Z\n\n[bounce]\nreason = "R1"\n'
+        parsed = parse_entry(text)
+        again = parse_entry(serialize_entry(parsed))
+        self.assertEqual(dict(again.extra), dict(parsed.extra))
+        self.assertEqual(dict(again.extra)["bounce"], {"reason": "R1"})
+
+    def test_writes_its_schema(self) -> None:
+        text = serialize_entry(BranchEntry(
+            repo="proj", branch="b", target="agents", session="s",
+            registered_at="t", registered_by="m", state="active",
+        ))
+        self.assertTrue(text.startswith('schema = "landing-queue.branch.v1"\n'))
+
+    def test_reads_agent_harbors_flat_last_landed_and_writes_it_back_flat(self) -> None:
+        text = (
+            'schema = "agent-harbor.landing.branch.v1"\n'
+            'repo = "agent-harbor"\nbranch = "b"\ntarget = "agents"\nsession = "h:w"\n'
+            'manager = "m:w"\nregistered_at = "t"\nregistered_by = "x"\nstate = "active"\n'
+            f'last_landed_snapshot = "{A}"\nlast_landed_merge = "{B}"\n'
+            'last_landed_at = 2026-11-30T10:00:00Z\n'
+        )
+        parsed = parse_entry(text)
+        self.assertEqual(parsed.last_landed, (A, B))
+        self.assertEqual(parsed.schema, "agent-harbor.landing.branch.v1")
+        again = serialize_entry(parsed)
+        self.assertIn(f'last_landed_snapshot = "{A}"', again)
+        self.assertIn("last_landed_at = 2026-11-30T10:00:00+00:00", again)
+        self.assertIn('manager = "m:w"', again)
+        self.assertNotIn("[last_landed]", again)
+        self.assertEqual(parse_entry(again), parsed)
+
+    def test_an_unknown_schema_is_refused(self) -> None:
+        with self.assertRaises(RegistryError):
+            parse_entry('schema = "someone-else.v9"\n' + serialize_entry(BranchEntry(
+                repo="proj", branch="b", target="agents", session="s",
+                registered_at="t", registered_by="m", state="active",
+            )).split("\n", 1)[1])
 
     def test_invalid_state_is_refused(self) -> None:
         text = serialize_entry(BranchEntry(

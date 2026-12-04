@@ -265,7 +265,9 @@ def _ensure_commit(pin: SiblingPin, checkout: Path, timeout: float) -> None:
     if _has_commit(checkout, pin.commit):
         return
     try:
-        fetched = gitcmd.run(checkout, "fetch", "--quiet", "origin", pin.commit, timeout=timeout)
+        fetched = gitcmd.run(
+            checkout, "fetch", "--quiet", "--no-tags", "--refmap=", "origin", pin.commit, timeout=timeout
+        )
     except gitcmd.GitError as error:
         raise SiblingError(f"{pin.path}: fetching {pin.commit[:12]} failed: {error}") from error
     if fetched.returncode != 0 or not _has_commit(checkout, pin.commit):

@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from landing_queue import gitcmd
+from landing_queue.refnames import is_branch_name
 from landing_queue.registry import RegistryError, close, register
 from landing_queue.store import RecordStore, StoreError
 
@@ -97,13 +98,23 @@ def _register(args: argparse.Namespace) -> None:
 
 
 def _close(args: argparse.Namespace) -> None:
-    done = gitcmd.run(args.project, "ls-remote", "--heads", "origin", f"refs/heads/{args.branch}")
+    if not is_branch_name(args.branch):
+        raise CliError(f"{args.branch!r} is not a branch name")
+    ref = f"refs/heads/{args.branch}"
+    done = gitcmd.run(args.project, "ls-remote", "--heads", "origin", ref)
     if done.returncode != 0:
         raise CliError(f"cannot read origin of {args.project}: {gitcmd.text(done.stderr)}")
-    lines = gitcmd.text(done.stdout).splitlines()
-    if not lines:
-        raise CliError(f"origin of {args.project} has no branch {args.branch}")
-    tip = lines[0].split("\t", 1)[0]
+    # ls-remote matches the tail of a ref name; take only the exact ref.
+    tips = [
+        line.split("\t", 1)[0]
+        for line in gitcmd.text(done.stdout).splitlines()
+        if line.split("\t", 1)[-1] == ref
+    ]
+    if not tips:
+        close(_store(args), args.repo, args.branch, tip=None)
+        print(f"closed {args.repo} {args.branch}; origin has no such branch, so nothing is left to land")
+        return
+    tip = tips[0]
     close(_store(args), args.repo, args.branch, tip=tip)
     print(f"closed {args.repo} {args.branch} at {tip[:12]}: that tip still lands or bounces")
 

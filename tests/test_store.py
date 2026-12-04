@@ -7,6 +7,7 @@ working tree or index. Uses real git repositories; nothing is mocked.
 
 from __future__ import annotations
 
+import os
 import threading
 import unittest
 
@@ -84,6 +85,50 @@ class RecordStoreTest(unittest.TestCase):
             thread.join()
         for index in range(4):
             self.assertEqual(self.store.read(f"files/{index}"), f"{index}\n".encode())
+
+    def test_writers_sharing_one_checkout_lose_nothing(self) -> None:
+        errors = []
+
+        def writer(index: int) -> None:
+            try:
+                for round_ in range(3):
+                    self.store.update(
+                        "shared", lambda old: (old or b"") + f"{index}.{round_}\n".encode(), "append"
+                    )
+            except Exception as error:  # reported below, with the thread's index
+                errors.append((index, error))
+
+        threads = [threading.Thread(target=writer, args=(i,)) for i in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [])
+        lines = self.store.read("shared").decode().split()
+        self.assertEqual(sorted(lines), sorted(f"{i}.{r}" for i in range(6) for r in range(3)))
+        self.assertEqual(git(self.checkout, "for-each-ref", "refs/landing-queue/"), "")
+
+    def test_writes_work_without_a_configured_identity(self) -> None:
+        for name in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
+            saved = os.environ.pop(name, None)
+            if saved is not None:
+                self.addCleanup(os.environ.__setitem__, name, saved)
+        os.environ["EMAIL"] = ""
+        self.addCleanup(os.environ.pop, "EMAIL", None)
+        git(self.checkout, "config", "user.useConfigOnly", "true")
+        self.store.update("f", lambda old: b"v", "v")
+        self.assertEqual(self.store.read("f"), b"v")
+
+    def test_a_store_push_runs_no_hook(self) -> None:
+        hook = self.checkout / ".git" / "hooks" / "pre-push"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        self.store.update("f", lambda old: b"v", "v")
+        self.assertEqual(self.store.read("f"), b"v")
+
+    def test_a_bad_branch_name_is_refused(self) -> None:
+        with self.assertRaises(StoreError):
+            RecordStore(self.checkout, branch="main:refs/heads/x")
 
     def test_an_edit_returning_none_deletes(self) -> None:
         self.store.update("f", lambda old: b"v", "v")
