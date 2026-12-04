@@ -43,7 +43,7 @@ def local_identity(pid: int | None = None) -> ProcessIdentity:
     pid = os.getpid() if pid is None else pid
     return ProcessIdentity(
         host=socket.gethostname(),
-        machine=_machine(),
+        machine=_machine() if _proc_is_ours() else "",
         pidns=_pidns(),
         pid=pid,
         start=_start_time(pid) or 0,
@@ -78,6 +78,19 @@ def process_exists(pid: int) -> bool:
     except PermissionError:
         return True  # it exists, under another user
     return True
+
+
+def _proc_is_ours() -> bool:
+    """Whether /proc describes this process's own pid namespace.
+
+    A sandbox can unshare the pid namespace without remounting /proc; then
+    /proc/<pid> describes other processes than kill(2) sees, and no proof
+    built on it holds. An empty machine identity then disables it.
+    """
+    try:
+        return int(Path("/proc/self/stat").read_text().split()[0]) == os.getpid()
+    except (OSError, ValueError, IndexError):
+        return False
 
 
 def _machine() -> str:

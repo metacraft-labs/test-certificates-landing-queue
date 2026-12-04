@@ -133,15 +133,36 @@ class LeaseTest(unittest.TestCase):
         self.assertEqual(read(self.store, "proj", TTL), theirs)
 
     def test_agent_harbors_lease_holds_the_new_queue_off_while_fresh(self) -> None:
-        self.write_foreign("holder=bare-004:31337 heartbeat=1000")
+        self.write_foreign(1000)
         with self.assertRaises(LeaseHeld) as caught:
             self.take("new-queue", self.me, now=1100)
         self.assertIn("bare-004", str(caught.exception))
-        lease = self.take("new-queue", self.me, now=1301)
+        lease = self.take("new-queue", self.me, now=1901)
         self.assertEqual(lease.reclaimed, "expired")
 
+    def test_agent_harbors_lease_is_judged_by_its_own_window_not_our_ttl(self) -> None:
+        self.write_foreign(1000)
+        with self.assertRaises(LeaseHeld):
+            acquire(self.store, "proj", "new-queue", self.me, now=1240, ttl=180)
+
+    def test_agent_harbors_queue_would_see_our_lease_as_live(self) -> None:
+        import re
+        self.take("gate:1", self.me, now=1000)
+        message = git(self.checkout, "log", "-1", "--format=%B", git(self.checkout, "ls-remote", "origin", lease_ref("proj")).split()[0])
+        holders = re.findall(r"^holder=(.*)$", message, re.MULTILINE)
+        beats = re.findall(r"^heartbeat=(\d+)$", message, re.MULTILINE)
+        self.assertEqual(len(holders), 1)
+        self.assertNotIn(":", holders[0])
+        self.assertEqual(beats, ["1000"])
+
+    def test_a_released_lease_shows_agent_harbor_no_heartbeat(self) -> None:
+        mine = self.take("gate", self.me, now=1000)
+        release(self.store, "proj", mine, TTL)
+        message = git(self.checkout, "log", "-1", "--format=%B", git(self.checkout, "ls-remote", "origin", lease_ref("proj")).split()[0])
+        self.assertIn("heartbeat=0", message)
+
     def test_an_unreadable_lease_is_an_error_not_a_takeover(self) -> None:
-        self.write_foreign("no holder here")
+        self.write_foreign(None)
         with self.assertRaises(LeaseError):
             self.take("new-queue", self.me, now=5000)
 
@@ -177,7 +198,7 @@ class LeaseTest(unittest.TestCase):
     def test_cadence(self) -> None:
         check_cadence(180, 60)
         check_cadence(120, 60)
-        for ttl, every in ((100, 60), (0, 1), (60, 0)):
+        for ttl, every in ((100, 60), (0, 1), (60, 0), (1800, 700)):
             with self.subTest(ttl=ttl, every=every):
                 with self.assertRaises(LeaseError):
                     check_cadence(ttl, every)
@@ -185,8 +206,13 @@ class LeaseTest(unittest.TestCase):
     def test_no_lease_reads_as_none(self) -> None:
         self.assertIsNone(read(self.store, "proj", TTL))
 
-    def write_foreign(self, message: str) -> None:
-        """A lease commit in agent-harbor's form: holder and heartbeat in the message."""
+    def write_foreign(self, heartbeat: int | None) -> None:
+        """A lease commit in agent-harbor's form: holder and heartbeat lines in the message."""
+        message = (
+            "landing queue lease\n\n"
+            + ("holder=bare-004:31337\n" f"heartbeat={heartbeat}\n" if heartbeat is not None else "")
+            + "started=900\ndepth=0\n"
+        )
         tree = git(self.checkout, "mktree", "--missing")
         commit = git(self.checkout, "commit-tree", tree, "-m", message)
         git(self.checkout, "push", "--quiet", "origin", f"{commit}:{lease_ref('proj')}")
@@ -201,21 +227,25 @@ class PrivateRefCleanupTest(unittest.TestCase):
         self.checkout = self.scratch.clone("records", self.scratch.root / "records")
         self.store = RecordStore(self.checkout, branch="main")
 
-    def test_only_refs_of_provably_gone_processes_are_pruned(self) -> None:
+    def test_only_leftover_private_refs_are_pruned(self) -> None:
+        import time
+
         head = git(self.checkout, "rev-parse", "HEAD")
         me, dead = local_identity(), gone_identity()
+        now = int(time.time())
+        base = "refs/landing-queue/store/"
         refs = {
-            "dead": f"refs/landing-queue/store/{dead.machine}-{dead.pidns}-{dead.pid}-{dead.start}-aa",
-            "live": f"refs/landing-queue/store/{me.machine}-{me.pidns}-{me.pid}-{me.start}-bb",
-            "other-ns": f"refs/landing-queue/store/{me.machine}-1-2-3-cc",
-            "foreign": "refs/landing-queue/store/not-ours",
+            "dead": f"{base}{dead.machine}-{dead.pidns}-{dead.pid}-{dead.start}-{now}-aa",
+            "live": f"{base}{me.machine}-{me.pidns}-{me.pid}-{me.start}-{now}-bb",
+            "other-ns": f"{base}{me.machine}-1-2-3-{now}-cc",
+            "other-ns-old": f"{base}{me.machine}-1-2-3-{now - 2 * 86400}-dd",
+            "foreign": f"{base}not-ours",
         }
         for ref in refs.values():
             git(self.checkout, "update-ref", ref, head)
-        self.assertEqual(self.store.prune_private_refs(), 1)
-        left = set(git(self.checkout, "for-each-ref", "--format=%(refname)", "refs/landing-queue/store/").split())
+        self.assertEqual(self.store.prune_private_refs(), 2)
+        left = set(git(self.checkout, "for-each-ref", "--format=%(refname)", base).split())
         self.assertEqual(left, {refs["live"], refs["other-ns"], refs["foreign"]})
-
 
 if __name__ == "__main__":
     unittest.main()

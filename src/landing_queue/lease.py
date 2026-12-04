@@ -36,8 +36,13 @@ interval by more than the expected clock skew plus one store round trip.
 agent-harbor's queue keeps its lease on the same ref name, as a commit
 whose message carries ``holder=<host>:<pid>`` and ``heartbeat=<unix s>``.
 Such a lease is read as held by that queue until its heartbeat is older
-than the ttl, so the two queues never land one repository at once while
-agent-harbor moves to this one.
+than :data:`AGENT_HARBOR_LEASE_STALE`. In the other direction, every lease
+commit this queue writes ends with the same two lines, so agent-harbor's
+queue sees this one as live too: ``holder=landing-queue/<name>``, with no
+``:`` (agent-harbor reads ``host:pid`` from a holder that has one, and
+would test that pid on its own host), and ``heartbeat=<now>``, or 0 when
+the lease is released. The two queues never land one repository at once
+while agent-harbor moves to this one.
 
 Times are whole Unix seconds, passed in by the caller.
 """
@@ -54,6 +59,16 @@ from landing_queue.store import RecordStore
 
 SCHEMA = "landing-queue.lease.v1"
 LEASE_FILE = "lease.toml"
+
+#: How long agent-harbor's queue treats a lease as live after its heartbeat
+#: (its land_queue.py, Config.lease_stale_seconds). A lease in its format is
+#: judged by this, never by this queue's ttl: agent-harbor renews only every
+#: 5 minutes, so a shorter window would take over a live queue.
+AGENT_HARBOR_LEASE_STALE = 900
+
+#: The longest renewal interval that agent-harbor's queue, reading this
+#: queue's heartbeat, still sees as live with margin (15 minutes stale).
+MAX_RENEW_INTERVAL = 600
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}")
 _MAX_PID = 2**22
@@ -109,6 +124,11 @@ def check_cadence(ttl: int, renew_every: int) -> None:
             f"the lease is renewed every {renew_every} s with a ttl of {ttl} s; "
             "renew at most every ttl/2"
         )
+    if renew_every > MAX_RENEW_INTERVAL:
+        raise LeaseError(
+            f"the lease is renewed every {renew_every} s; renew at most every "
+            f"{MAX_RENEW_INTERVAL} s, so agent-harbor's queue sees it as live"
+        )
 
 
 def read(store: RecordStore, repo: str, ttl: int) -> Lease | None:
@@ -139,7 +159,11 @@ def acquire(
         if old is None or (old.expires_at == 0 and not old.foreign):
             new = Lease(holder, identity, (old.generation + 1) if old else 1, now, now + ttl)
         elif (old.holder, old.identity) == (holder, identity):
-            new = Lease(holder, identity, old.generation, old.acquired_at, now + ttl)
+            # An earlier attempt of this same call may have taken it over and
+            # landed, though its push reported failure: keep why it was taken.
+            earlier = taken[0] if taken and taken[0].generation == old.generation else None
+            reason = earlier.reclaimed if earlier and old.acquired_at == now else None
+            new = Lease(holder, identity, old.generation, old.acquired_at, now + ttl, reclaimed=reason)
         elif old.expires_at < now:
             new = Lease(holder, identity, old.generation + 1, now, now + ttl, reclaimed="expired")
         elif not old.foreign and is_gone(old.identity):
@@ -149,7 +173,7 @@ def acquire(
         taken[:] = [new]
         return new
 
-    _update(store, repo, ttl, edit, f"landing: {holder} takes the {repo} lease")
+    _update(store, repo, ttl, edit, f"landing: {holder} takes the {repo} lease", holder, now)
     return taken[0]
 
 
@@ -170,7 +194,7 @@ def renew(store: RecordStore, repo: str, lease: Lease, now: int, ttl: int) -> Le
         renewed[:] = [new]
         return new
 
-    _update(store, repo, ttl, edit, f"landing: {lease.holder} renews the {repo} lease")
+    _update(store, repo, ttl, edit, f"landing: {lease.holder} renews the {repo} lease", lease.holder, now)
     return renewed[0]
 
 
@@ -182,7 +206,7 @@ def release(store: RecordStore, repo: str, lease: Lease, ttl: int) -> None:
             return old
         return Lease(old.holder, old.identity, old.generation, old.acquired_at, 0)
 
-    _update(store, repo, ttl, edit, f"landing: {lease.holder} releases the {repo} lease")
+    _update(store, repo, ttl, edit, f"landing: {lease.holder} releases the {repo} lease", lease.holder, 0)
 
 
 def _same_holding(old: Lease | None, lease: Lease) -> bool:
@@ -191,7 +215,12 @@ def _same_holding(old: Lease | None, lease: Lease) -> bool:
     )
 
 
-def _update(store: RecordStore, repo: str, ttl: int, edit, message: str) -> None:
+def commit_message(summary: str, holder: str, heartbeat: int) -> str:
+    """A lease commit's message, readable by agent-harbor's queue too."""
+    return f"{summary}\n\nholder=landing-queue/{holder.replace(':', '_')}\nheartbeat={heartbeat}\n"
+
+
+def _update(store: RecordStore, repo: str, ttl: int, edit, summary: str, holder: str, heartbeat: int) -> None:
     def edit_file(content: bytes | None, old_message: str | None) -> bytes | None:
         before = _decode(content, old_message, ttl)
         after = edit(before)
@@ -202,7 +231,7 @@ def _update(store: RecordStore, repo: str, ttl: int, edit, message: str) -> None
             raise LeaseError("the lease would not read back as written")
         return data
 
-    store.update_ref_file(lease_ref(repo), LEASE_FILE, edit_file, message)
+    store.update_ref_file(lease_ref(repo), LEASE_FILE, edit_file, commit_message(summary, holder, heartbeat))
 
 
 def _decode(content: bytes | None, message: str | None, ttl: int) -> Lease | None:
@@ -210,7 +239,7 @@ def _decode(content: bytes | None, message: str | None, ttl: int) -> Lease | Non
         return _parse(content)
     if message is None:
         return None
-    return _parse_foreign(message, ttl)
+    return _parse_foreign(message)
 
 
 # agent-harbor's lease commit message: "holder=<host>:<pid>" and
@@ -219,13 +248,15 @@ _FOREIGN_HOLDER = re.compile(r"holder=([^\s:]+):(\d+)")
 _FOREIGN_HEARTBEAT = re.compile(r"heartbeat=(\d+)")
 
 
-def _parse_foreign(message: str, ttl: int) -> Lease:
+def _parse_foreign(message: str) -> Lease:
     holder, heartbeat = _FOREIGN_HOLDER.search(message), _FOREIGN_HEARTBEAT.search(message)
     if holder is None or heartbeat is None:
         raise LeaseError("the lease ref holds neither a lease file nor a holder and heartbeat")
     beat = int(heartbeat.group(1))
     identity = ProcessIdentity(host=holder.group(1), machine="", pidns="", pid=int(holder.group(2)), start=0)
-    return Lease(f"{holder.group(1)}:{holder.group(2)}", identity, 0, beat, beat + ttl, foreign=True)
+    return Lease(
+        f"{holder.group(1)}:{holder.group(2)}", identity, 0, beat, beat + AGENT_HARBOR_LEASE_STALE, foreign=True
+    )
 
 
 def _check(holder: str, identity: ProcessIdentity, ttl: int) -> None:

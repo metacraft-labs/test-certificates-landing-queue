@@ -45,6 +45,9 @@ from landing_queue.refnames import is_branch_name
 #: How many times a write is retried after losing the race to another writer.
 MAX_ATTEMPTS = 20
 
+# A private ref older than this is a leftover, whoever made it.
+_PRIVATE_REF_MAX_AGE = 24 * 3600
+
 # Each call's private ref lives here, so concurrent calls never contend for
 # a ref and the checkout's own branches never move.
 _PRIVATE_REFS = "refs/landing-queue/store/"
@@ -125,17 +128,22 @@ class RecordStore:
 
         :meth:`snapshot` deletes its ref when it ends, but a process killed
         outright (SIGKILL, the OOM killer) cannot. Each ref's name carries
-        its process's identity (:mod:`landing_queue.processes`), so a ref is
-        deleted only when that process is provably gone: same machine, boot
-        and pid namespace as this one, and no such process. A ref named in
-        any other form was not made by this code and is left alone. Returns
-        how many were deleted.
+        its process's identity (:mod:`landing_queue.processes`) and when it
+        was made. A ref is deleted when its process is provably gone (same
+        machine, boot and pid namespace as this one, and no such process),
+        or when it is older than a day, whatever its identity: every git
+        call is bounded by a timeout far shorter, so no live call still
+        holds it. A ref named in any other form was not made by this code
+        and is left alone. Returns how many were deleted.
         """
         listed = gitcmd.git(self.checkout, "for-each-ref", "--format=%(refname)", _PRIVATE_REFS)
         pruned = 0
         for ref in listed.splitlines():
-            owner = _owner_of(ref.removeprefix(_PRIVATE_REFS))
-            if owner is not None and is_gone(owner):
+            parsed = _owner_of(ref.removeprefix(_PRIVATE_REFS))
+            if parsed is None:
+                continue
+            owner, made = parsed
+            if time.time() - made > _PRIVATE_REF_MAX_AGE or is_gone(owner):
                 gitcmd.run(self.checkout, "update-ref", "-d", ref)
                 pruned += 1
         return pruned
@@ -371,18 +379,28 @@ def _remote_moved(store: "RecordStore", parent: str | None) -> bool:
 def _private_ref() -> str:
     """A ref name no other call uses, carrying this process's identity."""
     me = local_identity()
-    return f"{_PRIVATE_REFS}{me.machine or 'unknown'}-{me.pidns or 'unknown'}-{me.pid}-{me.start}-{uuid.uuid4().hex}"
+    return (
+        f"{_PRIVATE_REFS}{me.machine or 'unknown'}-{me.pidns or 'unknown'}-{me.pid}-{me.start}"
+        f"-{int(time.time())}-{uuid.uuid4().hex}"
+    )
 
 
-def _owner_of(name: str) -> ProcessIdentity | None:
-    """The identity a private ref's name carries, if it is in this code's form."""
+def _owner_of(name: str) -> tuple[ProcessIdentity, int] | None:
+    """The identity and creation time a private ref's name carries, if in this code's form."""
     parts = name.split("-")
-    if len(parts) != 5 or not all(p.isascii() and p.isdecimal() for p in parts[2:4]):
+    if len(parts) != 6 or not all(p.isascii() and p.isdecimal() for p in parts[2:5]):
         return None
-    machine, pidns, pid, start, _ = parts
-    if machine == "unknown" or pidns == "unknown":
-        return None
-    return ProcessIdentity(host="", machine=machine, pidns=pidns, pid=int(pid), start=int(start))
+    machine, pidns, pid, start, made, _ = parts
+    # An unknown machine or namespace makes the identity unprovable; it
+    # still ages out.
+    owner = ProcessIdentity(
+        host="",
+        machine="" if machine == "unknown" else machine,
+        pidns="" if pidns == "unknown" else pidns,
+        pid=int(pid),
+        start=int(start),
+    )
+    return owner, int(made)
 
 
 def _check_path(path: str) -> None:

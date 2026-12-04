@@ -45,6 +45,9 @@ def git(cwd: Path, *args: str) -> str:
         ["git", *args],
         cwd=cwd,
         check=True,
+        # No stdin: a git command that reads it (mktree, say) must see an
+        # empty input, never wait on a terminal the test run happens to have.
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         env=git_env(),
