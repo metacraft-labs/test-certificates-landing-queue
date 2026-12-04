@@ -21,13 +21,16 @@ changes, so what it prints is not trusted. A pin may name only a separate
 checkout inside the workspace: never the workspace root, never a protected
 path (the gate checkout, the record store) or anything above or below one,
 and never through a symbolic link.
+
+On success the siblings are left **detached** at the pins, and stay there
+until the next gate moves them. The checkouts therefore belong to the
+queue: the workspace root must be the queue's own gate workspace, never one
+where people work. A checkout with work in it (tracked or untracked
+changes, or an operation in progress) is refused, never disturbed.
 """
 
 from __future__ import annotations
 
-import os
-import signal
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -84,34 +87,11 @@ def read_pins(
             printed something that is not a pin list.
     """
     try:
-        # Its own process group, so a timeout can stop the whole tree it
-        # starts (a dev shell, say), not only the direct child.
-        process = subprocess.Popen(
-            list(command),
-            cwd=gate_checkout,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=gitcmd.git_env(),
-            start_new_session=True,
-        )
+        done = gitcmd.run_command(list(command), gate_checkout, timeout)
+    except gitcmd.CommandTimeout as error:
+        raise SiblingError(f"the pins command ran longer than {timeout:g} s") from error
     except OSError as error:
         raise SiblingError(f"cannot run the pins command {command[0]!r}: {error}") from error
-    try:
-        stdout_bytes, stderr_bytes = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired as error:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        # A grandchild that left the group could still hold the pipes; never
-        # wait on it for long.
-        try:
-            process.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass
-        raise SiblingError(f"the pins command ran longer than {timeout:g} s") from error
-    done = subprocess.CompletedProcess(process.args, process.returncode, stdout_bytes, stderr_bytes)
     output = gitcmd.text(done.stdout + done.stderr)
     if done.returncode == EXIT_INCONSISTENT:
         raise PinsInconsistent(output)
@@ -152,6 +132,7 @@ def move_siblings(
     pins: list[SiblingPin],
     workspace_root: Path,
     protected: list[Path] | tuple[Path, ...] = (),
+    fetch_timeout: float = gitcmd.DEFAULT_TIMEOUT,
 ) -> None:
     """Check each sibling out, detached, at its pinned commit.
 
@@ -160,6 +141,8 @@ def move_siblings(
         workspace_root: The directory the pin paths are relative to.
         protected: Paths no pin may name, contain or lie inside: at least
             the gate checkout and the record store.
+        fetch_timeout: The limit, in seconds, for fetching one missing
+            pinned commit.
 
     Either every sibling ends at its pin, or every checkout is left where it
     was: all checks and fetches happen before any checkout moves, and a
@@ -168,7 +151,8 @@ def move_siblings(
     Raises:
         SiblingError: a pin names a protected or unsafe path, a checkout is
             missing or not the top of a git checkout, has tracked changes or
-            an operation in progress, or cannot get the pinned commit.
+            untracked files that are not ignored, an operation in progress,
+            or cannot get the pinned commit in time.
     """
     root = workspace_root.resolve()
     guarded = [Path(path).resolve() for path in protected]
@@ -176,7 +160,7 @@ def move_siblings(
     for pin, checkout in checkouts:
         _require_idle(pin, checkout)
     for pin, checkout in checkouts:
-        _ensure_commit(pin, checkout)
+        _ensure_commit(pin, checkout, fetch_timeout)
 
     moved: list[tuple[Path, _Position]] = []
     try:
@@ -229,15 +213,21 @@ def _checkout(root: Path, guarded: list[Path], pin: SiblingPin) -> Path:
 
 def _require_idle(pin: SiblingPin, checkout: Path) -> None:
     """Refuse a checkout whose owner has work the move could disturb."""
-    changes = gitcmd.git(checkout, "status", "--porcelain", "--untracked-files=no")
+    # Tracked changes and untracked files that are not ignored both make
+    # the gate build something other than the pinned tree. Ignored files
+    # (build output) may stay.
+    changes = gitcmd.git(checkout, "status", "--porcelain", "--untracked-files=all")
     if changes:
+        kind = "tracked changes" if any(not line.startswith("??") for line in changes.splitlines()) else "untracked files"
         raise SiblingError(
-            f"{pin.path}: has tracked changes, so it was not moved to {pin.commit[:12]}:\n{changes}"
+            f"{pin.path}: has {kind}, so it was not moved to {pin.commit[:12]}:\n{changes}"
         )
     # Files flagged skip-worktree ("S") or assume-unchanged (lower case) hide
     # their changes from `git status`; see git-ls-files(1), option -v. A
     # sparse checkout flags every file outside its cone skip-worktree, and
-    # git manages those itself, so there only assume-unchanged counts.
+    # git manages those itself, so there only assume-unchanged counts. That
+    # also lets through a file flagged skip-worktree by hand inside the
+    # cone, which this check cannot tell apart.
     sparse = gitcmd.try_git(checkout, "config", "--bool", "core.sparseCheckout") == "true"
     flagged = [
         line[2:]
@@ -248,16 +238,21 @@ def _require_idle(pin: SiblingPin, checkout: Path) -> None:
         raise SiblingError(
             f"{pin.path}: has files flagged skip-worktree or assume-unchanged: {', '.join(flagged[:5])}"
         )
-    for marker in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"):
+    for marker in (
+        "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply",
+    ):
         # --git-path prints a path relative to the checkout, not to us.
         if (checkout / gitcmd.git(checkout, "rev-parse", "--git-path", marker)).exists():
             raise SiblingError(f"{pin.path}: has an operation in progress ({marker})")
 
 
-def _ensure_commit(pin: SiblingPin, checkout: Path) -> None:
+def _ensure_commit(pin: SiblingPin, checkout: Path, timeout: float) -> None:
     if _has_commit(checkout, pin.commit):
         return
-    fetched = gitcmd.run(checkout, "fetch", "--quiet", "origin", pin.commit)
+    try:
+        fetched = gitcmd.run(checkout, "fetch", "--quiet", "origin", pin.commit, timeout=timeout)
+    except gitcmd.GitError as error:
+        raise SiblingError(f"{pin.path}: fetching {pin.commit[:12]} failed: {error}") from error
     if fetched.returncode != 0 or not _has_commit(checkout, pin.commit):
         raise SiblingError(
             f"{pin.path}: commit {pin.commit[:12]} is not in the checkout and origin did not "
@@ -295,6 +290,12 @@ def _restore(moved: list[tuple[Path, _Position]]) -> list[str]:
     """
     failures = []
     for checkout, original in reversed(moved):
+        # A checkout whose own move failed before touching anything is
+        # already where it was; restoring it would only meet the same fault.
+        if _current_position(checkout) == original and not gitcmd.try_git(
+            checkout, "status", "--porcelain", "--untracked-files=no"
+        ):
+            continue
         done = gitcmd.run(checkout, "checkout", "--quiet", "--detach", original.commit)
         if done.returncode == 0 and original.ref is not None:
             if gitcmd.try_git(checkout, "rev-parse", "--verify", "--quiet", original.ref) == original.commit:

@@ -9,7 +9,11 @@ three hazards:
   working directory. :func:`git_env` removes them, so ``cwd`` alone decides
   the repository.
 * **A prompt.** The queue runs unattended, so git must never wait for
-  credentials (``GIT_TERMINAL_PROMPT=0``) or read standard input.
+  credentials (``GIT_TERMINAL_PROMPT=0``) or read standard input, and ssh,
+  which opens the terminal itself to ask about a host key or a passphrase,
+  runs in batch mode unless the caller chose an ssh command.
+* **An unbounded wait.** Every command has a timeout, and a command that
+  exceeds it is killed with its whole process group (:func:`run_command`).
 * **Undecodable output.** Output is decoded as UTF-8 with replacement, so a
   stray byte becomes part of an error message instead of an exception of
   another type. Callers that need the exact bytes ask for them.
@@ -21,8 +25,13 @@ The variable list is git's own: git(1), "ENVIRONMENT VARIABLES"
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 from pathlib import Path
+
+#: The default limit for one git command, in seconds. Local commands take a
+#: fraction of a second; this bounds a fetch or a push that stalls.
+DEFAULT_TIMEOUT = 600.0
 
 # Variables that point git at a repository, index, object store or config
 # other than the one its working directory implies.
@@ -37,6 +46,13 @@ _REDIRECTING = (
     "GIT_PREFIX",
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_COUNT",
+    # These change what a read of the object store returns.
+    "GIT_REPLACE_REF_BASE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_GRAFT_FILE",
+    "GIT_SHALLOW_FILE",
+    # Set inside receive hooks; points at a quarantined object directory.
+    "GIT_QUARANTINE_PATH",
 )
 
 
@@ -53,23 +69,63 @@ def git_env() -> dict[str, str]:
         if not key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
     }
     env["GIT_TERMINAL_PROMPT"] = "0"
+    env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
     return env
 
 
-def run(cwd: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+class CommandTimeout(Exception):
+    """A command ran longer than its timeout and was killed."""
+
+
+def run_command(
+    argv: list[str], cwd: Path, timeout: float
+) -> subprocess.CompletedProcess[bytes]:
+    """Run ``argv`` in its own process group, with no stdin and a timeout.
+
+    On a timeout the whole group is killed, so a command's children (a
+    dev shell, an ssh connection) do not outlive it.
+
+    Raises:
+        OSError: the command could not be started.
+        CommandTimeout: it ran longer than ``timeout`` seconds.
+    """
+    process = subprocess.Popen(
+        argv,
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=git_env(),
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        # A grandchild that left the group could still hold the pipes;
+        # never wait on it for long.
+        try:
+            process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        raise CommandTimeout(f"{argv[0]} ran longer than {timeout:g} s") from None
+    return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+
+
+def run(cwd: Path, *args: str, timeout: float = DEFAULT_TIMEOUT) -> subprocess.CompletedProcess[bytes]:
     """Run ``git <args>`` in ``cwd`` and return the finished process.
 
     Raises:
-        GitError: git itself could not be started.
+        GitError: git could not be started, or ran longer than ``timeout``
+            seconds (the message says "longer than").
     """
     try:
-        return subprocess.run(
-            ["git", *args],
-            cwd=cwd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            env=git_env(),
-        )
+        return run_command(["git", *args], cwd, timeout)
+    except CommandTimeout as error:
+        raise GitError(f"git {' '.join(args)} in {cwd}: {error}") from error
     except OSError as error:
         raise GitError(f"cannot run git in {cwd}: {error}") from error
 

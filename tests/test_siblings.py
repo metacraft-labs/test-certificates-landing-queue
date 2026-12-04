@@ -188,11 +188,38 @@ class MoveSiblingsTest(unittest.TestCase):
         self.assertEqual(self.head(), self.first)
         self.assertEqual((self.sibling / "README").read_text(), "edited\n")
 
-    def test_untracked_files_do_not_block(self) -> None:
+    def test_untracked_files_are_refused_and_named(self) -> None:
         second = self.scratch.commit_on_origin("lib", "f", "2\n")
-        (self.sibling / "build-cache").write_text("x\n")
+        (self.sibling / "scratch.rs").write_text("x\n")
+        with self.assertRaises(SiblingError) as caught:
+            move_siblings([SiblingPin("libs/lib", second)], self.workspace)
+        self.assertIn("scratch.rs", str(caught.exception))
+        self.assertEqual(self.head(), self.first)
+
+    def test_ignored_files_do_not_block(self) -> None:
+        second = self.scratch.commit_on_origin("lib", "f", "2\n")
+        (Path(git(self.sibling, "rev-parse", "--absolute-git-dir")) / "info" / "exclude").write_text("/build/\n")
+        (self.sibling / "build").mkdir()
+        (self.sibling / "build" / "out.o").write_text("x\n")
         move_siblings([SiblingPin("libs/lib", second)], self.workspace)
         self.assertEqual(self.head(), second)
+        self.assertTrue((self.sibling / "build" / "out.o").exists())
+
+    def test_a_bisect_in_progress_is_refused(self) -> None:
+        (Path(git(self.sibling, "rev-parse", "--absolute-git-dir")) / "BISECT_LOG").write_text("# bisect\n")
+        with self.assertRaises(SiblingError) as caught:
+            move_siblings([SiblingPin("libs/lib", self.first)], self.workspace)
+        self.assertIn("BISECT_LOG", str(caught.exception))
+
+    def test_a_stalled_fetch_times_out(self) -> None:
+        hang = self.scratch.root / "hang.sh"
+        hang.write_text("#!/bin/sh\nsleep 60\n")
+        hang.chmod(0o755)
+        git(self.sibling, "config", "remote.origin.uploadpack", str(hang))
+        with self.assertRaises(SiblingError) as caught:
+            move_siblings([SiblingPin("libs/lib", "e" * 40)], self.workspace, fetch_timeout=1.0)
+        self.assertIn("longer than", str(caught.exception))
+        self.assertEqual(self.head(), self.first)
 
     def test_missing_checkout(self) -> None:
         with self.assertRaises(SiblingError) as caught:
@@ -304,6 +331,10 @@ class MoveSeveralSiblingsTest(unittest.TestCase):
         branch = ref.removeprefix("refs/heads/") if ref else "HEAD"
         return branch, git(checkout, "rev-parse", "HEAD")
 
+    def block_checkout(self, name: str) -> None:
+        git_dir = Path(git(self.workspace / name, "rev-parse", "--absolute-git-dir"))
+        (git_dir / "index.lock").write_text("")
+
     def assertUnmoved(self) -> None:
         for name in ("a", "b"):
             checkout = self.workspace / name
@@ -321,9 +352,9 @@ class MoveSeveralSiblingsTest(unittest.TestCase):
     def test_a_failed_checkout_restores_the_ones_already_moved(self) -> None:
         a2 = self.scratch.commit_on_origin("a", "f", "2\n")
         b2 = self.scratch.commit_on_origin("b", "f", "2\n")
-        # An untracked file where the pinned commit has a tracked one makes
-        # git refuse the checkout of b, after a has already moved.
-        (self.workspace / "b" / "f").write_text("untracked, in the way\n")
+        # A stale index.lock makes git refuse the checkout of b, after a has
+        # already moved; nothing before the checkout needs that lock.
+        self.block_checkout("b")
         with self.assertRaises(SiblingError) as caught:
             move_siblings([SiblingPin("a", a2), SiblingPin("b", b2)], self.workspace)
         self.assertIn("restored", str(caught.exception))
@@ -333,7 +364,7 @@ class MoveSeveralSiblingsTest(unittest.TestCase):
         git(self.workspace / "a", "tag", "main")
         a2 = self.scratch.commit_on_origin("a", "f", "2\n")
         b2 = self.scratch.commit_on_origin("b", "f", "2\n")
-        (self.workspace / "b" / "f").write_text("untracked, in the way\n")
+        self.block_checkout("b")
         with self.assertRaises(SiblingError) as caught:
             move_siblings([SiblingPin("a", a2), SiblingPin("b", b2)], self.workspace)
         self.assertNotIn("NOT restored", str(caught.exception))
@@ -346,7 +377,7 @@ class MoveSeveralSiblingsTest(unittest.TestCase):
         git(self.workspace / "a", "checkout", "--quiet", "--detach")
         a2 = self.scratch.commit_on_origin("a", "f", "2\n")
         b2 = self.scratch.commit_on_origin("b", "f", "2\n")
-        (self.workspace / "b" / "f").write_text("untracked, in the way\n")
+        self.block_checkout("b")
         with self.assertRaises(SiblingError):
             move_siblings([SiblingPin("a", a2), SiblingPin("b", b2)], self.workspace)
         self.assertEqual(self.branch_and_head("a"), ("HEAD", self.start["a"]))

@@ -1,0 +1,65 @@
+"""Running git: no inherited repository, no prompt, no unbounded wait.
+
+Uses real git and a real local remote whose upload-pack never answers;
+nothing is mocked.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+import unittest
+
+from gitfixture import Scratch, git, pin_git_environment
+
+from landing_queue import gitcmd
+
+
+class GitEnvTest(unittest.TestCase):
+    def setUp(self) -> None:
+        pin_git_environment()
+
+    def test_ssh_never_prompts_by_default(self) -> None:
+        os.environ.pop("GIT_SSH_COMMAND", None)
+        self.assertEqual(gitcmd.git_env()["GIT_SSH_COMMAND"], "ssh -o BatchMode=yes")
+
+    def test_a_callers_ssh_command_is_kept(self) -> None:
+        os.environ["GIT_SSH_COMMAND"] = "ssh -i key"
+        self.addCleanup(os.environ.pop, "GIT_SSH_COMMAND", None)
+        self.assertEqual(gitcmd.git_env()["GIT_SSH_COMMAND"], "ssh -i key")
+
+    def test_object_store_redirections_are_dropped(self) -> None:
+        for name in ("GIT_REPLACE_REF_BASE", "GIT_NO_REPLACE_OBJECTS", "GIT_GRAFT_FILE",
+                     "GIT_SHALLOW_FILE", "GIT_QUARANTINE_PATH", "GIT_DIR"):
+            os.environ[name] = "x"
+            self.addCleanup(os.environ.pop, name, None)
+        env = gitcmd.git_env()
+        for name in ("GIT_REPLACE_REF_BASE", "GIT_NO_REPLACE_OBJECTS", "GIT_GRAFT_FILE",
+                     "GIT_SHALLOW_FILE", "GIT_QUARANTINE_PATH", "GIT_DIR"):
+            self.assertNotIn(name, env)
+
+
+class TimeoutTest(unittest.TestCase):
+    def setUp(self) -> None:
+        pin_git_environment()
+        self.scratch = Scratch()
+        self.addCleanup(self.scratch.close)
+        self.scratch.origin("lib")
+        self.clone = self.scratch.clone("lib", self.scratch.root / "clone")
+        # A remote that accepts the connection and never answers: git runs
+        # the configured upload-pack locally, and this one only sleeps.
+        hang = self.scratch.root / "hang.sh"
+        hang.write_text("#!/bin/sh\nsleep 60\n")
+        hang.chmod(0o755)
+        git(self.clone, "config", "remote.origin.uploadpack", str(hang))
+
+    def test_a_stalled_fetch_times_out(self) -> None:
+        started = time.monotonic()
+        with self.assertRaises(gitcmd.GitError) as caught:
+            gitcmd.run(self.clone, "fetch", "origin", timeout=1.0)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertIn("longer than", str(caught.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

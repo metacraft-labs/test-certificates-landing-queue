@@ -21,6 +21,14 @@ Its rules are settings and commands (argv lists), never code the queue
 imports: a project in any language can plug in, and the queue never runs a
 candidate's code in its own process.
 
+**The trust boundary covers the settings, not the commands.** A command's
+argv comes from the landing tip, but when it names a script in the tree
+(``scripts/pins.py``), the version that runs is the one in the tree the
+command runs on, which may hold a candidate's changes. That is accepted
+because the gate runs candidate code anyway, and the queue treats such a
+command's output as untrusted. No later check may rely on a command being
+the landing tip's.
+
 The file format is TOML 1.0 (https://toml.io/en/v1.0.0), parsed with the
 standard library's :mod:`tomllib`.
 """
