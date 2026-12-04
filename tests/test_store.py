@@ -1,0 +1,116 @@
+"""The record store: compare-and-swap writes that never touch a working tree.
+
+A session host keeps one checkout of the record store that several sessions
+use at once, so a write must never depend on, or change, that checkout's
+working tree or index. Uses real git repositories; nothing is mocked.
+"""
+
+from __future__ import annotations
+
+import threading
+import unittest
+
+from gitfixture import Scratch, git, pin_git_environment
+
+from landing_queue.store import RecordStore, StoreError
+
+
+class RecordStoreTest(unittest.TestCase):
+    def setUp(self) -> None:
+        pin_git_environment()
+        self.scratch = Scratch()
+        self.addCleanup(self.scratch.close)
+        self.scratch.origin("records")
+        self.checkout = self.scratch.clone("records", self.scratch.root / "host" / "records")
+        self.store = RecordStore(self.checkout, branch="main")
+
+    def test_write_then_read(self) -> None:
+        self.store.update("landing/r/branches/a.toml", lambda old: b"x = 1\n", "add a")
+        self.assertEqual(self.store.read("landing/r/branches/a.toml"), b"x = 1\n")
+
+    def test_missing_file_reads_as_none(self) -> None:
+        self.assertIsNone(self.store.read("landing/r/branches/none.toml"))
+
+    def test_update_sees_the_current_value(self) -> None:
+        self.store.update("f", lambda old: b"1", "one")
+        seen = []
+        self.store.update("f", lambda old: (seen.append(old), old + b"2")[1], "two")
+        self.assertEqual(seen, [b"1"])
+        self.assertEqual(self.store.read("f"), b"12")
+
+    def test_the_write_reaches_the_remote(self) -> None:
+        self.store.update("f", lambda old: b"v", "v")
+        other = self.scratch.clone("records", self.scratch.root / "other")
+        self.assertEqual((other / "f").read_bytes(), b"v")
+
+    def test_the_working_tree_and_index_are_untouched(self) -> None:
+        (self.checkout / "README").write_text("local edit\n")
+        git(self.checkout, "add", "README")
+        head = git(self.checkout, "rev-parse", "HEAD")
+        self.store.update("f", lambda old: b"v", "v")
+        self.assertEqual((self.checkout / "README").read_text(), "local edit\n")
+        self.assertEqual(git(self.checkout, "diff", "--cached", "--name-only"), "README")
+        self.assertEqual(git(self.checkout, "rev-parse", "HEAD"), head)
+        self.assertFalse((self.checkout / "f").exists())
+
+    def test_a_lost_race_is_retried_on_the_new_value(self) -> None:
+        other = RecordStore(self.scratch.clone("records", self.scratch.root / "other"), branch="main")
+        calls = []
+
+        def edit(old: bytes | None) -> bytes:
+            calls.append(old)
+            if len(calls) == 1:
+                # Another writer lands between our read and our push.
+                other.update("f", lambda o: b"theirs\n", "theirs")
+            return (old or b"") + b"ours\n"
+
+        self.store.update("f", edit, "ours")
+        self.assertEqual(calls, [None, b"theirs\n"])
+        self.assertEqual(self.store.read("f"), b"theirs\nours\n")
+
+    def test_concurrent_writers_lose_nothing(self) -> None:
+        stores = [
+            RecordStore(self.scratch.clone("records", self.scratch.root / f"w{i}"), branch="main")
+            for i in range(4)
+        ]
+
+        def writer(index: int, store: RecordStore) -> None:
+            store.update(f"files/{index}", lambda old: f"{index}\n".encode(), f"write {index}")
+
+        threads = [threading.Thread(target=writer, args=(i, s)) for i, s in enumerate(stores)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        for index in range(4):
+            self.assertEqual(self.store.read(f"files/{index}"), f"{index}\n".encode())
+
+    def test_an_edit_returning_none_deletes(self) -> None:
+        self.store.update("f", lambda old: b"v", "v")
+        self.store.update("f", lambda old: None, "rm")
+        self.assertIsNone(self.store.read("f"))
+
+    def test_no_change_makes_no_commit(self) -> None:
+        self.store.update("f", lambda old: b"v", "v")
+        before = git(self.checkout, "ls-remote", "origin", "refs/heads/main").split()[0]
+        self.store.update("f", lambda old: old, "same")
+        self.assertEqual(git(self.checkout, "ls-remote", "origin", "refs/heads/main").split()[0], before)
+
+    def test_paths_must_stay_inside_the_store(self) -> None:
+        for bad in ("/abs", "../up", "a/../b", "", "a//b", ".git/config"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(StoreError):
+                    self.store.read(bad)
+
+    def test_list_names_under_a_directory(self) -> None:
+        self.store.update("landing/r/branches/a.toml", lambda old: b"1", "a")
+        self.store.update("landing/r/branches/feat/x.toml", lambda old: b"2", "x")
+        self.assertEqual(
+            sorted(self.store.list("landing/r/branches")),
+            ["landing/r/branches/a.toml", "landing/r/branches/feat/x.toml"],
+        )
+        self.assertEqual(self.store.list("landing/none"), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

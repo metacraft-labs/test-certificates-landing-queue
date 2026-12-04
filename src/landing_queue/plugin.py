@@ -35,13 +35,13 @@ standard library's :mod:`tomllib`.
 
 from __future__ import annotations
 
-import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from landing_queue import gitcmd
+from landing_queue.refnames import is_branch_name
 
 #: The plug-in's path, relative to the root of the landing branch's tree.
 PLUGIN_FILE = ".landing-queue.toml"
@@ -156,7 +156,7 @@ def parse_plugin(text: str) -> Plugin:
     _reject_unknown_keys(data)
 
     landing_branch = data.get("landing_branch")
-    if not isinstance(landing_branch, str) or not _is_branch_name(landing_branch):
+    if not isinstance(landing_branch, str) or not is_branch_name(landing_branch):
         raise PluginError(
             "landing_branch is required, and must be a short branch name such as \"agents\""
         )
@@ -197,22 +197,3 @@ def _command(name: str, value: Any) -> tuple[str, ...]:
     ):
         raise PluginError(f"{name} must be a command: a non-empty list of non-empty strings")
     return tuple(value)
-
-
-# The parts of git's ref-name rules (git-check-ref-format(1),
-# https://git-scm.com/docs/git-check-ref-format) that a short branch name can
-# break, plus two of our own: no "refs/" prefix, because the plug-in names a
-# branch, not a ref; and not "HEAD", which git would read as the current
-# checkout rather than a branch.
-_FORBIDDEN_IN_REF = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{|//")
-
-
-def _is_branch_name(name: str) -> bool:
-    if not name or name in ("@", "HEAD") or name.startswith(("-", "/", "refs/")):
-        return False
-    if name.endswith(("/", ".")) or _FORBIDDEN_IN_REF.search(name):
-        return False
-    return all(
-        part and not part.startswith(".") and not part.endswith(".lock")
-        for part in name.split("/")
-    )

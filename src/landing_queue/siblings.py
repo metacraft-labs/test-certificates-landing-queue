@@ -35,6 +35,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from landing_queue import gitcmd
+from landing_queue.refnames import is_commit_id
 
 #: The pins command's exit status for "this tree's pins are inconsistent".
 EXIT_INCONSISTENT = 2
@@ -44,9 +45,6 @@ EXIT_INCONSISTENT = 2
 #: before that ceiling exists.
 DEFAULT_PINS_TIMEOUT = 900.0
 
-# A full commit id: SHA-1 (40) or SHA-256 (64) hex, lower case as git prints it.
-_COMMIT_LENGTHS = (40, 64)
-_HEX = frozenset("0123456789abcdef")
 
 
 class SiblingError(Exception):
@@ -119,7 +117,7 @@ def parse_pins(text: str) -> list[SiblingPin]:
             raise SiblingError(
                 f"pins line {number}: {path!r} is not a relative path inside the workspace"
             )
-        if len(commit) not in _COMMIT_LENGTHS or not set(commit) <= _HEX:
+        if not is_commit_id(commit):
             raise SiblingError(f"pins line {number}: {commit!r} is not a full commit id")
         if path in seen:
             raise SiblingError(f"pins line {number}: {path!r} is pinned twice")

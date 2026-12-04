@@ -116,9 +116,17 @@ class CommandTimeout(Exception):
 
 
 def run_command(
-    argv: list[str], cwd: Path, timeout: float
+    argv: list[str],
+    cwd: Path,
+    timeout: float,
+    extra_env: dict[str, str] | None = None,
+    input_bytes: bytes | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
-    """Run ``argv`` in its own process group, with no stdin and a timeout.
+    """Run ``argv`` in its own process group, with a timeout.
+
+    Standard input is ``input_bytes``, or empty. ``extra_env`` is applied
+    on top of :func:`git_env`, after its redirections are removed, so a
+    caller can still choose a private index deliberately.
 
     On a timeout the whole group is killed, so a command's children (a
     dev shell, an ssh connection) do not outlive it.
@@ -127,17 +135,19 @@ def run_command(
         OSError: the command could not be started.
         CommandTimeout: it ran longer than ``timeout`` seconds.
     """
+    env = git_env(cwd)
+    env.update(extra_env or {})
     process = subprocess.Popen(
         argv,
         cwd=cwd,
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL if input_bytes is None else subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        env=git_env(cwd),
+        env=env,
         start_new_session=True,
     )
     try:
-        stdout, stderr = process.communicate(timeout=timeout)
+        stdout, stderr = process.communicate(input=input_bytes, timeout=timeout)
     except subprocess.TimeoutExpired:
         leader_exited = process.poll() is not None
         _stop_group(process)
@@ -175,7 +185,13 @@ def _stop_group(process: subprocess.Popen[bytes]) -> None:
             continue
 
 
-def run(cwd: Path, *args: str, timeout: float = DEFAULT_TIMEOUT) -> subprocess.CompletedProcess[bytes]:
+def run(
+    cwd: Path,
+    *args: str,
+    timeout: float = DEFAULT_TIMEOUT,
+    extra_env: dict[str, str] | None = None,
+    input_bytes: bytes | None = None,
+) -> subprocess.CompletedProcess[bytes]:
     """Run ``git <args>`` in ``cwd`` and return the finished process.
 
     Raises:
@@ -183,7 +199,7 @@ def run(cwd: Path, *args: str, timeout: float = DEFAULT_TIMEOUT) -> subprocess.C
             seconds (the message says "longer than").
     """
     try:
-        return run_command(["git", *args], cwd, timeout)
+        return run_command(["git", *args], cwd, timeout, extra_env, input_bytes)
     except CommandTimeout as error:
         raise GitError(f"git {' '.join(args)} in {cwd}: {error}") from error
     except OSError as error:
@@ -195,14 +211,14 @@ def text(data: bytes) -> str:
     return data.decode("utf-8", errors="replace").strip()
 
 
-def git(cwd: Path, *args: str) -> str:
+def git(cwd: Path, *args: str, extra_env: dict[str, str] | None = None) -> str:
     """Run git and return its decoded, stripped standard output.
 
     Raises:
         GitError: git could not start or exited non-zero; the message holds
             its standard error.
     """
-    done = run(cwd, *args)
+    done = run(cwd, *args, extra_env=extra_env)
     if done.returncode != 0:
         raise GitError(f"git {' '.join(args)} in {cwd} failed: {text(done.stderr)}")
     return text(done.stdout)

@@ -1,0 +1,88 @@
+"""The register and close commands, end to end against real repositories."""
+
+from __future__ import annotations
+
+import io
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+
+from gitfixture import Scratch, git, pin_git_environment
+
+from landing_queue.cli import main
+from landing_queue.registry import entry
+from landing_queue.store import RecordStore
+
+
+class CliTest(unittest.TestCase):
+    def setUp(self) -> None:
+        pin_git_environment()
+        self.scratch = Scratch()
+        self.addCleanup(self.scratch.close)
+        self.scratch.origin("records")
+        self.records = self.scratch.clone("records", self.scratch.root / "records")
+        self.scratch.origin("proj")
+        self.project = self.scratch.clone("proj", self.scratch.root / "proj")
+        git(self.project, "switch", "--quiet", "-c", "feat")
+        (self.project / "f").write_text("f\n")
+        git(self.project, "add", "f")
+        git(self.project, "commit", "--quiet", "-m", "f")
+        git(self.project, "push", "--quiet", "origin", "feat")
+        self.tip = git(self.project, "rev-parse", "HEAD")
+
+    def run_cli(self, *args: str) -> tuple[int, str]:
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(out):
+            code = main(list(args))
+        return code, out.getvalue()
+
+    def store(self) -> RecordStore:
+        return RecordStore(self.records, branch="main")
+
+    def test_register_then_close(self) -> None:
+        code, out = self.run_cli(
+            "register", "--store", str(self.records), "--repo", "proj", "--branch", "feat",
+            "--session", "host:win", "--manager", "mgr-host:mgr", "--target", "main",
+        )
+        self.assertEqual(code, 0, out)
+        got = entry(self.store(), "proj", "feat")
+        self.assertEqual((got.session, got.target, got.state), ("host:win@mgr-host:mgr", "main", "active"))
+
+        code, out = self.run_cli(
+            "close", "--store", str(self.records), "--repo", "proj", "--branch", "feat",
+            "--project", str(self.project),
+        )
+        self.assertEqual(code, 0, out)
+        got = entry(self.store(), "proj", "feat")
+        self.assertEqual((got.state, got.closed_tip), ("closed", self.tip))
+
+    def test_close_of_a_branch_the_remote_lacks(self) -> None:
+        self.run_cli(
+            "register", "--store", str(self.records), "--repo", "proj", "--branch", "gone",
+            "--session", "h:w",
+        )
+        code, out = self.run_cli(
+            "close", "--store", str(self.records), "--repo", "proj", "--branch", "gone",
+            "--project", str(self.project),
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("gone", out)
+
+    def test_a_bad_name_is_a_clear_error(self) -> None:
+        code, out = self.run_cli(
+            "register", "--store", str(self.records), "--repo", "proj", "--branch", "a..b",
+            "--session", "h:w",
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("not a branch name", out)
+
+    def test_the_store_branch_defaults_to_the_store_clones_default(self) -> None:
+        code, out = self.run_cli(
+            "register", "--store", str(self.records), "--repo", "proj", "--branch", "feat",
+            "--session", "h:w",
+        )
+        self.assertEqual(code, 0, out)
+        self.assertIsNotNone(entry(self.store(), "proj", "feat"))
+
+
+if __name__ == "__main__":
+    unittest.main()
