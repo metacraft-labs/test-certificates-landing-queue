@@ -1,0 +1,60 @@
+# test-certificates-landing-queue
+
+A landing queue for git repositories whose landing branch takes many
+concurrent pushes, such as a branch that a fleet of coding agents lands on.
+
+> **Status:** under construction. Nothing here is usable yet.
+
+## The problem
+
+When many contributors push to one branch, and each push must first pass a
+long check suite, a push loses whenever someone else lands while its checks
+run. Each loser merges the new tip and runs the whole suite again. Under load,
+a change can lose many races in a row with every attempt green.
+
+## What the queue does
+
+Contributors register a branch and push it. The queue:
+
+1. collects the registered branches that have new commits;
+2. merges a batch of them onto the landing branch, one merge commit per
+   branch;
+3. runs the project's checks once, on the merged result;
+4. pushes the result with a compare-and-swap, so it lands only if the
+   landing branch has not moved;
+5. reports each landing, and bounces a branch that conflicts or fails, with
+   the reason, to its owner.
+
+The queue is an optimisation, not a gate. Direct pushes to the landing
+branch stay allowed; a hook warns a direct pusher while a queue run is in
+progress, and the queue re-runs its batch if the branch moves under it.
+
+## Test certificates as evidence
+
+A [test certificate](https://github.com/metacraft-labs/test-certificates-spec)
+is a signed record that a named set of checks passed on an exact content of
+the repository. A contributor who has merged the current landing tip and run
+the checks locally can push a certificate with the branch. When the
+certificate covers exactly the tree the queue would land, the queue lands it
+without running those checks again.
+
+This repository depends on the test-certificate standard and on nothing else.
+
+## Project plug-ins
+
+Each repository describes its own rules in a `.landing-queue.toml` file on
+its landing branch: the command that runs its checks, files that are
+generated from the rest of the tree and are regenerated rather than merged,
+which changes count as documentation-only, and how to notify people. The
+queue reads that file from the landing branch, never from a candidate branch.
+
+## A GitHub App per organisation
+
+The queue pushes as a GitHub App, so its merges have an identity of their
+own. This project publishes the App's manifest; each organisation creates
+its own App from it and keeps its own private key. No central service holds
+anyone's key.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](./LICENSE).
