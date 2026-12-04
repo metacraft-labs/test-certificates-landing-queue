@@ -1,0 +1,178 @@
+"""The plug-in file: read from the landing tip, validated, never guessed.
+
+Uses real git repositories (see ``gitfixture``); nothing is mocked.
+"""
+
+from __future__ import annotations
+
+import os
+import unittest
+
+from gitfixture import Scratch, git, pin_git_environment
+
+from landing_queue.plugin import PLUGIN_FILE, Plugin, PluginError, load_plugin, parse_plugin
+
+MINIMAL = 'landing_branch = "agents"\n'
+
+FULL = """\
+landing_branch = "agents"
+
+[store]
+hint = "https://example.invalid/records.git"
+
+[siblings]
+pins = ["scripts/pins.sh", "--all"]
+"""
+
+
+class ParsePluginTest(unittest.TestCase):
+    def test_minimal_file(self) -> None:
+        plugin = parse_plugin(MINIMAL)
+        self.assertEqual(plugin, Plugin(landing_branch="agents", store_hint=None, sibling_pins=None))
+
+    def test_full_file(self) -> None:
+        plugin = parse_plugin(FULL)
+        self.assertEqual(plugin.landing_branch, "agents")
+        self.assertEqual(plugin.store_hint, "https://example.invalid/records.git")
+        self.assertEqual(plugin.sibling_pins, ("scripts/pins.sh", "--all"))
+
+    def assertRefused(self, text: str, fragment: str) -> None:
+        with self.assertRaises(PluginError) as caught:
+            parse_plugin(text)
+        self.assertIn(fragment, str(caught.exception))
+
+    def test_not_toml(self) -> None:
+        self.assertRefused("landing_branch = \n", "not valid TOML")
+
+    def test_landing_branch_required(self) -> None:
+        self.assertRefused("[store]\nhint = \"x\"\n", "landing_branch")
+
+    def test_landing_branch_must_be_a_branch_name(self) -> None:
+        for bad in (
+            '""', '"has space"', '"a..b"', '"-dash"', '"refs/heads/agents"', "3",
+            '"HEAD"', '"a.lock/b"', '"x.lock"', '"a/.hidden"',
+        ):
+            with self.subTest(bad=bad):
+                self.assertRefused(f"landing_branch = {bad}\n", "landing_branch")
+
+    def test_unknown_top_level_key(self) -> None:
+        self.assertRefused(MINIMAL + "batch_size = 4\n", "unknown key 'batch_size'")
+
+    def test_unknown_key_in_a_table(self) -> None:
+        self.assertRefused(MINIMAL + "[store]\nhint = \"x\"\nmirror = \"y\"\n", "unknown key 'store.mirror'")
+
+    def test_unknown_table(self) -> None:
+        self.assertRefused(MINIMAL + "[gates]\nstep = [\"x\"]\n", "unknown key 'gates'")
+
+    def test_table_given_as_a_value(self) -> None:
+        self.assertRefused(MINIMAL + "store = \"x\"\n", "'store' must be a table")
+
+    def test_store_hint_must_be_a_nonempty_string(self) -> None:
+        for bad in ('""', "1", "[\"x\"]"):
+            with self.subTest(bad=bad):
+                self.assertRefused(MINIMAL + f"[store]\nhint = {bad}\n", "store.hint")
+
+    def test_pins_must_be_a_nonempty_command(self) -> None:
+        for bad in ("[]", '"scripts/pins.sh"', '["ok", ""]', '["ok", 3]'):
+            with self.subTest(bad=bad):
+                self.assertRefused(MINIMAL + f"[siblings]\npins = {bad}\n", "siblings.pins")
+
+
+class LoadPluginTest(unittest.TestCase):
+    """The queue reads the plug-in from the landing tip, never elsewhere."""
+
+    def setUp(self) -> None:
+        pin_git_environment()
+        self.scratch = Scratch()
+        self.addCleanup(self.scratch.close)
+        self.scratch.origin("project")
+        self.repo = self.scratch.clone("project", self.scratch.root / "gate" / "project")
+
+    def commit_plugin(self, text: str) -> str:
+        (self.repo / PLUGIN_FILE).write_text(text)
+        git(self.repo, "add", PLUGIN_FILE)
+        git(self.repo, "commit", "--quiet", "-m", "plug-in")
+        return git(self.repo, "rev-parse", "HEAD")
+
+    def test_reads_the_named_commit_not_the_working_tree(self) -> None:
+        tip = self.commit_plugin(MINIMAL)
+        # A candidate's version of the file sits in the working tree; the
+        # queue must not see it.
+        (self.repo / PLUGIN_FILE).write_text(MINIMAL + "[siblings]\npins = [\"evil\"]\n")
+        self.assertEqual(load_plugin(self.repo, tip).sibling_pins, None)
+
+    def test_reads_the_landing_tip_not_a_candidate_branch(self) -> None:
+        tip = self.commit_plugin(MINIMAL)
+        git(self.repo, "switch", "--quiet", "-c", "candidate")
+        self.commit_plugin(MINIMAL + "[siblings]\npins = [\"evil\"]\n")
+        self.assertEqual(load_plugin(self.repo, tip).sibling_pins, None)
+
+    def test_missing_file_is_an_error(self) -> None:
+        tip = git(self.repo, "rev-parse", "HEAD")
+        with self.assertRaises(PluginError) as caught:
+            load_plugin(self.repo, tip)
+        self.assertIn(PLUGIN_FILE, str(caught.exception))
+
+    def test_unknown_revision_is_an_error(self) -> None:
+        with self.assertRaises(PluginError):
+            load_plugin(self.repo, "0" * 40)
+
+    def test_a_revision_that_looks_like_an_option_is_not_one(self) -> None:
+        self.commit_plugin(MINIMAL)
+        target = self.scratch.root / "written"
+        with self.assertRaises(PluginError):
+            load_plugin(self.repo, f"--output={target}")
+        self.assertEqual(list(self.scratch.root.glob("written*")), [])
+
+    def test_a_revision_naming_a_tree_is_refused(self) -> None:
+        self.commit_plugin(MINIMAL)
+        (self.repo / "sub").mkdir()
+        (self.repo / "sub" / PLUGIN_FILE).write_text(MINIMAL)
+        git(self.repo, "add", "sub")
+        git(self.repo, "commit", "--quiet", "-m", "sub")
+        with self.assertRaises(PluginError) as caught:
+            load_plugin(self.repo, "HEAD:sub")
+        self.assertIn("does not name a commit", str(caught.exception))
+
+    def test_a_symlinked_plugin_is_refused(self) -> None:
+        (self.repo / "real.toml").write_text(MINIMAL)
+        os.symlink("real.toml", self.repo / PLUGIN_FILE)
+        git(self.repo, "add", "real.toml", PLUGIN_FILE)
+        git(self.repo, "commit", "--quiet", "-m", "link")
+        with self.assertRaises(PluginError) as caught:
+            load_plugin(self.repo, "HEAD")
+        self.assertIn("not a regular file", str(caught.exception))
+
+    def test_a_directory_named_like_the_plugin_is_refused(self) -> None:
+        (self.repo / PLUGIN_FILE).mkdir()
+        (self.repo / PLUGIN_FILE / "x").write_text("x\n")
+        git(self.repo, "add", PLUGIN_FILE)
+        git(self.repo, "commit", "--quiet", "-m", "dir")
+        with self.assertRaises(PluginError) as caught:
+            load_plugin(self.repo, "HEAD")
+        self.assertIn("not a regular file", str(caught.exception))
+
+    def test_a_plugin_that_is_not_utf8_is_refused(self) -> None:
+        (self.repo / PLUGIN_FILE).write_bytes(b'landing_branch = "\xff"\n')
+        git(self.repo, "add", PLUGIN_FILE)
+        git(self.repo, "commit", "--quiet", "-m", "bytes")
+        with self.assertRaises(PluginError) as caught:
+            load_plugin(self.repo, "HEAD")
+        self.assertIn("not UTF-8", str(caught.exception))
+
+    def test_an_inherited_git_dir_does_not_redirect_the_read(self) -> None:
+        tip = self.commit_plugin(MINIMAL)
+        other = self.scratch.clone("project", self.scratch.root / "other")
+        os.environ["GIT_DIR"] = str(other / ".git")
+        self.addCleanup(os.environ.pop, "GIT_DIR", None)
+        self.assertEqual(load_plugin(self.repo, tip).landing_branch, "agents")
+
+    def test_invalid_file_names_the_revision(self) -> None:
+        tip = self.commit_plugin("landing_branch = 3\n")
+        with self.assertRaises(PluginError) as caught:
+            load_plugin(self.repo, tip)
+        self.assertIn(tip[:12], str(caught.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

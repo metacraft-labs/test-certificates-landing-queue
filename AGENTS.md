@@ -20,6 +20,13 @@ evidence and project plug-ins. See [README.md](./README.md).
   its notifier) is a plug-in setting in that project's `.landing-queue.toml`,
   never a code path here.
 
+## Commands
+
+```sh
+just test   # every test, against real git repositories
+just lint   # byte-compiles src and tests
+```
+
 ## Code
 
 - Python 3.11 or later, standard library only.
