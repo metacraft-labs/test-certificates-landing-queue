@@ -1,0 +1,432 @@
+"""The pre-push hook client: holds, queue mode, and R1 for registered branches.
+
+Every test pushes for real: a session's clone of a bare origin, with the
+hook installed as git's own ``pre-push`` hook (the launcher in ``hooks/``),
+and a real record store. The prek channel is driven the way prek drives a
+hook, through the ``PRE_COMMIT_*`` environment (measured with prek 0.5.11:
+no arguments, no standard input, and one run for the first ref of a push);
+when ``prek`` is on ``PATH`` one test also runs it for real. Holds are real
+refs pushed to the origin. Nothing is mocked.
+"""
+
+from __future__ import annotations
+
+import ast
+import os
+import shutil
+import subprocess
+import sys
+import textwrap
+import time
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+from gitfixture import Scratch, git, git_env, pin_git_environment
+
+from landing_queue.queueconfig import QueueConfigError, read_mode, set_mode
+from landing_queue.registry import record_landing, register
+from landing_queue.store import RecordStore
+
+ROOT = Path(__file__).resolve().parent.parent
+LAUNCHER = ROOT / "hooks" / "landing-pre-push-check"
+NOW = datetime(2026, 12, 8, tzinfo=timezone.utc)
+
+PLUGIN = textwrap.dedent("""\
+    landing_branch = "main"
+
+    [store]
+    hint = "https://example.invalid/records.git"
+
+    [hold]
+    cap = "90m"
+    gap = "30m"
+    refuse = {refuse}
+""")
+
+
+class HookFixture(unittest.TestCase):
+    refuse = "false"
+
+    def setUp(self) -> None:
+        pin_git_environment()
+        self.scratch = Scratch()
+        self.addCleanup(self.scratch.close)
+        self.root = self.scratch.root
+        self.origin = self.scratch.origin("proj")
+        self.scratch.commit_on_origin("proj", ".landing-queue.toml",
+                                      PLUGIN.format(refuse=self.refuse))
+        self.scratch.origin("records")
+        self.records = self.scratch.clone("records", self.root / "records")
+        self.store = RecordStore(self.records, branch="main")
+        self.work = self.scratch.clone("proj", self.root / "work")
+        hooks = self.root / "hooks"
+        hooks.mkdir()
+        hook = hooks / "pre-push"
+        hook.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{LAUNCHER}" "$@"\n')
+        hook.chmod(0o755)
+        git(self.work, "config", "core.hooksPath", str(hooks))
+        self.env = {"LANDING_STORE": str(self.records), "LANDING_REPO": "proj"}
+
+    def commit(self, name: str, text: str = "x\n") -> str:
+        (self.work / name).write_text(text)
+        git(self.work, "add", name)
+        git(self.work, "commit", "--quiet", "-m", name)
+        return git(self.work, "rev-parse", "HEAD")
+
+    def push(self, *refspecs: str, env: dict[str, str] | None = None,
+             python: str | None = None) -> subprocess.CompletedProcess:
+        full = {**git_env(), **self.env, **(env or {})}
+        if python is not None:
+            hook = self.root / "hooks" / "pre-push"
+            hook.write_text(f'#!/bin/sh\nexec "{python}" "{LAUNCHER}" "$@"\n')
+        return subprocess.run(["git", "push", "origin", *refspecs], cwd=self.work,
+                              capture_output=True, text=True, env=full, timeout=120)
+
+    def hold(self, instance: str, started: int, expires: int) -> None:
+        base = git(self.work, "rev-parse", "origin/main")
+        git(self.work, "push", "--quiet", "--no-verify", "origin",
+            f"{base}:refs/landing/hold/{instance}/{started}-{expires}")
+
+    def register(self, branch: str) -> None:
+        register(self.store, "proj", branch, session="host:w", registered_by="t", now=NOW)
+
+    def remote_tip(self, branch: str) -> str:
+        return git(self.work, "ls-remote", "origin", f"refs/heads/{branch}").split("\t")[0]
+
+
+class HoldTest(HookFixture):
+    def test_a_direct_push_under_a_hold_is_warned_and_goes_through(self) -> None:
+        now = int(time.time())
+        self.hold("gate-1", now - 60, now + 120)
+        self.commit("a.txt")
+        started = time.monotonic()
+        done = self.push("HEAD:main")
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("gating on main (held by gate-1", done.stderr)
+        self.assertEqual(self.remote_tip("main"), git(self.work, "rev-parse", "HEAD"))
+
+    def test_the_holder_s_own_push_is_not_warned(self) -> None:
+        now = int(time.time())
+        self.hold("gate-1", now - 60, now + 120)
+        self.commit("a.txt")
+        done = self.push("HEAD:main", env={"LANDING_QUEUE_HOLD_INSTANCE": "gate-1"})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn("held by", done.stderr)
+
+    def test_an_expired_hold_and_one_past_its_cap_are_not_in_force(self) -> None:
+        now = int(time.time())
+        self.hold("gate-1", now - 600, now - 1)
+        self.hold("gate-2", now - 5500, now + 120)  # 91 min after its start
+        self.hold("gate-3", now, now + 7200)  # a stamp past any cap counts until the cap
+        self.commit("a.txt")
+        done = self.push("HEAD:main")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn("gate-1", done.stderr)
+        self.assertIn("held by gate-3", done.stderr)
+
+    def test_a_hold_that_does_not_parse_is_ignored_and_others_count(self) -> None:
+        now = int(time.time())
+        base = git(self.work, "rev-parse", "origin/main")
+        git(self.work, "push", "--quiet", "--no-verify", "origin",
+            f"{base}:refs/landing/hold/gate-x/not-a-stamp")
+        self.commit("a.txt")
+        quiet = self.push("HEAD:main")
+        self.assertEqual(quiet.returncode, 0, quiet.stderr)
+        self.assertNotIn("held by", quiet.stderr)
+        self.hold("gate-1", now - 60, now + 120)
+        self.commit("b.txt")
+        done = self.push("HEAD:main")
+        self.assertIn("held by gate-1", done.stderr)
+
+    def test_a_hold_counts_only_against_the_landing_branch(self) -> None:
+        now = int(time.time())
+        self.hold("gate-1", now - 60, now + 120)
+        self.commit("a.txt")
+        done = self.push("HEAD:refs/heads/feature")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn("held by", done.stderr)
+
+
+class RefusingHoldTest(HookFixture):
+    refuse = "true"
+
+    def test_with_refuse_on_the_push_is_refused(self) -> None:
+        now = int(time.time())
+        self.hold("gate-1", now - 60, now + 120)
+        before = self.remote_tip("main")
+        self.commit("a.txt")
+        done = self.push("HEAD:main")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("landing on main (held by gate-1", done.stderr)
+        self.assertEqual(self.remote_tip("main"), before)
+
+
+class ModeTest(HookFixture):
+    def test_queue_mode_warns_a_direct_push_and_lets_it_through(self) -> None:
+        set_mode(self.store, "proj", "queue")
+        self.commit("a.txt")
+        done = self.push("HEAD:main")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("in queue mode", done.stderr)
+        self.assertIn("register your branch", done.stderr)
+
+    def test_direct_mode_says_nothing(self) -> None:
+        set_mode(self.store, "proj", "direct")
+        self.commit("a.txt")
+        done = self.push("HEAD:main")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stderr.count("landing-queue: "), 0, done.stderr)
+
+    def test_without_a_store_it_takes_direct_mode_and_warns(self) -> None:
+        self.register("feat")
+        git(self.work, "switch", "--quiet", "-c", "feat")
+        self.commit("f.txt")
+        self.push("feat")
+        git(self.work, "reset", "--quiet", "--hard", "HEAD~1")
+        self.commit("g.txt")
+        # A rewrite of a registered branch, but no store to say so.
+        done = self.push("+feat", env={"LANDING_STORE": str(self.root / "no-store")})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("no record store", done.stderr)
+        self.assertIn("https://example.invalid/records.git", done.stderr)
+
+    def test_a_store_found_above_the_checkout(self) -> None:
+        # .repro/records in an ancestor of the checkout, with no variable.
+        nested = self.root / "ws"
+        (nested / ".repro").mkdir(parents=True)
+        shutil.move(str(self.records), str(nested / ".repro" / "records"))
+        shutil.move(str(self.work), str(nested / "work"))
+        self.work = nested / "work"
+        self.store = RecordStore(nested / ".repro" / "records", branch="main")
+        set_mode(self.store, "proj", "queue")
+        self.commit("a.txt")
+        done = self.push("HEAD:main", env={"LANDING_STORE": ""})
+        self.assertIn("in queue mode", done.stderr)
+
+    def test_the_mode_file(self) -> None:
+        self.assertEqual(read_mode(self.store, "proj"), "direct")
+        set_mode(self.store, "proj", "queue")
+        self.assertEqual(read_mode(self.store, "proj"), "queue")
+        with self.assertRaises(QueueConfigError):
+            set_mode(self.store, "proj", "strict")
+        self.store.update("landing/proj/queue.toml",
+                          lambda old: old + b'app_id = 7\n', "an App id")
+        set_mode(self.store, "proj", "direct")
+        self.assertIn(b"app_id = 7", self.store.read("landing/proj/queue.toml"))
+        self.store.update("landing/proj/queue.toml", lambda old: b'mode = "loud"\n', "bad")
+        with self.assertRaises(QueueConfigError):
+            read_mode(self.store, "proj")
+
+
+class R1Test(HookFixture):
+    def setUp(self) -> None:
+        super().setUp()
+        self.register("feat")
+        git(self.work, "switch", "--quiet", "-c", "feat")
+        self.first = self.commit("f.txt")
+        done = self.push("feat")
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_a_fast_forward_of_a_registered_branch_goes_through(self) -> None:
+        self.commit("g.txt")
+        done = self.push("feat")
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_a_rewrite_of_a_registered_branch_is_refused(self) -> None:
+        git(self.work, "commit", "--quiet", "--amend", "-m", "rewritten")
+        done = self.push("+feat")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("merge, do not rebase", done.stderr)
+        self.assertEqual(self.remote_tip("feat"), self.first)
+
+    def test_a_tip_that_drops_the_last_landed_snapshot_is_refused(self) -> None:
+        # The branch was deleted on the remote, then pushed again from
+        # before its landed snapshot.
+        landed = self.commit("landed.txt")
+        self.push("feat")
+        record_landing(self.store, "proj", "feat", landed, landed, NOW)
+        git(self.work, "push", "--quiet", "--no-verify", "origin", ":feat")
+        git(self.work, "reset", "--quiet", "--hard", self.first)
+        self.commit("other.txt")
+        done = self.push("feat")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("merge, do not rebase", done.stderr)
+
+    def test_an_unregistered_or_closed_branch_may_be_rewritten(self) -> None:
+        git(self.work, "switch", "--quiet", "-c", "free")
+        self.commit("h.txt")
+        self.push("free")
+        git(self.work, "commit", "--quiet", "--amend", "-m", "rewritten")
+        self.assertEqual(self.push("+free").returncode, 0)
+        from landing_queue.registry import close
+        close(self.store, "proj", "feat", self.first)
+        git(self.work, "switch", "--quiet", "feat")
+        git(self.work, "commit", "--quiet", "--amend", "-m", "rewritten")
+        self.assertEqual(self.push("+feat").returncode, 0)
+
+    def test_every_ref_of_a_push_is_checked(self) -> None:
+        git(self.work, "commit", "--quiet", "--amend", "-m", "rewritten")
+        done = self.push("HEAD:refs/heads/other", "+feat")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("feat", done.stderr)
+
+    def test_deleting_a_registered_branch_is_allowed_with_a_reminder(self) -> None:
+        done = self.push(":feat")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("landing-queue close", done.stderr)
+
+
+class PrekChannelTest(HookFixture):
+    """The hook as prek runs it: the push in the environment."""
+
+    def run_hook(self, env: dict[str, str], python: str = sys.executable):
+        full = {**git_env(), **self.env, **env}
+        return subprocess.run([python, str(LAUNCHER)], cwd=self.work, capture_output=True,
+                              text=True, env=full, stdin=subprocess.DEVNULL, timeout=120)
+
+    def prek_env(self, branch: str, local: str) -> dict[str, str]:
+        return {"PRE_COMMIT": "1", "PRE_COMMIT_REMOTE_BRANCH": f"refs/heads/{branch}",
+                "PRE_COMMIT_TO_REF": local, "PRE_COMMIT_LOCAL_BRANCH": "HEAD",
+                "PRE_COMMIT_REMOTE_NAME": "origin", "PRE_COMMIT_REMOTE_URL": str(self.origin)}
+
+    def test_a_rewrite_of_a_registered_branch_is_refused(self) -> None:
+        self.register("feat")
+        git(self.work, "switch", "--quiet", "-c", "feat")
+        self.commit("f.txt")
+        git(self.work, "push", "--quiet", "--no-verify", "origin", "feat")
+        git(self.work, "commit", "--quiet", "--amend", "-m", "rewritten")
+        done = self.run_hook(self.prek_env("feat", git(self.work, "rev-parse", "HEAD")))
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertIn("merge, do not rebase", done.stderr)
+
+    def test_a_hold_warns(self) -> None:
+        now = int(time.time())
+        self.hold("gate-1", now - 60, now + 120)
+        done = self.run_hook(self.prek_env("main", self.commit("a.txt")))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("held by gate-1", done.stderr)
+
+    def test_holds_that_cannot_be_read_mean_not_held(self) -> None:
+        # The hook reads holds where the push goes: a url that cannot be
+        # read gives no hold, and the push is not refused for it.
+        env = self.prek_env("main", self.commit("a.txt"))
+        env["PRE_COMMIT_REMOTE_URL"] = str(self.root / "missing.git")
+        done = self.run_hook(env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn("held by", done.stderr)
+
+    @unittest.skipUnless(shutil.which("prek"), "prek is not on PATH")
+    def test_through_prek_itself(self) -> None:
+        config = textwrap.dedent(f"""\
+            repos:
+              - repo: local
+                hooks:
+                  - id: landing-pre-push-check
+                    name: landing queue
+                    entry: "{sys.executable} {LAUNCHER}"
+                    language: system
+                    stages: [pre-push]
+                    pass_filenames: false
+                    always_run: true
+            """)
+        (self.work / ".pre-commit-config.yaml").write_text(config)
+        git(self.work, "config", "--unset", "core.hooksPath")
+        subprocess.run(["prek", "install", "-t", "pre-push"], cwd=self.work, check=True,
+                       capture_output=True)
+        self.register("feat")
+        git(self.work, "switch", "--quiet", "-c", "feat")
+        self.commit("f.txt")
+        self.assertEqual(self.push("feat").returncode, 0)
+        git(self.work, "commit", "--quiet", "--amend", "-m", "rewritten")
+        done = self.push("+feat")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("merge, do not rebase", done.stdout + done.stderr)
+
+
+    @unittest.skipUnless(shutil.which("prek"), "prek is not on PATH")
+    def test_the_published_hook_definition(self) -> None:
+        # The project as prek fetches it: a repository at a revision, with
+        # .pre-commit-hooks.yaml at its top, and the hook run from prek's
+        # clone of it (language: script, no install).
+        project = self.root / "published"
+        shutil.copytree(ROOT / "src", project / "src",
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(ROOT / "hooks", project / "hooks")
+        shutil.copy(ROOT / ".pre-commit-hooks.yaml", project)
+        git(self.root, "init", "--quiet", "--initial-branch=main", str(project))
+        git(project, "add", ".")
+        git(project, "commit", "--quiet", "-m", "published")
+        rev = git(project, "rev-parse", "HEAD")
+        (self.work / ".pre-commit-config.yaml").write_text(textwrap.dedent(f"""\
+            repos:
+              - repo: {project}
+                rev: {rev}
+                hooks:
+                  - id: landing-pre-push-check
+                    fail_fast: true
+            """))
+        git(self.work, "config", "--unset", "core.hooksPath")
+        env = {**git_env(), **self.env, "PREK_HOME": str(self.root / "prek-home")}
+        subprocess.run(["prek", "install", "-t", "pre-push"], cwd=self.work, check=True,
+                       capture_output=True, env=env)
+        self.register("feat")
+        git(self.work, "switch", "--quiet", "-c", "feat")
+        self.commit("f.txt")
+        self.assertEqual(self.push("feat", env={"PREK_HOME": env["PREK_HOME"]}).returncode, 0)
+        git(self.work, "commit", "--quiet", "--amend", "-m", "rewritten")
+        done = self.push("+feat", env={"PREK_HOME": env["PREK_HOME"]})
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("merge, do not rebase", done.stdout + done.stderr)
+
+
+class OldPythonTest(HookFixture):
+    """Before Python 3.11 the launcher runs only what that interpreter can."""
+
+    def test_the_launcher_parses_on_python_3_6(self) -> None:
+        for path in (LAUNCHER, ROOT / "src" / "landing_queue" / "hookenv.py",
+                     ROOT / "src" / "landing_queue" / "__init__.py"):
+            with self.subTest(path=path.name):
+                ast.parse(path.read_text(), str(path), feature_version=(3, 6))
+
+    def old(self) -> dict[str, str]:
+        # The launcher's own switch for testing the old path on a current
+        # interpreter: it then behaves exactly as under 3.10.
+        return {"LANDING_QUEUE_TEST_PYTHON": "3.10"}
+
+    def test_a_registered_branch_is_refused_with_the_remedy(self) -> None:
+        self.register("feat")
+        git(self.records, "fetch", "--quiet", "origin")
+        git(self.work, "switch", "--quiet", "-c", "feat")
+        self.commit("f.txt")
+        done = self.push("feat", env=self.old())
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("run from the dev shell", done.stderr)
+
+    def test_the_landing_branch_goes_through_with_a_warning(self) -> None:
+        self.commit("a.txt")
+        done = self.push("HEAD:main", env=self.old())
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("checks were skipped", done.stderr)
+
+    def test_another_branch_is_never_refused(self) -> None:
+        self.commit("a.txt")
+        done = self.push("HEAD:refs/heads/other", env=self.old())
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stderr.count("landing-queue: "), 0, done.stderr)
+
+
+class NotAdoptedTest(HookFixture):
+    def test_a_repository_without_a_plugin_is_left_alone(self) -> None:
+        git(self.work, "rm", "--quiet", ".landing-queue.toml")
+        git(self.work, "commit", "--quiet", "-m", "drop the plug-in")
+        git(self.work, "push", "--quiet", "--no-verify", "origin", "HEAD:main")
+        self.commit("a.txt")
+        done = self.push("HEAD:main", env={"LANDING_STORE": str(self.root / "no-store")})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stderr.count("landing-queue: "), 0, done.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

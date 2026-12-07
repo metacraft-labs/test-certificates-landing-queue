@@ -80,6 +80,28 @@ class CliTest(unittest.TestCase):
             "--session", "bare-1:lq3@agent-upgrades", "--manager", "m4:mgr")
         self.assertEqual(code, 0, out)
 
+    def test_mode_shows_and_sets(self) -> None:
+        code, out = self.run_cli("mode", "--store", str(self.records), "--repo", "proj")
+        self.assertEqual((code, out.strip()), (0, "direct"))
+        code, out = self.run_cli("mode", "--store", str(self.records), "--repo", "proj", "queue")
+        self.assertEqual(code, 0, out)
+        code, out = self.run_cli("mode", "--store", str(self.records), "--repo", "proj")
+        self.assertEqual(out.strip(), "queue")
+
+    def test_pre_push_check_reads_git_s_protocol(self) -> None:
+        # A push of a branch that is not managed: nothing to say, exit 0.
+        tip = self.tip
+        import io as io_module
+        from unittest import mock
+        stdin = io_module.StringIO(f"refs/heads/x {tip} refs/heads/x {'0' * 40}\n")
+        import os
+        cwd = os.getcwd()
+        os.chdir(self.project)
+        self.addCleanup(os.chdir, cwd)
+        with mock.patch("sys.stdin", stdin):
+            code, out = self.run_cli("pre-push-check", "origin", str(self.project))
+        self.assertEqual((code, out), (0, ""))
+
     def test_close_of_a_branch_the_remote_lacks(self) -> None:
         self.run_cli(
             "register", "--store", str(self.records), "--repo", "proj", "--branch", "gone",

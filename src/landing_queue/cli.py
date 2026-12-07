@@ -8,6 +8,14 @@ Subcommands so far:
     Close a registered branch: its tip on the project's remote at this
     moment is still landed or bounced, and later pushes are not landing
     requests.
+``pre-push-check``
+    The pre-push hook, run as git's own ``pre-push`` hook with git's
+    arguments and standard input (:mod:`landing_queue.prepush`); prek runs
+    the same check through ``hooks/landing-pre-push-check``. Exit 1
+    refuses the push.
+``mode``
+    Show or set the queue's mode for a repository, ``direct`` or
+    ``queue`` (:mod:`landing_queue.queueconfig`).
 ``step``
     One gate step: check a batch tip and push it. The queue runs it under
     the project's ``gate.wrap``; see :mod:`landing_queue.gate`. Its events
@@ -22,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import os
 import signal
 import socket
 import sys
@@ -29,6 +38,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from landing_queue import gitcmd
+from landing_queue.queueconfig import MODES, QueueConfigError, read_mode, set_mode
 from landing_queue.refnames import is_branch_name
 from landing_queue.registry import RegistryError, close, register, session_field
 from landing_queue.store import RecordStore, StoreError
@@ -43,11 +53,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
     try:
-        args.run(args)
-    except (CliError, RegistryError, StoreError, gitcmd.GitError) as error:
+        status = args.run(args)
+    except (CliError, RegistryError, StoreError, QueueConfigError, gitcmd.GitError) as error:
         print(f"landing-queue {args.command}: {error}", file=sys.stderr)
         return 1
-    return 0
+    return status or 0
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -86,6 +96,24 @@ def _parser() -> argparse.ArgumentParser:
     step.add_argument("--ack", type=Path, help="wait for this file before checking (the hold)")
     step.add_argument("--scratch", type=Path, help="this gate's own scratch directory")
     step.set_defaults(run=_step)
+
+    hook = commands.add_parser(
+        "pre-push-check",
+        help="the pre-push hook: run it as git's own hook, with git's arguments",
+    )
+    hook.add_argument("remote", nargs="?", help="the remote's name, as git passes it")
+    hook.add_argument("url", nargs="?", help="the remote's url, as git passes it")
+    hook.set_defaults(run=_pre_push_check)
+
+    mode = commands.add_parser("mode", help="show or set the queue's mode for a repository")
+    mode.add_argument("--store", type=Path, required=True, help="a clone of the record store")
+    mode.add_argument(
+        "--store-branch", help="the record store's branch (default: the clone's default branch)"
+    )
+    mode.add_argument("--repo", required=True, help="the project's repository name")
+    mode.add_argument("value", nargs="?", choices=MODES,
+                      help="the mode to set; without it, the mode is shown")
+    mode.set_defaults(run=_mode)
     return parser
 
 
@@ -117,6 +145,23 @@ def _register(args: argparse.Namespace) -> None:
         registered_by=by, now=datetime.now(timezone.utc), target=args.target,
     )
     print(f"registered {args.repo} {args.branch}: every push of it asks the queue to land it")
+
+
+def _pre_push_check(args: argparse.Namespace) -> int:
+    # Imported here: it pulls in the plug-in and hold readers.
+    from landing_queue import prepush
+
+    argv = [part for part in (args.remote, args.url) if part is not None]
+    return prepush.main(argv, sys.stdin, os.environ)
+
+
+def _mode(args: argparse.Namespace) -> None:
+    store = _store(args)
+    if args.value is None:
+        print(read_mode(store, args.repo))
+        return
+    set_mode(store, args.repo, args.value)
+    print(f"{args.repo}: mode {args.value}")
 
 
 def _close(args: argparse.Namespace) -> None:

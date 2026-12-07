@@ -1,0 +1,14 @@
+# Hooks this project publishes for prek and pre-commit. List
+# landing-pre-push-check FIRST among a repository's pre-push hooks, with
+# fail_fast: true, so its messages come before any slow hook runs.
+- id: landing-pre-push-check
+  name: landing queue (holds, queue mode, R1)
+  description: >-
+    Warns a direct push to the landing branch while the landing queue is
+    gating or in queue mode, and refuses a rebased or force-pushed
+    registered branch.
+  entry: hooks/landing-pre-push-check
+  language: script
+  stages: [pre-push]
+  pass_filenames: false
+  always_run: true

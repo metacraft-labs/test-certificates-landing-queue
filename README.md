@@ -51,6 +51,18 @@ generated from the rest of the tree and are regenerated rather than merged,
 which changes count as documentation-only, and how to notify people. The
 queue reads that file from the landing branch, never from a candidate branch.
 
+## The pre-push hook
+
+A project lists this repository's `landing-pre-push-check` hook first among
+its pre-push hooks (with prek or pre-commit), or runs
+`landing-queue pre-push-check` as git's own `pre-push` hook. It warns a
+direct push to the landing branch while a queue run is in progress (or
+refuses it, if the project says so), points direct pushers at the queue
+once the project has switched to it, and refuses a rebased or force-pushed
+registered branch, whose owner must merge instead. It needs no install, and
+on a Python older than 3.11 it never refuses a push of anything but a
+registered branch.
+
 ## A GitHub App per organisation
 
 The queue pushes as a GitHub App, so its merges have an identity of their
