@@ -81,6 +81,15 @@ class ParsePluginTest(unittest.TestCase):
                 self.assertRefused(MINIMAL + f"[siblings]\npins = {bad}\n", "siblings.pins")
 
 
+    def test_batch_max_defaults_to_the_policy_value(self) -> None:
+        self.assertEqual(parse_plugin(MINIMAL).batch_max, 4)
+        self.assertEqual(parse_plugin(MINIMAL + "batch_max = 1\n").batch_max, 1)
+
+    def test_batch_max_must_be_a_positive_integer(self) -> None:
+        for bad in ("0", "-1", "true", "2.5", '"4"'):
+            with self.subTest(bad=bad):
+                self.assertRefused(MINIMAL + f"batch_max = {bad}\n", "batch_max")
+
     def test_hold_defaults_to_the_policy_values(self) -> None:
         self.assertEqual(parse_plugin(MINIMAL).hold, HoldSettings())
 

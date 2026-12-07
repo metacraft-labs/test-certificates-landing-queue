@@ -53,6 +53,7 @@ PLUGIN_FILE = ".landing-queue.toml"
 #: here as they are implemented, so an unknown key is always an error.
 _SCHEMA: dict[str, frozenset[str] | None] = {
     "landing_branch": None,
+    "batch_max": None,
     "store": frozenset({"hint"}),
     "siblings": frozenset({"pins"}),
     "hold": frozenset({"cap", "gap", "ttl", "renew", "refuse"}),
@@ -81,6 +82,8 @@ class Plugin:
             checkouts the gate needs and the commits they are pinned at, or
             ``None`` when the project has no siblings. See
             :mod:`landing_queue.siblings` for its contract.
+        batch_max: The most candidates merged into one batch (policy
+            "Throughput"); 4 unless the project states its own.
         hold: The hold settings (``[hold]``): the policy's values unless
             the project states its own. See :mod:`landing_queue.hold`.
     """
@@ -89,6 +92,7 @@ class Plugin:
     store_hint: str | None
     sibling_pins: tuple[str, ...] | None
     hold: HoldSettings = field(default_factory=HoldSettings)
+    batch_max: int = 4
 
 
 def load_plugin(repo: Path, revision: str) -> Plugin:
@@ -181,8 +185,14 @@ def parse_plugin(text: str) -> Plugin:
     if pins is not None:
         pins = _command("siblings.pins", pins)
 
+    batch_max = data.get("batch_max", 4)
+    # bool is a subclass of int; true is not a count.
+    if not isinstance(batch_max, int) or isinstance(batch_max, bool) or batch_max < 1:
+        raise PluginError("batch_max must be a positive integer")
+
     return Plugin(
         landing_branch=landing_branch,
+        batch_max=batch_max,
         store_hint=hint,
         sibling_pins=pins,
         hold=_hold_settings(data.get("hold", {})),

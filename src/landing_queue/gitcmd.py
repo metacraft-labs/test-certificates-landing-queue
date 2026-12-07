@@ -228,3 +228,23 @@ def try_git(cwd: Path, *args: str) -> str | None:
     """Like :func:`git`, but ``None`` when git exits non-zero."""
     done = run(cwd, *args)
     return text(done.stdout) if done.returncode == 0 else None
+
+
+# The identity of the queue's own commits when the repository configures none.
+_FALLBACK_IDENTITY = {
+    "GIT_AUTHOR_NAME": "landing-queue",
+    "GIT_AUTHOR_EMAIL": "landing-queue@invalid",
+    "GIT_COMMITTER_NAME": "landing-queue",
+    "GIT_COMMITTER_EMAIL": "landing-queue@invalid",
+}
+
+
+def commit_identity_env(cwd: Path) -> dict[str, str]:
+    """Environment for a commit the queue itself creates in ``cwd``.
+
+    Empty when git can form a committer identity there (from the
+    repository's or the user's configuration, or the environment), and the
+    queue's fallback identity otherwise, so an unattended host with no
+    ``user.email`` can still commit.
+    """
+    return {} if try_git(cwd, "var", "GIT_COMMITTER_IDENT") is not None else dict(_FALLBACK_IDENTITY)

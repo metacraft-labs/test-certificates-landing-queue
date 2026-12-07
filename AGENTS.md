@@ -29,7 +29,8 @@ just lint   # byte-compiles src and tests
 
 ## Code
 
-- Python 3.11 or later, standard library only.
+- Python 3.11 or later, standard library only, and git 2.38 or later
+  (`git merge-tree --write-tree`).
 - Every change comes with tests that fail before it and pass after it.
   Tests run against real git repositories (a bare origin and real clones).
   A test that uses a fake must say why in its header.

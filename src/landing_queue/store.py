@@ -52,13 +52,6 @@ _PRIVATE_REF_MAX_AGE = 24 * 3600
 # a ref and the checkout's own branches never move.
 _PRIVATE_REFS = "refs/landing-queue/store/"
 
-# The identity of the queue's store commits when the checkout has none.
-_FALLBACK_IDENTITY = {
-    "GIT_AUTHOR_NAME": "landing-queue",
-    "GIT_AUTHOR_EMAIL": "landing-queue@invalid",
-    "GIT_COMMITTER_NAME": "landing-queue",
-    "GIT_COMMITTER_EMAIL": "landing-queue@invalid",
-}
 
 
 class StoreError(Exception):
@@ -260,7 +253,7 @@ class RecordStore:
         made = gitcmd.run(self.checkout, "mktree", input_bytes=f"100644 blob {blob}\t{filename}\n".encode())
         if made.returncode != 0:
             raise StoreError(f"cannot store {filename}: {gitcmd.text(made.stderr)}")
-        identity = {} if self._has_identity() else _FALLBACK_IDENTITY
+        identity = gitcmd.commit_identity_env(self.checkout)
         return gitcmd.git(
             self.checkout, "commit-tree", "--no-gpg-sign", gitcmd.text(made.stdout), "-m", message,
             extra_env=identity,
@@ -331,7 +324,7 @@ class RecordStore:
 
     def _commit(self, parent: str | None, path: str, content: bytes | None, message: str) -> str:
         """A commit on ``parent`` with ``path`` set to ``content``, built in a private index."""
-        identity = {} if self._has_identity() else _FALLBACK_IDENTITY
+        identity = gitcmd.commit_identity_env(self.checkout)
         with tempfile.TemporaryDirectory(prefix="landing-queue-index-") as directory:
             env = {"GIT_INDEX_FILE": str(Path(directory) / "index")}
             if parent is not None:
@@ -355,8 +348,6 @@ class RecordStore:
             args[2:2] = ["-p", parent]
         return gitcmd.git(self.checkout, *args, extra_env=identity)
 
-    def _has_identity(self) -> bool:
-        return gitcmd.try_git(self.checkout, "var", "GIT_COMMITTER_IDENT") is not None
 
 
 def _remote_moved(store: "RecordStore", parent: str | None) -> bool:
