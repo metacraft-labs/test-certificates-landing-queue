@@ -378,6 +378,17 @@ class CheckSideEffectTest(GateFixture):
         self.assertEqual(self.origin_main(), base)
         self.assertTrue(hook.exists())
 
+    def test_a_git_configuration_that_cannot_be_made_is_no_verdict(self) -> None:
+        # The scratch path is a file, so no directory can be made there.
+        blocked = self.root / "not-a-directory"
+        blocked.write_text("")
+        tip, base = self.batch_tip()
+        outcome = self.step(tip, base, scratch=blocked / "scratch")
+        self.assertEqual((outcome.kind, outcome.detail), (NO_VERDICT, "environment"))
+        self.assertIn("git configuration", outcome.message)
+        self.assertEqual(self.check_runs(), 0)
+        self.assertEqual(self.origin_main(), base)
+
     def test_a_tip_that_does_not_descend_from_the_base_is_not_pushed(self) -> None:
         tip, base = self.batch_tip()
         tree = git(self.gate_dir, "rev-parse", f"{tip}^{{tree}}")
