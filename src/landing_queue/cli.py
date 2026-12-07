@@ -84,6 +84,7 @@ def _parser() -> argparse.ArgumentParser:
                       help="a path no sibling pin may name (repeatable)")
     step.add_argument("--allow-file-urls", action="store_true", help=argparse.SUPPRESS)
     step.add_argument("--ack", type=Path, help="wait for this file before checking (the hold)")
+    step.add_argument("--scratch", type=Path, help="this gate's own scratch directory")
     step.set_defaults(run=_step)
     return parser
 
@@ -161,6 +162,7 @@ def _step(args: argparse.Namespace) -> None:
         checkout=args.checkout.resolve(), tip=args.tip, base=args.base, branch=args.branch,
         url=args.url, log=args.log, state_dir=args.state_dir, workspace_root=args.workspace_root,
         protected=tuple(args.protect), allow_file_urls=args.allow_file_urls, ack=args.ack,
+        scratch=args.scratch,
     )
     status = StatusWriter(args.status)
     try:

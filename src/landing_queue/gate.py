@@ -41,11 +41,12 @@ checkout's ``config``, hooks and ``info`` (exclude rules) after the check,
 and the runner restores them again to the state it found before its first
 gate; whatever the check leaves running is killed. They are **not a
 defence against a hostile check**: code running as the queue's user can do
-whatever that user can. The check and the pins command get a throwaway
-copy of the user's global git configuration (``GIT_CONFIG_GLOBAL``), so
-``git config --global`` in a check cannot redirect the push or the
-runner's reads of the remote; but code that writes the user's files
-directly still can. Running the check as a separate user is what would
+whatever that user can. The check, the pins command and the push (whose
+hooks may run candidate code) get a throwaway global git configuration
+(``GIT_CONFIG_GLOBAL``) that includes the user's, so an inherited
+``git config --global`` writes only to it and cannot redirect the push or
+the runner's reads of the remote; but a process that clears its
+environment, or writes the user's files directly, still can. Running the check as a separate user is what would
 close that. The operator accepted this as a known risk on 2026-12-07,
 to be revisited with the per-organisation App.
 The step's status file is also within the check's reach. The runner
@@ -130,6 +131,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -330,6 +332,10 @@ class StepRequest:
             failed to); the step waits for it after announcing its start,
             so the hold is in place before the check runs. ``None`` when
             no runner holds a hold.
+        scratch: A directory of this gate's own for the throwaway git
+            configurations; the runner removes it after the gate, however
+            the step ended. ``None``: the step makes one in ``state_dir``
+            and removes it itself.
     """
 
     checkout: Path
@@ -343,6 +349,7 @@ class StepRequest:
     protected: tuple[Path, ...] = ()
     allow_file_urls: bool = False
     ack: Path | None = None
+    scratch: Path | None = None
 
 
 class StatusWriter:
@@ -376,6 +383,31 @@ def run_step(
     The ``started`` event is written first, before anything that can
     take time. The outcome is also written, as the ``result`` event.
     """
+    own_scratch = request.scratch is None
+    if own_scratch:
+        request.state_dir.mkdir(parents=True, exist_ok=True)
+        request = _replace_request(request, scratch=Path(
+            tempfile.mkdtemp(prefix="gate-scratch-", dir=request.state_dir)))
+    try:
+        return _run_step(request, status, environ, clock, sleep)
+    finally:
+        if own_scratch:
+            shutil.rmtree(request.scratch, ignore_errors=True)
+
+
+def _replace_request(request: StepRequest, **changes) -> StepRequest:
+    data = {name: getattr(request, name) for name in StepRequest.__dataclass_fields__}
+    data.update(changes)
+    return StepRequest(**data)
+
+
+def _run_step(
+    request: StepRequest,
+    status: StatusWriter,
+    environ: Mapping[str, str] | None,
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
+) -> GateOutcome:
     from landing_queue import siblings
     from landing_queue.plugin import PluginError, load_plugin  # import cycle
 
@@ -388,10 +420,6 @@ def run_step(
             sleep(0.05)
 
     def finish(outcome: GateOutcome) -> GateOutcome:
-        try:
-            (request.state_dir / f"gate-gitconfig-{os.getpid()}").unlink()
-        except OSError:
-            pass  # never made, or already gone; old ones are pruned with the logs
         outcome = _with(outcome, leased=leased, log=str(request.log))
         status.write("result", outcome=outcome.to_json())
         return outcome
@@ -445,12 +473,16 @@ def run_step(
         return finish(GateOutcome(NO_VERDICT, "checkout", f"cannot check out the tip: {error}",
                                   lines=_tail(str(error))))
 
+    # Candidate code (the pins command, the check) gets a throwaway global
+    # git configuration of its own.
+    candidate_env = {"GIT_CONFIG_GLOBAL": str(throwaway_global_config(request.scratch, env))}
+
     if plugin.sibling_pins and request.workspace_root is not None:
         status.write("phase", name="siblings")
         try:
             pins = siblings.read_pins(plugin.sibling_pins, checkout,
                                       timeout=max(0.1, remaining()),
-                                      extra_env=_candidate_env(request, env))
+                                      extra_env=candidate_env)
             siblings.move_siblings(
                 pins, request.workspace_root, protected=(checkout, *request.protected),
                 fetch_timeout=max(0.1, min(remaining(), gitcmd.DEFAULT_TIMEOUT)),
@@ -469,7 +501,6 @@ def run_step(
             ))
 
     content_id = certificates.tree_content_id(checkout, tree)
-    candidate_env = _candidate_env(request, env)
     accepted = _AcceptedCertificates(request.state_dir)
     covering = accepted.covering(content_id, settings.certificate, env) if settings.certificate else None
     reused = covering is not None
@@ -547,7 +578,10 @@ def run_step(
                                   f"{request.tip[:12]} does not descend from {request.base[:12]}",
                                   tree=tree))
     status.write("phase", name="push")
-    outcome = _push(request, settings, hooks, remaining, sleep)
+    # The push's hooks may run candidate code too; they get a fresh copy,
+    # which still names the user's credential helpers.
+    push_env = {"GIT_CONFIG_GLOBAL": str(throwaway_global_config(request.scratch, env))}
+    outcome = _push(request, settings, hooks, remaining, sleep, push_env)
     return finish(_with(outcome, tree=tree, certificate=covering, reused=reused))
 
 
@@ -557,11 +591,12 @@ def _push(
     hooks: str,
     remaining: Callable[[], float],
     sleep: Callable[[float], None],
+    push_env: dict[str, str],
 ) -> GateOutcome:
     """Push the tip, retrying on the same tip while that may help."""
     delays = list(PUSH_RETRY_DELAYS)
     for attempt in itertools.count(1):
-        outcome = _push_once(request, settings, hooks, remaining, attempt)
+        outcome = _push_once(request, settings, hooks, remaining, attempt, push_env)
         if outcome.kind != "retry":
             return outcome
         if not delays or remaining() <= delays[0]:
@@ -577,6 +612,7 @@ def _push_once(
     hooks: str,
     remaining: Callable[[], float],
     attempt: int,
+    push_env: dict[str, str],
 ) -> GateOutcome:
     target = f"refs/heads/{request.branch}"
     # The pinned hooks directory: a check cannot switch the pre-push gate
@@ -589,7 +625,7 @@ def _push_once(
     output_file = request.log.with_name(f"{request.log.name}.push-{attempt}")
     try:
         returncode = _run_logged(argv, request.checkout, output_file, remaining(),
-                                 extra_env={"LC_ALL": "", "LC_MESSAGES": "C"})
+                                 extra_env={"LC_ALL": "", "LC_MESSAGES": "C", **push_env})
         timed_out = False
     except gitcmd.CommandTimeout:
         returncode, timed_out = -1, True
@@ -830,44 +866,51 @@ class _AcceptedCertificates:
             pass  # only reuse is lost
 
 
-def _candidate_env(request: StepRequest, env: Mapping[str, str]) -> dict[str, str]:
-    """The environment additions for a command that runs candidate code."""
-    return {"GIT_CONFIG_GLOBAL": str(_throwaway_global_config(request, env))}
+def global_config_files(env: Mapping[str, str]) -> list[Path]:
+    """The global git configuration files git would read, in its order.
 
-
-def _throwaway_global_config(request: StepRequest, env: Mapping[str, str]) -> Path:
-    """A copy of the user's global git configuration for this gate.
-
-    Candidate code runs with ``GIT_CONFIG_GLOBAL`` pointing here, so what
-    it writes with ``git config --global`` goes to the copy and never to
-    the configuration the queue's own git commands read. With
-    ``GIT_CONFIG_GLOBAL`` set, git reads neither ``~/.gitconfig`` nor
-    ``$XDG_CONFIG_HOME/git/config`` (git-config(1), "FILES"), so the copy
-    holds both, in git's order, and the check sees the settings it would
-    have seen. ``XDG_CONFIG_HOME`` itself is left alone: other tools (Nix,
-    for one) read their user configuration from it. A relative
-    ``include.path`` in the user's files would resolve against the copy.
+    ``GIT_CONFIG_GLOBAL`` replaces them all (an empty value means none);
+    otherwise ``$XDG_CONFIG_HOME/git/config`` (``$HOME/.config`` when the
+    variable is unset or empty) and then ``~/.gitconfig``, each only when
+    its base is known. See git-config(1), "FILES" and "ENVIRONMENT".
     """
-    path = request.state_dir / f"gate-gitconfig-{os.getpid()}"
-    if path.exists():
-        return path
-    if env.get("GIT_CONFIG_GLOBAL"):
-        sources = [Path(env["GIT_CONFIG_GLOBAL"])]
-    else:
-        home = Path(env.get("HOME") or os.path.expanduser("~"))
-        xdg = Path(env["XDG_CONFIG_HOME"]) if env.get("XDG_CONFIG_HOME") else home / ".config"
-        sources = [xdg / "git" / "config", home / ".gitconfig"]
-    text = b""
-    for source in sources:
-        try:
-            text += source.read_bytes() + b"\n"
-        except OSError:
-            continue
-    request.state_dir.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as stream:
-        stream.write(text)
-    return path
+    if "GIT_CONFIG_GLOBAL" in env:
+        value = env["GIT_CONFIG_GLOBAL"]
+        return [Path(value)] if value else []
+    home = env.get("HOME") or None
+    xdg = env.get("XDG_CONFIG_HOME") or (os.path.join(home, ".config") if home else None)
+    files = []
+    if xdg:
+        files.append(Path(xdg, "git", "config"))
+    if home:
+        files.append(Path(home, ".gitconfig"))
+    return files
+
+
+def throwaway_global_config(directory: Path, env: Mapping[str, str]) -> Path:
+    """A new file to point ``GIT_CONFIG_GLOBAL`` at, for code the queue
+    does not trust.
+
+    It includes the user's global files by absolute path, in git's order,
+    so the code sees the settings it would have seen, relative includes
+    in them included. What an inherited ``git config --global`` writes
+    goes to this file, never to the user's. Like any include, the user's
+    settings are seen by every git command, and by ``git config --global``
+    only with ``--includes``. A process that clears its
+    environment, or writes the files directly, is not covered.
+    ``XDG_CONFIG_HOME`` itself is left alone: other tools (Nix, for one)
+    read their user configuration from it.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix="gitconfig-", dir=directory)  # 0600, O_EXCL
+    lines = []
+    for source in global_config_files(env):
+        absolute = os.path.abspath(source)
+        quoted = absolute.replace("\\", "\\\\").replace('"', '\\"')
+        lines.append(f'[include]\n\tpath = "{quoted}"\n')
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write("".join(lines))
+    return Path(name)
 
 
 def _git(checkout: Path, timeout: float, *args: str) -> str:
@@ -1361,6 +1404,7 @@ class GateRunner:
             name = f"gate-{stamp}-{os.getpid()}-{next(self._sequence)}-{tip[:12]}"
             status_path = self.work_dir / f"{name}.status"
             ack_path = self.work_dir / f"{name}.ack"
+            self._scratch = self.work_dir / f"{name}.scratch"
             log_path = self.work_dir / f"{name}.log"
             status_path.write_text("")
         except (OSError, gitcmd.GitError) as error:
@@ -1381,6 +1425,7 @@ class GateRunner:
                     path.unlink()
                 except OSError:
                     pass
+            shutil.rmtree(self._scratch, ignore_errors=True)
         if self.broken and outcome.kind != LANDED:
             return _with(outcome, kind=QUEUE_ERROR, detail="git-dir", message=self.broken)
         return outcome
@@ -1680,6 +1725,7 @@ class GateRunner:
             argv += ["--protect", str(path)]
         if self.allow_file_urls:
             argv.append("--allow-file-urls")
+        argv += ["--scratch", str(self._scratch)]
         return argv
 
     @staticmethod

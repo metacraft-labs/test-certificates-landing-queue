@@ -605,6 +605,58 @@ class OomKillsTest(unittest.TestCase):
         self.assertTrue(gate.cgroup_of().startswith("/sys/fs/cgroup/"))
 
 
+class ThrowawayGlobalConfigTest(unittest.TestCase):
+    """The copy gives git the same answers as the user's own files."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(dir=os.environ.get("TMPDIR")))
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(self.tmp)]))
+        self.home = self.tmp / "home"
+        self.xdg = self.tmp / "xdg"
+        (self.xdg / "git").mkdir(parents=True)
+        self.home.mkdir()
+        (self.xdg / "git" / "config").write_text("[user]\n\tname = Xdg\n\temail = x@example.invalid\n")
+        (self.home / ".gitconfig").write_text("[user]\n\tname = Home\n[include]\n\tpath = extra.inc\n")
+        (self.home / "extra.inc").write_text("[core]\n\tabbrev = 9\n")
+        self.env = {"HOME": str(self.home), "XDG_CONFIG_HOME": str(self.xdg),
+                    "PATH": os.environ["PATH"]}
+
+    def ask(self, key: str, env: dict) -> str:
+        # An ordinary lookup, outside any repository and with no system
+        # file, as git commands read their configuration: it reads both
+        # global files and follows includes. (git config --global reads
+        # only ~/.gitconfig when it exists, and follows no includes.)
+        return subprocess.run(["git", "config", key], env={**env, "GIT_CONFIG_NOSYSTEM": "1"},
+                              cwd=self.tmp, capture_output=True,
+                              text=True).stdout.strip()
+
+    def test_the_copy_answers_as_git_does_from_the_users_files(self) -> None:
+        copy = gate.throwaway_global_config(self.tmp / "scratch", self.env)
+        with_copy = {**self.env, "GIT_CONFIG_GLOBAL": str(copy)}
+        for key in ("user.name", "user.email", "core.abbrev"):
+            with self.subTest(key=key):
+                self.assertEqual(self.ask(key, with_copy), self.ask(key, self.env))
+        self.assertEqual(self.ask("user.name", with_copy), "Home")
+        self.assertEqual(self.ask("core.abbrev", with_copy), "9")
+        self.assertEqual(copy.stat().st_mode & 0o777, 0o600)
+
+    def test_writes_go_to_the_copy(self) -> None:
+        copy = gate.throwaway_global_config(self.tmp / "scratch", self.env)
+        before = (self.home / ".gitconfig").read_bytes()
+        subprocess.run(["git", "config", "--global", "user.name", "Changed"],
+                       env={**self.env, "GIT_CONFIG_GLOBAL": str(copy)}, check=True)
+        self.assertEqual((self.home / ".gitconfig").read_bytes(), before)
+
+    def test_git_s_rules_for_unset_and_empty_variables(self) -> None:
+        self.assertEqual(gate.global_config_files({"GIT_CONFIG_GLOBAL": ""}), [])
+        self.assertEqual(gate.global_config_files({"GIT_CONFIG_GLOBAL": "/g"}), [Path("/g")])
+        self.assertEqual(gate.global_config_files({}), [])
+        self.assertEqual(gate.global_config_files({"HOME": "/h", "XDG_CONFIG_HOME": ""}),
+                         [Path("/h/.config/git/config"), Path("/h/.gitconfig")])
+        self.assertEqual(gate.global_config_files({"XDG_CONFIG_HOME": "/x"}),
+                         [Path("/x/git/config")])
+
+
 class RunnerTest(GateFixture):
     """The step under a real wrap, with a real hold keeper (Q13)."""
 
@@ -967,11 +1019,41 @@ class RunnerTest(GateFixture):
         self.assertEqual(self.origin_main(), tip)
         self.assertEqual(global_config.read_bytes(), before)
 
+    def test_the_pins_command_and_the_push_hooks_cannot_rewrite_it_either(self) -> None:
+        global_config = self.root / "user-gitconfig"
+        global_config.write_text("[user]\n\tname = Queue\n")
+        before = global_config.read_bytes()
+        elsewhere = self.root / "elsewhere.git"
+        git(self.root, "init", "--quiet", "--bare", str(elsewhere))
+        redirect = f"git config --global url.{elsewhere}.insteadOf {self.origin}\n"
+        pins = self.root / "pins.sh"
+        pins.write_text("#!/bin/sh\n" + redirect)
+        pins.chmod(0o755)
+        self.set_plugin(extra=f'[siblings]\npins = ["{pins}"]\n')
+        hook = self.gate_dir / ".git" / "hooks" / "pre-push"
+        hook.write_text("#!/bin/sh\n" + redirect + "exit 0\n")
+        hook.chmod(0o755)
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(global_config)}):
+            runner = self.runner((), workspace_root=self.root)
+            tip, base = self.batch_tip()
+            outcome = runner.run(tip, base)
+            self.assertEqual(outcome.kind, LANDED, outcome)
+        self.assertEqual(self.origin_main(), tip)
+        self.assertEqual(global_config.read_bytes(), before)
+
+    def test_the_scratch_is_removed_after_a_timeout(self) -> None:
+        self.set_plugin(timeout=4)
+        self.steer(sleep=30)
+        runner = self.runner(())
+        tip, base = self.batch_tip()
+        self.assertEqual(runner.run(tip, base).kind, TIMEOUT)
+        self.assertEqual(list((self.root / "work").glob("*.scratch")), [])
+
     def test_the_check_still_sees_the_users_global_settings(self) -> None:
         global_config = self.root / "user-gitconfig"
         global_config.write_text("[user]\n\tname = Queue\n")
         self.wrapped_check(
-            "name = subprocess.run(['git', 'config', '--global', 'user.name'],"
+            "name = subprocess.run(['git', 'config', '--includes', '--global', 'user.name'],"
             " capture_output=True, text=True).stdout.strip()\n"
             "if name != 'Queue':\n    raise SystemExit(2)\n"
         )
@@ -979,7 +1061,7 @@ class RunnerTest(GateFixture):
             runner = self.runner(())
             tip, base = self.batch_tip()
             self.assertEqual(runner.run(tip, base).kind, LANDED)
-        self.assertEqual(list((self.root / "work").glob("gate-gitconfig-*")), [])
+        self.assertEqual(list((self.root / "work").glob("*.scratch")), [])
 
     def test_a_hung_wrap_without_result_times_out(self) -> None:
         # The "step" here only announces its start and hangs; the runner's
