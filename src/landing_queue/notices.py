@@ -12,20 +12,30 @@ exit status:
   ever parsed as shell syntax;
 * exit 0 means delivered; any other status, a command that cannot start,
   and one still running after the plug-in's ``timeout`` mean not
-  delivered.
+  delivered;
+* ``argv[0]`` is the plug-in's own, never a placeholder, so no session
+  chooses the program that runs.
+
+Delivery is at least once: a round reported again after a restart sends
+its notices again.
 
 A notice is one line. What it is about is in a record the session can
 read (the registry for a landing, a bounce record for a bounce), so the
 notice names that record rather than carrying it.
 
-**Addresses.** The registry's ``session`` is ``<host>:<window>``, followed
-by ``@<host>:<window>`` for the session's manager when it has one. A
-window name may itself hold ``@`` (``land-queue3@agent-upgrades``), so the
-manager is the part after the last ``@`` that is followed by a
-``<host>:`` and preceded by an address, never just the part after the
-last ``@``. A session that is not of that form (an agent-harbor session
-id, say) is passed whole as ``{to}``, with ``{host}`` and ``{window}``
-empty.
+**Addresses.** The registry's ``session`` is the session's address,
+followed by ``@<host>:<window>`` for its manager when it has one. A
+session's address is ``<host>:<window>`` or any other handle (an
+agent-harbor session id, say); a manager's is always ``<host>:<window>``
+(the ``register`` command refuses any other). A window name may itself
+hold ``@`` (``land-queue3@agent-upgrades``), so the manager is the part
+after the last ``@`` that is a whole ``<host>:<window>`` address, never
+just the part after the last ``@``. A host is a host name (letters,
+digits, ``.`` and ``-``, not starting with ``-``), and a window does not
+start with ``-``. ``{host}`` and ``{window}`` are empty for a handle that
+is not ``<host>:<window>``, and the queue sends nothing to an address
+that starts with ``-`` or holds a space or a control character, so no
+address can pass as an option to the notifier.
 
 **When delivery fails**, the notice goes to the manager, prefixed with
 whom it was for (policy "Bounces Go to the Author"; the manager can pass
@@ -55,8 +65,18 @@ MAX_MESSAGE = 1000
 _ERROR_OUTPUT = 300
 
 _PLACEHOLDER = re.compile(r"\{(to|host|window|message)\}")
-# "<host>:<window>" with a host name that holds no ":" "@" or space.
-_ADDRESS = re.compile(r"[^\s:@]+:\S+")
+# "<host>:<window>": a host name, then a window that does not start with
+# "-" and holds no space.
+_ADDRESS = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*:[^\s-]\S*")
+# What the queue sends to at all: no option-like start, no space or
+# control character.
+_SENDABLE = re.compile(r"[^\s\x00-\x1f\x7f-][^\s\x00-\x1f\x7f]*")
+
+# Characters a notice never carries as they are: C0 and C1 controls, and
+# the bidirectional overrides and isolates (Unicode TR9), which reorder
+# how a terminal shows the rest of the line.
+_UNSAFE = frozenset(
+    [*range(0x00, 0x20), *range(0x7F, 0xA0), *range(0x202A, 0x202F), *range(0x2066, 0x206A)])
 
 
 @dataclass(frozen=True)
@@ -96,6 +116,11 @@ class Delivery:
     errors: tuple[str, ...] = ()
 
 
+def is_address(text: str) -> bool:
+    """Whether ``text`` is a ``<host>:<window>`` address."""
+    return bool(_ADDRESS.fullmatch(text))
+
+
 def _address(text: str) -> Address:
     if _ADDRESS.fullmatch(text):
         host, window = text.split(":", 1)
@@ -112,12 +137,12 @@ def parse_session(session: str) -> tuple[Address | None, Address | None]:
     session = session.strip()
     if not session:
         return None, None
-    # The manager follows the last "@" that is preceded by a whole address
-    # and followed by one. Try each "@" from the right.
+    # The manager follows the last "@" that is followed by a whole
+    # address. Try each "@" from the right.
     at = len(session)
     while (at := session.rfind("@", 0, at)) > 0:
         own, manager = session[:at], session[at + 1:]
-        if _ADDRESS.fullmatch(own) and _ADDRESS.fullmatch(manager):
+        if _ADDRESS.fullmatch(manager):
             return _address(own), _address(manager)
     return _address(session), None
 
@@ -125,19 +150,26 @@ def parse_session(session: str) -> tuple[Address | None, Address | None]:
 def one_line(text: str, limit: int = MAX_MESSAGE) -> str:
     """``text`` as one line of printable text, at most ``limit`` characters.
 
-    Line breaks and tabs become spaces; other control characters are shown
-    escaped (``\\x1b``), so no terminal that prints a notice runs them.
+    Line breaks and tabs become spaces; other control characters, and the
+    bidirectional controls, are shown escaped (``\\x1b``, ``\\u202e``),
+    so no terminal that prints a notice acts on them.
     """
     out = []
     for char in text:
         if char in "\r\n\t":
             out.append(" ")
-        elif ord(char) < 0x20 or ord(char) == 0x7F:
-            out.append(f"\\x{ord(char):02x}")
         else:
-            out.append(char)
+            out.append(escape_unsafe(char))
     line = " ".join("".join(out).split())
     return line if len(line) <= limit else line[: limit - 3] + "..."
+
+
+def escape_unsafe(text: str) -> str:
+    """``text`` with each control and bidirectional control character
+    written as an escape (``\\x1b``, ``\\u202e``)."""
+    return "".join(
+        (f"\\x{ord(c):02x}" if ord(c) < 0x100 else f"\\u{ord(c):04x}") if ord(c) in _UNSAFE
+        else c for c in text)
 
 
 def _argv(command: Sequence[str], address: Address, message: str) -> list[str]:
@@ -153,6 +185,8 @@ def _deliver(settings: NotifySettings, address: Address, message: str) -> str | 
     itself is waited for: a child it leaves running cannot hold the
     notice up by keeping a pipe open.
     """
+    if not _SENDABLE.fullmatch(address.to):
+        return f"{address.to!r} is not an address the queue sends to"
     argv = _argv(settings.command, address, message)
     with tempfile.TemporaryFile() as output:
         try:
@@ -160,7 +194,8 @@ def _deliver(settings: NotifySettings, address: Address, message: str) -> str | 
             # whatever it started, not just its first process.
             process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=output,
                                        stderr=subprocess.STDOUT, start_new_session=True)
-        except OSError as error:
+        except (OSError, ValueError) as error:
+            # ValueError: an argument holds a NUL byte.
             return f"cannot run the notify command {argv[0]!r}: {error}"
         try:
             process.wait(timeout=settings.timeout)
@@ -203,5 +238,5 @@ def send(settings: NotifySettings, session: str, message: str) -> Delivery:
     return Delivery(None, tuple(errors))
 
 
-__all__ = ["Address", "Delivery", "MAX_MESSAGE", "NotifySettings", "PLACEHOLDERS", "one_line",
-           "parse_session", "send"]
+__all__ = ["Address", "Delivery", "MAX_MESSAGE", "NotifySettings", "PLACEHOLDERS",
+           "escape_unsafe", "is_address", "one_line", "parse_session", "send"]

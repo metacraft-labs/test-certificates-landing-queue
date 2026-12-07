@@ -334,7 +334,9 @@ class ConflictReportTest(BatchFixture):
         self.assertEqual(out.tip, self.base)
         self.assertEqual(out.merge_base, start)
         report = "\n".join(out.hunks)
-        self.assertIn("CONFLICT (content): Merge conflict in f.txt", report)
+        # git's conflict messages only, not its "Auto-merging" lines.
+        self.assertEqual(out.hunks[0], "CONFLICT (content): Merge conflict in f.txt")
+        self.assertNotIn("Auto-merging", report)
         self.assertIn("f.txt, line 10", report)
         for part in ("landing ten", "candidate ten", "=======", self.base, bad):
             self.assertIn(part, report)
@@ -380,12 +382,12 @@ class ConflictReportTest(BatchFixture):
         self.base = git(self.seed, "rev-parse", "main")
         _, bad = self.conflicting({"big.txt": many}, {"big.txt": other})
         out = self.build([self.candidate("bad", bad)]).left_out[0]
-        self.assertLessEqual(len(out.hunks), batch_module.HUNK_LINES + 1)
-        self.assertLessEqual(sum(len(line) + 1 for line in out.hunks), batch_module.HUNK_BYTES + 200)
+        self.assertLessEqual(len(out.hunks), batch_module.HUNK_LINES)
+        self.assertLessEqual(sum(len(line) + 1 for line in out.hunks), batch_module.HUNK_BYTES)
         self.assertRegex(out.hunks[-1], r"more lines? not shown")
         with mock.patch.object(batch_module, "HUNK_BYTES", 300):
             small = self.build([self.candidate("bad", bad)]).left_out[0]
-        self.assertLessEqual(sum(len(line) + 1 for line in small.hunks[:-1]), 300)
+        self.assertLessEqual(sum(len(line) + 1 for line in small.hunks), 300)
         self.assertRegex(small.hunks[-1], r"not shown")
 
     def test_files_past_the_cap_are_not_read(self) -> None:
@@ -403,9 +405,9 @@ class ConflictReportTest(BatchFixture):
         reads = []
         real = batch_module._file_hunks
 
-        def counting(checkout, tree, path):
+        def counting(checkout, tree, path, name):
             reads.append(path)
-            return real(checkout, tree, path)
+            return real(checkout, tree, path, name)
 
         with mock.patch.object(batch_module, "HUNK_LINES", 20), \
                 mock.patch.object(batch_module, "_file_hunks", counting):
@@ -414,6 +416,32 @@ class ConflictReportTest(BatchFixture):
         self.assertLess(len(reads), 10)
         self.assertLessEqual(len(out.hunks), 20)
         self.assertRegex(out.hunks[-1], r"not shown")
+
+    def test_a_file_name_that_is_not_utf8_still_shows_its_hunks(self) -> None:
+        # Some file systems refuse such a name, so the commits are made
+        # with git's plumbing, never in a work tree.
+        name = os.fsdecode(b"caf\xe9.txt")
+
+        def commit(parent: str, text: str, ref: str) -> str:
+            env = {**os.environ, "GIT_INDEX_FILE": str(self.scratch.root / f"index-{ref}")}
+            run = lambda *args, **kw: subprocess.run(  # noqa: E731
+                ["git", *args], cwd=self.seed, env=env, check=True, capture_output=True,
+                **kw).stdout.decode().strip()
+            run("read-tree", parent)
+            blob = run("hash-object", "-w", "--stdin", input=text.encode())
+            run("update-index", "--add", "--cacheinfo", f"100644,{blob},{name}")
+            sha = run("commit-tree", run("write-tree"), "-p", parent, "-m", ref)
+            git(self.seed, "push", "--quiet", "--force", "origin", f"{sha}:refs/heads/{ref}")
+            return sha
+
+        start = commit(self.base, "start\n", "main")
+        self.base = commit(start, "landing\n", "main")
+        bad = commit(start, "candidate\n", "bad")
+        git(self.gate, "fetch", "--quiet", "origin")
+        out = self.build([self.candidate("bad", bad)]).left_out[0]
+        report = "\n".join(out.hunks)
+        self.assertIn("--- caf\\xe9.txt, line 1", report)
+        self.assertIn("candidate", report)
 
     def test_no_shared_history_has_no_merge_base(self) -> None:
         git(self.seed, "switch", "--quiet", "--orphan", "alien")
@@ -435,6 +463,21 @@ class ConflictReportTest(BatchFixture):
         self.assertEqual(out.tip, batch.merged[0].merge)
         self.assertEqual(out.merge_base, self.base)
         self.assertIn("from b", "\n".join(out.hunks))
+        # Onto the landing tip alone it merges: it conflicts with a only.
+        self.assertEqual(out.with_candidates, ("a",))
+
+    def test_a_conflict_with_the_tip_as_well_is_reported_against_the_tip(self) -> None:
+        git(self.seed, "switch", "--quiet", "main")
+        self.base = self.scratch.commit_on_origin("proj", "x.txt", "landing\n")
+        git(self.gate, "fetch", "--quiet", "origin")
+        start = git(self.seed, "rev-parse", "main~1")
+        a = self.branch("a", {"a.txt": "a\n", "x.txt": "landing\nand a\n"})
+        b = self.branch("b", {"x.txt": "from b\n"}, start=start)
+        batch = self.build([self.candidate("a", a), self.candidate("b", b, 1)])
+        out = batch.left_out[0]
+        self.assertEqual((out.branch, out.tip, out.with_candidates), ("b", self.base, ()))
+        self.assertEqual(out.merge_base, start)
+        self.assertIn(self.base, "\n".join(out.hunks))
 
 
 class SubmoduleTest(BatchTest):

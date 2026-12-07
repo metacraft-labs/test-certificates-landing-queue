@@ -270,12 +270,17 @@ def _notify(table: dict[str, Any] | None) -> NotifySettings | None:
     if "command" not in table:
         raise PluginError("notify.command is required in a [notify] table")
     command = _command("notify.command", table["command"])
-    for part in command:
-        for name in re.findall(r"\{([^{}]*)\}?", part):
-            if f"{{{name}}}" not in PLACEHOLDERS or f"{{{name}}}" not in part:
+    # A placeholder is a name in braces; other braces are text (a JSON
+    # argument, say). A misspelt name is refused rather than sent as text.
+    for index, part in enumerate(command):
+        for name in re.findall(r"\{([A-Za-z_]+)\}", part):
+            if f"{{{name}}}" not in PLACEHOLDERS:
                 raise PluginError(
                     f"notify.command: unknown placeholder '{{{name}}}' in {part!r}; "
                     f"the placeholders are {', '.join(PLACEHOLDERS)}")
+            if index == 0:
+                raise PluginError("notify.command: the program, its first element, must not "
+                                  "hold a placeholder")
     timeout = parse_duration("notify.timeout", table.get("timeout", 120))
     if timeout < 1:
         raise PluginError("notify.timeout must be at least one second")

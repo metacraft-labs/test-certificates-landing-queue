@@ -28,6 +28,8 @@ from storing one file per name: a file ``a.toml`` and a directory
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import os
 import random
 import re
@@ -37,6 +39,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any, TypeVar
 
 from landing_queue import gitcmd
 from landing_queue.processes import ProcessIdentity, is_gone, local_identity
@@ -52,9 +55,23 @@ _PRIVATE_REF_MAX_AGE = 24 * 3600
 # a ref and the checkout's own branches never move.
 _PRIVATE_REFS = "refs/landing-queue/store/"
 
+T = TypeVar("T")
+
 
 class StoreError(Exception):
     """The store could not be read or written."""
+
+
+def _store_errors(method: Callable[..., T]) -> Callable[..., T]:
+    """Report a git failure inside a store operation (a timeout, a git that
+    cannot start) as :class:`StoreError`, the one error callers handle."""
+    @functools.wraps(method)
+    def wrapper(*args: Any, **kwargs: Any) -> T:
+        try:
+            return method(*args, **kwargs)
+        except gitcmd.GitError as error:
+            raise StoreError(f"git failed on the record store: {error}") from error
+    return wrapper
 
 
 class Snapshot:
@@ -64,6 +81,7 @@ class Snapshot:
         self.checkout = checkout
         self.tip = tip
 
+    @_store_errors
     def read(self, path: str) -> bytes | None:
         """The file's content at this tip, or None if it does not exist."""
         _check_path(path)
@@ -81,6 +99,7 @@ class Snapshot:
             raise StoreError(f"cannot read {path}: {gitcmd.text(done.stderr)}")
         return done.stdout
 
+    @_store_errors
     def list(self, directory: str) -> list[str]:
         """Every file below ``directory`` at this tip, as store paths."""
         _check_path(directory)
@@ -115,6 +134,7 @@ class RecordStore:
         self.branch = branch
         self.remote = remote
 
+    @_store_errors
     def prune_private_refs(self) -> int:
         """Delete private refs left by processes that are provably gone.
 
@@ -140,6 +160,7 @@ class RecordStore:
                 pruned += 1
         return pruned
 
+    @_store_errors
     def read_ref_file(self, ref: str, filename: str) -> tuple[bytes | None, str] | None:
         """A one-file ref's content and commit message, or None if the ref does not exist.
 
@@ -157,6 +178,7 @@ class RecordStore:
                 return content, gitcmd.git(self.checkout, "show", "-s", "--format=%B", fetched)
         raise StoreError(f"cannot read {ref}: it kept moving")
 
+    @_store_errors
     def update_ref_file(
         self,
         ref: str,
@@ -217,9 +239,15 @@ class RecordStore:
         """Fetch the store's branch once, and read from that tip."""
         ref = _private_ref()
         try:
-            yield Snapshot(self.checkout, self._fetch(ref))
+            try:
+                tip = self._fetch(ref)
+            except gitcmd.GitError as error:
+                raise StoreError(f"cannot fetch the record store: {error}") from error
+            yield Snapshot(self.checkout, tip)
         finally:
-            gitcmd.run(self.checkout, "update-ref", "-d", ref)
+            # A ref left behind is pruned later (prune_private_refs).
+            with contextlib.suppress(gitcmd.GitError):
+                gitcmd.run(self.checkout, "update-ref", "-d", ref)
 
     @contextmanager
     def _fetched(self, remote_ref: str) -> Iterator[str | None]:
@@ -231,7 +259,8 @@ class RecordStore:
             )
             yield gitcmd.git(self.checkout, "rev-parse", ref) if done.returncode == 0 else None
         finally:
-            gitcmd.run(self.checkout, "update-ref", "-d", ref)
+            with contextlib.suppress(gitcmd.GitError):
+                gitcmd.run(self.checkout, "update-ref", "-d", ref)
 
     def _remote_ref(self, ref: str) -> str | None:
         """The commit the remote's ``ref`` points at, or None."""
@@ -258,16 +287,19 @@ class RecordStore:
             extra_env=identity,
         )
 
+    @_store_errors
     def read(self, path: str) -> bytes | None:
         """The file's content at the store's tip, fetched now."""
         with self.snapshot() as snap:
             return snap.read(path)
 
+    @_store_errors
     def list(self, directory: str) -> list[str]:
         """Every file below ``directory`` at the store's tip, fetched now."""
         with self.snapshot() as snap:
             return snap.list(directory)
 
+    @_store_errors
     def update(
         self,
         path: str,
@@ -283,7 +315,8 @@ class RecordStore:
         Returning the content unchanged writes nothing.
 
         Raises:
-            StoreError: the store cannot be read or written, or the race was
+            StoreError: the store cannot be read or written (a git command that
+                fails, times out or cannot start included), or the race was
                 lost :data:`MAX_ATTEMPTS` times in a row.
         """
         _check_path(path)

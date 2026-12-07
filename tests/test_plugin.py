@@ -231,13 +231,16 @@ timeout = "30s"
         self.assertEqual(plugin.notify.timeout, 30)
         self.assertEqual(parse_plugin(MINIMAL + '[notify]\ncommand = ["n", "--to={to}"]\n')
                          .notify.timeout, 120)
+        # Braces that name no placeholder are text, as in a JSON argument.
+        json_arg = parse_plugin(MINIMAL + "[notify]\ncommand = ['n', '{\"text\": \"{message}\"}']\n")
+        self.assertEqual(json_arg.notify.command[1], '{"text": "{message}"}')
 
     def test_notify_is_validated(self) -> None:
         for body, fragment in (
             ("command = []", "notify.command"),
             ("command = 'n'", "notify.command"),
             ("command = ['n', '{session}']", "unknown placeholder '{session}'"),
-            ("command = ['n', '{message']", "unknown placeholder"),
+            ("command = ['{to}', 'x']", "must not hold a placeholder"),
             ("command = ['n', '{message}']\ntimeout = 0", "notify.timeout"),
             ("timeout = 5", "notify.command is required"),
             ("colour = 1", "unknown key 'notify.colour'"),

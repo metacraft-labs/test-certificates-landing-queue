@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import unittest
 from datetime import datetime, timezone
@@ -449,6 +450,57 @@ class OneVerdictTest(LandingFixture):
         result = self.land(gate, cands, diagnostics=(NIM,))
         self.assertEqual([x.candidate.branch for x in result.bounces], ["x"])
         self.assertEqual(result.left_out, [])
+
+    def test_a_conflict_with_a_candidate_that_landed_is_bounced(self) -> None:
+        base = git(self.seed, "rev-parse", "main")
+        a = self.commit_on("a", base, {"x.txt": "from a\n"})
+        b = self.commit_on("b", base, {"x.txt": "from b\n"})
+        cands = [Candidate("a", a, T0), Candidate("b", b, T0.replace(minute=1))]
+        result = self.land(Scripted(GateOutcome(LANDED), push=self.gate_dir), cands)
+        self.assertEqual([b for b, _ in result.landed], ["a"])
+        self.assertEqual([(o.branch, o.with_candidates) for o in result.left_out],
+                         [("b", ("a",))])
+        self.assertEqual(result.deferred, [])
+
+    def test_a_conflict_with_a_candidate_that_did_not_land_is_deferred(self) -> None:
+        # b conflicts only with a. The batch [a] is red, so a is bounced and
+        # never reaches main: b is not bounced for a conflict main does not
+        # have, and waits for the next round.
+        base = git(self.seed, "rev-parse", "main")
+        a = self.commit_on("a", base, {"x.txt": "from a\n"})
+        b = self.commit_on("b", base, {"x.txt": "from b\n"})
+        cands = [Candidate("a", a, T0), Candidate("b", b, T0.replace(minute=1))]
+        result = self.land(Scripted(self.red("?\n")), cands)
+        self.assertEqual([x.candidate.branch for x in result.bounces], ["a"])
+        self.assertEqual(result.left_out, [])
+        self.assertEqual([o.branch for o in result.deferred], ["b"])
+
+    def test_a_conflict_is_bounced_only_against_a_merge_on_main(self) -> None:
+        # The red batch [a, c] lands in order. b's conflict was with a's
+        # merge in that batch. a's own landing merge is that same commit
+        # only when git happens to rebuild it identically (same second);
+        # either way b is bounced exactly when the merge it conflicted with
+        # is on main, and deferred otherwise.
+        base = git(self.seed, "rev-parse", "main")
+        a = self.commit_on("a", base, {"x.txt": "from a\n"})
+        b = self.commit_on("b", base, {"x.txt": "from b\n"})
+        c = self.commit_on("c", base, {"c.txt": "c\n"})
+        cands = [Candidate("a", a, T0), Candidate("b", b, T0.replace(minute=1)),
+                 Candidate("c", c, T0.replace(minute=2))]
+        gate = Scripted(self.red("?\n"), GateOutcome(LANDED), GateOutcome(LANDED),
+                        push=self.gate_dir)
+        result = self.land(gate, cands, diagnostics=(NIM,))
+        self.assertEqual(sorted(x for x, _ in result.landed), ["a", "c"])
+        self.assertEqual(result.bounces, [])
+        git(self.gate_dir, "fetch", "--quiet", "origin")
+        verdicts = [(o, "left_out") for o in result.left_out] + [
+            (o, "deferred") for o in result.deferred]
+        self.assertEqual([o.branch for o, _ in verdicts], ["b"])
+        item, where = verdicts[0]
+        on_main = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", item.tip, "origin/main"],
+            cwd=self.gate_dir, capture_output=True).returncode == 0
+        self.assertEqual(where, "left_out" if on_main else "deferred")
 
     def test_a_carried_candidate_lands_with_its_carrier_in_order(self) -> None:
         base = git(self.seed, "rev-parse", "main")

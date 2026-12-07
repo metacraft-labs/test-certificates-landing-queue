@@ -101,6 +101,12 @@ def register(
     for name, value in (("session", session), ("registered_by", registered_by)):
         if not value:
             raise RegistryError(f"{name} must not be empty")
+    # The session is an address notices are sent to: one word, nothing a
+    # notifier could take for an option or a control sequence.
+    if session.startswith("-") or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F
+                                      for c in session):
+        raise RegistryError(f"session {session!r} must be one word of printable characters, "
+                            "not starting with '-'")
 
     def edit(old: BranchEntry | None) -> BranchEntry:
         new = BranchEntry(

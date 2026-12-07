@@ -22,13 +22,15 @@ The record always comes first, so a session that missed a notice still
 finds the outcome in the store; a crash between the two loses only the
 notice. Reporting the same round twice writes nothing new: a landing
 recorded twice is the same entry, and a snapshot's first bounce record is
-kept. A failure on one item (a store write, a notice no one took) becomes
+kept; its notices are sent again (at least once), naming that first
+record. A failure on one item (a store write, a notice no one took) becomes
 an alert line, and the others are still reported.
 """
 
 from __future__ import annotations
 
 import socket
+import time
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -47,29 +49,36 @@ from landing_queue.store import RecordStore, StoreError
 # How long one git query of the report may take.
 _GIT_TIMEOUT = 60.0
 
+#: Seconds all of a round's notices may take together, by default.
+NOTICE_BUDGET = 300.0
+
 
 def landing_merge(checkout: Path, snapshot: str, tip: str) -> str | None:
     """The landing branch's merge that brought ``snapshot`` in: the oldest
     commit on ``tip``'s first-parent history that contains it, or ``None``
     when ``tip`` does not contain it (or git cannot say).
 
-    Two lists, intersected: the commits that descend from the snapshot and
-    lead to ``tip`` by any parent (``--ancestry-path``), and ``tip``'s
-    first-parent history down to what the snapshot already holds. One
-    command cannot do both: with ``--first-parent``, a merge that reaches
-    the snapshot only through its second parent does not count as its
-    descendant.
+    Two lists, intersected: the snapshot and the commits that descend from
+    it and lead to ``tip`` by any parent (``--ancestry-path``), and
+    ``tip``'s first-parent history down to what the snapshot's parents
+    hold. One command cannot do both: with ``--first-parent``, a merge
+    that reaches the snapshot only through its second parent does not
+    count as its descendant. A snapshot that is itself on the first-parent
+    history (pushed there directly, as a fast-forward) is its own landing
+    commit.
     """
     try:
         descendants = gitcmd.run(checkout, "rev-list", "--ancestry-path", f"^{snapshot}", tip,
                                  timeout=_GIT_TIMEOUT)
-        first_parent = gitcmd.run(checkout, "rev-list", "--first-parent", f"^{snapshot}", tip,
-                                  timeout=_GIT_TIMEOUT)
+        first_parent = gitcmd.run(checkout, "rev-list", "--first-parent", f"^{snapshot}^@",
+                                  tip, timeout=_GIT_TIMEOUT)
+        contained = gitcmd.run(checkout, "merge-base", "--is-ancestor", snapshot, tip,
+                               timeout=_GIT_TIMEOUT)
     except gitcmd.GitError:
         return None
-    if descendants.returncode != 0 or first_parent.returncode != 0:
+    if descendants.returncode != 0 or first_parent.returncode != 0 or contained.returncode != 0:
         return None
-    on_path = set(gitcmd.text(descendants.stdout).split())
+    on_path = set(gitcmd.text(descendants.stdout).split()) | {snapshot}
     merges = [commit for commit in gitcmd.text(first_parent.stdout).split() if commit in on_path]
     return merges[-1] if merges else None
 
@@ -99,6 +108,7 @@ def report_round(
     diagnostics: Sequence[str],
     now: datetime,
     gate_host: str | None = None,
+    notice_budget: float = NOTICE_BUDGET,
 ) -> list[str]:
     """Record the round's landings and bounces, and send their notices.
 
@@ -113,12 +123,20 @@ def report_round(
         notify: The plug-in's notify settings; ``None`` sends no notices.
         diagnostics: The plug-in's diagnostic patterns, for red records.
         gate_host: The host the gates ran on (default: this host).
+        notice_budget: Seconds all the notices together may take. Each
+            may take the plug-in's timeout twice (the session, then its
+            manager), so a notifier that hangs would otherwise hold the
+            queue for that times the number of notices. Records are
+            written whatever the budget; a notice past it is not sent,
+            and one alert names those left unsent.
 
     Returns:
         Alert lines for the queue's owner; empty when all went well.
     """
     gate_host = gate_host or socket.gethostname()
     alerts: list[str] = []
+    deadline = time.monotonic() + notice_budget
+    unsent: list[str] = []
 
     def tell(branch: str, message: str, what: str) -> None:
         session = sessions.get(branch, "")
@@ -126,6 +144,9 @@ def report_round(
             if not session:
                 alerts.append(f"{branch} has no session: {what} was recorded, but no one "
                               "can be told")
+            return
+        if time.monotonic() >= deadline:
+            unsent.append(f"{branch} ({what})")
             return
         delivery = send(notify, session, message)
         if delivery.delivered_to is None:
@@ -174,7 +195,10 @@ def report_round(
              f"{repo}: {kept.branch} at {kept.snapshot[:12]} bounced ({kept.reason}){against}; "
              f"record {path} in the record store: {kept.detail}",
              f"its bounce ({kept.reason})")
+    if unsent:
+        alerts.append(f"notices not sent, the round's {notice_budget:g} s for notices being "
+                      f"spent (the records are written): {', '.join(unsent)}")
     return alerts
 
 
-__all__ = ["landing_merge", "merge_base", "report_round"]
+__all__ = ["NOTICE_BUDGET", "landing_merge", "merge_base", "report_round"]

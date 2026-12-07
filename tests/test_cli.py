@@ -55,6 +55,17 @@ class CliTest(unittest.TestCase):
         got = entry(self.store(), "proj", "feat")
         self.assertEqual((got.state, got.closed_tip), ("closed", self.tip))
 
+    def test_a_manager_must_be_host_and_window(self) -> None:
+        for manager in ("ah-mgr-1", "-x:y", "h:-w"):
+            with self.subTest(manager=manager):
+                code, out = self.run_cli(
+                    "register", "--store", str(self.records), "--repo", "proj", "--branch",
+                    "feat", "--session", "host:win", f"--manager={manager}",
+                )
+                self.assertNotEqual(code, 0)
+                self.assertIn("--manager must be <host>:<window>", out)
+                self.assertIsNone(entry(self.store(), "proj", "feat"))
+
     def test_close_of_a_branch_the_remote_lacks(self) -> None:
         self.run_cli(
             "register", "--store", str(self.records), "--repo", "proj", "--branch", "gone",

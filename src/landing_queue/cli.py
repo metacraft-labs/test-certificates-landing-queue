@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from landing_queue import gitcmd
+from landing_queue.notices import is_address
 from landing_queue.refnames import is_branch_name
 from landing_queue.registry import RegistryError, close, register
 from landing_queue.store import RecordStore, StoreError
@@ -111,6 +112,10 @@ def _default_branch(clone: Path) -> str:
 
 
 def _register(args: argparse.Namespace) -> None:
+    # The manager is found again after the last "@" that a whole
+    # <host>:<window> follows (see landing_queue.notices), so it must be one.
+    if args.manager and not is_address(args.manager):
+        raise CliError(f"--manager must be <host>:<window>, not {args.manager!r}")
     session = args.session if not args.manager else f"{args.session}@{args.manager}"
     by = args.by or f"{getpass.getuser()}@{socket.gethostname()}"
     register(

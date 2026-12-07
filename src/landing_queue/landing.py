@@ -112,6 +112,10 @@ class LandingResult:
             landing branch.
         left_out: Candidates a batch left out (conflicts, unpublished
             submodules), to bounce; once each.
+        deferred: Candidates left out for a conflict only with other
+            candidates whose merge did not land: not bounced, since what
+            they conflicted with never reached the landing branch; the next
+            round collects them again (:meth:`settle`).
         postponed: Candidates a batch could not judge; once each.
         bounces: Candidates to bounce for their gate.
         alerts: Lines for the owner.
@@ -126,6 +130,7 @@ class LandingResult:
     landed: list[tuple[str, str]] = field(default_factory=list)
     already_landed: list[Candidate] = field(default_factory=list)
     left_out: list[LeftOut] = field(default_factory=list)
+    deferred: list[LeftOut] = field(default_factory=list)
     postponed: list[Postponed] = field(default_factory=list)
     bounces: list[Bounce] = field(default_factory=list)
     alerts: list[str] = field(default_factory=list)
@@ -148,6 +153,7 @@ class LandingResult:
             return [item for item in items if (item.branch, item.snapshot) not in considered]
 
         self.left_out = kept(self.left_out) + list(batch.left_out)
+        self.deferred = kept(self.deferred)
         self.postponed = kept(self.postponed) + list(batch.postponed)
         self.already_landed = kept(self.already_landed) + list(batch.already_landed)
 
@@ -156,20 +162,31 @@ class LandingResult:
         contains has landed, whatever was said about it before, and also
         when no batch said anything (one carried by a merge that landed
         alone). One already on the landing branch before is not counted
-        again."""
-        if self.landed_tip is None:
-            return
+        again.
+
+        A candidate left out for a conflict only with other candidates is
+        bounced only if their merge landed: then it conflicts with the
+        landing branch. Otherwise it is deferred, not bounced."""
 
         def contained(snapshot: str) -> bool:
+            if self.landed_tip is None:
+                return False
             try:
                 return gitcmd.run(checkout, "merge-base", "--is-ancestor", snapshot,
                                   self.landed_tip, timeout=60).returncode == 0
             except gitcmd.GitError:
                 return False
 
+        unresolved = [i for i in self.left_out if i.with_candidates and not contained(i.tip)]
+        self.left_out = [i for i in self.left_out if i not in unresolved]
+        self.deferred += unresolved
+        if self.landed_tip is None:
+            return
+
         landed = set(self.landed)
         before = {(c.branch, c.snapshot) for c in self.already_landed}
-        for item in [*(b.candidate for b in self.bounces), *self.left_out, *self.postponed,
+        for item in [*(b.candidate for b in self.bounces), *self.left_out, *self.deferred,
+                     *self.postponed,
                      *candidates]:
             if (item.branch, item.snapshot) in before:
                 continue
@@ -181,6 +198,7 @@ class LandingResult:
         self.bounces = [b for b in self.bounces
                         if (b.candidate.branch, b.candidate.snapshot) not in landed]
         self.left_out = [i for i in self.left_out if (i.branch, i.snapshot) not in landed]
+        self.deferred = [i for i in self.deferred if (i.branch, i.snapshot) not in landed]
         self.postponed = [i for i in self.postponed if (i.branch, i.snapshot) not in landed]
 
 

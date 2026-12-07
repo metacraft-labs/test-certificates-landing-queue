@@ -108,12 +108,32 @@ class RecordTest(StoreFixture):
         written = parse_record(serialize_record(record))
         for name in ("hunks", "diagnostics", "output"):
             field = getattr(written, name)
-            self.assertLessEqual(len(field), TEXT_LINES + 1, name)
-            self.assertLessEqual(sum(len(x) + 1 for x in field[:-1]), TEXT_BYTES, name)
+            self.assertLessEqual(len(field), TEXT_LINES, name)
+            self.assertLessEqual(sum(len(x) + 1 for x in field), TEXT_BYTES, name)
+            # Capping what is capped changes nothing.
+            again = parse_record(serialize_record(written))
+            self.assertEqual(getattr(again, name), field, name)
             self.assertRegex(field[-1], r"\d+ more lines? not shown")
         self.assertEqual(written.detail, "first second\\x1b[31m")
         wide = parse_record(serialize_record(self.record(hunks=("x" * 40000,))))
         self.assertLessEqual(len(wide.hunks[0]), TEXT_BYTES)
+
+    def test_what_could_not_be_read_back_is_never_written(self) -> None:
+        blank = parse_record(serialize_record(self.record(detail=" \n ")))
+        self.assertEqual(blank.detail, "bounced (conflict)")
+        for bad in (self.record(reason="whim"), self.record(merge_base="nope"),
+                    self.record(snapshot="abc")):
+            with self.subTest(bad=bad), self.assertRaises(BounceError):
+                serialize_record(bad)
+        with self.assertRaises(BounceError):
+            write_record(self.store, self.record(reason="whim"))
+        self.assertEqual(read_records(self.store, "proj", "feat/x"), [])
+
+    def test_control_characters_are_escaped_in_every_text(self) -> None:
+        record = parse_record(serialize_record(self.record(
+            output=("\x1b[31mFAILED\x1b[0m\tdone",), hook="h\x07", session="h:w")))
+        self.assertEqual(record.output, ("\\x1b[31mFAILED\\x1b[0m\tdone",))
+        self.assertEqual(record.hook, "h\\x07")
 
     def test_parse_refuses_what_is_not_a_record(self) -> None:
         good = serialize_record(self.record())
@@ -216,6 +236,10 @@ class SessionTest(unittest.TestCase):
                          ("bare-1", "land-queue3@agent-upgrades", None))
         plain, manager = parse_session("h:w@m:x@y")
         self.assertEqual((plain.to, manager.to), ("h:w", "m:x@y"))
+        handle, manager = parse_session("ah-7f3a@mgr:w")
+        self.assertEqual((handle.to, handle.host, manager.to), ("ah-7f3a", "", "mgr:w"))
+        odd, none = parse_session("-oProxyCommand=x:y")
+        self.assertEqual((odd.host, none), ("", None))
         bare, none = parse_session("ah-session-42")
         self.assertEqual((bare.to, bare.host, bare.window, none), ("ah-session-42", "", "", None))
 
@@ -254,6 +278,18 @@ class SendTest(StoreFixture):
         nobody = send(self.notifier(), "", "x")
         self.assertIsNone(nobody.delivered_to)
         self.assertIn("no session", nobody.errors[0])
+
+    def test_an_address_that_looks_like_an_option_is_not_sent_to(self) -> None:
+        for session in ("-oProxyCommand=x", "h:w\x00", "a b"):
+            with self.subTest(session=session):
+                delivery = send(self.notifier(), session, "x")
+                self.assertIsNone(delivery.delivered_to)
+                self.assertIn("not an address", delivery.errors[0])
+        self.assertEqual(self.deliveries(), [])
+
+    def test_a_message_carries_no_terminal_controls(self) -> None:
+        send(self.notifier(), "h:w", "red \x1b[2J\u202eevil\x9b")
+        self.assertEqual(self.deliveries()[0][3], "red \\x1b[2J\\u202eevil\\x9b")
 
     def test_a_notifier_that_hangs_is_stopped(self) -> None:
         delivery = send(self.notifier(sleep=30, timeout=0.5), "h:w", "x")
@@ -350,6 +386,42 @@ class ReportTest(StoreFixture):
         self.assertEqual(landing_merge(self.gate, b, merges[1]), merges[1])
         self.assertIsNone(landing_merge(self.gate, self.branch("c"), merges[1]))
 
+    def test_a_snapshot_on_the_first_parent_history_is_its_own_landing(self) -> None:
+        git(self.seed, "switch", "--quiet", "main")
+        (self.seed / "direct.txt").write_text("d\n")
+        git(self.seed, "add", "direct.txt")
+        git(self.seed, "commit", "--quiet", "-m", "direct")
+        direct = git(self.seed, "rev-parse", "HEAD")
+        merges = self.land_merges(self.branch("a"))
+        self.assertEqual(landing_merge(self.gate, direct, merges[0]), direct)
+        self.assertEqual(landing_merge(self.gate, direct, direct), direct)
+
+    def test_a_landing_that_cannot_be_recorded_is_an_alert(self) -> None:
+        a = self.branch("a")
+        stray = self.branch("stray")
+        merges = self.land_merges(a, stray)
+        # "stray" is on main but its registry entry is gone.
+        self.store.update("landing/proj/branches/stray.toml", lambda old: None, "drop")
+        result = LandingResult(landed=[("stray", stray), ("a", a)], landed_tip=merges[-1])
+        alerts = self.report(result)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("cannot record the landing of stray", alerts[0])
+        self.assertEqual(entry(self.store, "proj", "a").last_landed, (a, merges[0]))
+
+    def test_notices_past_the_budget_are_not_sent(self) -> None:
+        a, b = self.branch("a"), self.branch("b")
+        result = LandingResult(bounces=[
+            Bounce(Merged(n, s, D), RED, GateOutcome(RED, "check", "x"), tip=D, base=A)
+            for n, s in (("a", a), ("b", b))])
+        alerts = report_round(
+            self.store, "proj", self.gate, "main", self.sessions, None, [], result,
+            self.notifier(sleep=1.5), diagnostics=(), now=NOW, notice_budget=1.0)
+        self.assertEqual([d[0] for d in self.deliveries()], ["host:a"])
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("notices not sent", alerts[0])
+        self.assertIn("b (its bounce (red))", alerts[0])
+        self.assertEqual(len(read_records(self.store, "proj", "b")), 1)
+
     def test_every_kind_of_bounce_is_recorded_and_sent(self) -> None:
         ineligible_tip = self.branch("late")
         conflicted = self.branch("conflicted")
@@ -375,6 +447,7 @@ class ReportTest(StoreFixture):
         self.assertEqual(records["conflicted"].hunks, ("<<<<<<< ours",))
         self.assertEqual(records["red"].diagnostics, ("src/red.nim(2, 2) Error: broken",))
         self.assertEqual((records["red"].gate_tip, records["red"].gate_host), (D, "gate-1"))
+        self.assertEqual(records["red"].merge_base, self.base)
         self.assertEqual(records["red"].session, self.sessions["red"])
         sent = {s[0]: s[3] for s in self.deliveries()}
         self.assertEqual(set(sent), {"host:late", "host:conflicted", "host:red"})

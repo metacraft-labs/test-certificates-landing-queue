@@ -56,7 +56,7 @@ from landing_queue.batch import LeftOut, cap_lines
 from landing_queue.collect import Ineligible
 from landing_queue.gate import GateOutcome
 from landing_queue.landing import Bounce
-from landing_queue.notices import one_line
+from landing_queue.notices import escape_unsafe, one_line
 from landing_queue.refnames import is_branch_name, is_commit_id, is_repo_name
 from landing_queue.store import RecordStore, StoreError
 from landing_queue.tomltext import toml_string, utc_timestamp
@@ -100,7 +100,8 @@ class BounceRecord:
             the branch has none.
         merge_base: The merge base of ``tried_against`` and the snapshot.
         gate_tip: The tree the gate ran on, for a gate's bounce.
-        paths: The paths at fault.
+        paths: The paths at fault. Capped like the evidence, so when it
+            is cut its last entry says how many were left out.
         hunks: For a conflict: git's messages and the conflict hunks.
         diagnostics: For a gate's bounce: the log lines the plug-in's
             diagnostic patterns match.
@@ -236,15 +237,24 @@ def diagnostic_lines(log: str, patterns: Sequence[str]) -> tuple[str, ...]:
 
 
 def _encodable(text: str) -> str:
-    """``text`` with any lone surrogate (a byte of a log that was not UTF-8,
-    as :func:`attribution.read_log` decodes it) written as ``\\udcXX``, so
-    the record always encodes as UTF-8."""
+    """``text`` as a record keeps it: a lone surrogate (a byte of a log that
+    was not UTF-8, as :func:`attribution.read_log` decodes it) written as
+    ``\\udcXX``, so the record always encodes as UTF-8, and each control
+    character escaped (:func:`notices.escape_unsafe`, tabs kept), so a
+    terminal showing the record acts on none, and the caps count about
+    what the file holds (TOML would write each as six bytes)."""
+    return "\t".join(escape_unsafe(part) for part in _utf8(text).split("\t"))
+
+
+def _utf8(text: str) -> str:
+    """``text`` with each lone surrogate written as ``\\udcXX``."""
     return text.encode("utf-8", errors="backslashreplace").decode("utf-8")
 
 
 def _capped(record: BounceRecord) -> BounceRecord:
     """The record with its detail one line and its evidence capped."""
-    changes: dict[str, Any] = {"detail": one_line(_encodable(record.detail), DETAIL_CHARS)}
+    detail = one_line(_utf8(record.detail), DETAIL_CHARS) or f"bounced ({record.reason})"
+    changes: dict[str, Any] = {"detail": detail}
     for name in _TEXT_FIELDS:
         changes[name] = cap_lines([_encodable(line) for line in getattr(record, name)],
                                   TEXT_LINES, TEXT_BYTES)
@@ -258,7 +268,13 @@ def _capped(record: BounceRecord) -> BounceRecord:
 
 
 def serialize_record(record: BounceRecord) -> str:
-    """The record's file text, capped first (TOML 1.0)."""
+    """The record's file text, capped first (TOML 1.0).
+
+    Raises:
+        BounceError: the record is one :func:`parse_record` would refuse
+            (an unknown reason, a commit id that is not one); it is never
+            written, so the store holds no record its readers cannot read.
+    """
     record = _capped(record)
     lines = [f"schema = {toml_string(record.schema)}"]
     for name in ("repo", "branch", "snapshot", "reason", "detail", "bounced_at", "session"):
@@ -274,7 +290,9 @@ def serialize_record(record: BounceRecord) -> str:
             lines.append(f"{name} = [")
             lines += [f"  {toml_string(value)}," for value in values]
             lines.append("]")
-    return "\n".join(lines) + "\n"
+    text = "\n".join(lines) + "\n"
+    parse_record(text)
+    return text
 
 
 def parse_record(text: str) -> BounceRecord:

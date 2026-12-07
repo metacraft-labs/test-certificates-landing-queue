@@ -58,10 +58,11 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import hashlib
+import os
 import re
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from landing_queue import gitcmd
@@ -122,6 +123,11 @@ class LeftOut:
             hunk of the merged files, capped at :data:`HUNK_LINES` lines
             and :data:`HUNK_BYTES` bytes (Q5): the session reads them in
             the bounce record, with no access to the gate host.
+        with_candidates: For a conflict only with the batch's earlier
+            candidates (onto the landing tip alone it merges cleanly), their
+            branches. Such a candidate is bounced only if their merge
+            (``tip``) lands; otherwise it is deferred to the next round,
+            since what it conflicted with never reached the landing branch.
     """
 
     branch: str
@@ -132,6 +138,7 @@ class LeftOut:
     tip: str = ""
     merge_base: str | None = None
     hunks: tuple[str, ...] = ()
+    with_candidates: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -272,6 +279,8 @@ def build_batch(
             outcome = _merge_one(checkout, tip, candidate, sessions, landing_branch, publication)
             if outcome is None:
                 outcome = _classify_contained(checkout, base, merged, candidate)
+            elif isinstance(outcome, LeftOut) and outcome.reason == "conflict" and tip != base:
+                outcome = _conflict_with(checkout, base, outcome, merged)
         except gitcmd.GitError as error:
             # A timeout or a git failure is no verdict on the candidate.
             outcome = Postponed(candidate.branch, candidate.snapshot, str(error), "git-failure")
@@ -290,6 +299,33 @@ def build_batch(
         base, tip, tuple(merged), tuple(left_out), tuple(postponed), tuple(already_landed),
         tuple(carried), tuple(rest),
     )
+
+
+def _conflict_with(
+    checkout: Path, base: str, conflict: LeftOut, merged: Sequence[Merged]
+) -> LeftOut:
+    """Whom a candidate that conflicted with the batch's earlier merges
+    conflicts with.
+
+    When it conflicts with the landing tip alone too, that is the conflict
+    its author must resolve, reported against the landing tip. When it
+    merges cleanly onto the landing tip, it conflicts only with candidates
+    that have not landed: it is marked with them, and bounced only if
+    their merge lands (:meth:`landing.LandingResult.settle`).
+
+    Raises:
+        gitcmd.GitError: a git step failed or timed out.
+    """
+    alone = _merge_tree(checkout, base, conflict.snapshot)
+    if alone.conflicts:
+        return LeftOut(
+            conflict.branch, conflict.snapshot, "conflict", alone.conflicts,
+            f"{conflict.branch} at {conflict.snapshot[:12]} does not merge cleanly onto "
+            f"{base[:12]}: {', '.join(alone.conflicts)}",
+            tip=base, merge_base=_merge_base(checkout, base, conflict.snapshot),
+            hunks=_conflict_report(checkout, alone),
+        )
+    return replace(conflict, with_candidates=tuple(m.branch for m in merged))
 
 
 def _classify_contained(
@@ -410,13 +446,18 @@ class _MergeTree:
     Attributes:
         tree: The merged tree; for a conflicted merge, the tree with
             conflict markers in the files git could merge line by line.
-        conflicts: The conflicted paths; empty for a clean merge.
+        conflicts: The conflicted paths, for display; empty for a clean
+            merge.
+        names: The same paths as the file system names them
+            (:func:`os.fsdecode`), so a name that is not UTF-8 is still
+            found in the tree.
         messages: git's ``CONFLICT`` messages, one line each.
     """
 
     tree: str
     conflicts: tuple[str, ...] = ()
     messages: tuple[str, ...] = ()
+    names: tuple[str, ...] = ()
 
 
 def _merge_tree(checkout: Path, ours: str, theirs: str) -> _MergeTree:
@@ -448,7 +489,8 @@ def _merge_tree(checkout: Path, ours: str, theirs: str) -> _MergeTree:
     # A path is never empty, so the first empty field ends the paths.
     rest = fields[1:]
     end = rest.index(b"") if b"" in rest else len(rest)
-    paths = tuple(dict.fromkeys(_display(field) for field in rest[:end]))
+    raw = tuple(dict.fromkeys(rest[:end]))
+    paths = tuple(_display(field) for field in raw)
     messages = []
     index = end + 1
     while index < len(rest) and rest[index].isdigit():
@@ -459,7 +501,10 @@ def _merge_tree(checkout: Path, ours: str, theirs: str) -> _MergeTree:
         if kind.startswith("CONFLICT"):
             messages.append(" ".join(text.split()))
         index = kind_at + 2
-    return _MergeTree(tree, paths or ("(no path named)",), tuple(dict.fromkeys(messages)))
+    if not paths:
+        return _MergeTree(tree, ("(no path named)",), tuple(dict.fromkeys(messages)))
+    return _MergeTree(tree, paths, tuple(dict.fromkeys(messages)),
+                      tuple(os.fsdecode(name) for name in raw))
 
 
 #: The cap on a conflict report (Q5), in lines and in bytes (UTF-8).
@@ -487,20 +532,23 @@ def _conflict_report(checkout: Path, merged: _MergeTree) -> tuple[str, ...]:
     """
     lines: list[str] = list(merged.messages)
     size = sum(len(line.encode("utf-8")) + 1 for line in lines)
-    for index, path in enumerate(merged.conflicts):
+    for index, (path, name) in enumerate(zip(merged.conflicts, merged.names)):
         if len(lines) > HUNK_LINES or size > HUNK_BYTES:
             # Past the cap already: the files left are named in the
             # messages and the paths, and reading them would show nothing.
             lines.append(f"--- {len(merged.conflicts) - index} more conflicted files not read")
             break
-        hunks = _file_hunks(checkout, merged.tree, path)
+        hunks = _file_hunks(checkout, merged.tree, path, name)
         lines += hunks
         size += sum(len(line.encode("utf-8")) + 1 for line in hunks)
     return cap_lines(lines, HUNK_LINES, HUNK_BYTES)
 
 
-def _file_hunks(checkout: Path, tree: str, path: str) -> list[str]:
-    spec = f"{tree}:{path}"
+def _file_hunks(checkout: Path, tree: str, path: str, name: str) -> list[str]:
+    """The conflict hunks of one file of the conflicted ``tree``: ``name``
+    to find it, ``path`` (its display form) for the headings."""
+    spec = f"{tree}:{name}"
+    path = path.replace("\n", "\\n").replace("\r", "\\r")
     try:
         kind = gitcmd.run(checkout, "cat-file", "-t", spec,
                           timeout=STEP_TIMEOUT)

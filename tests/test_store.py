@@ -29,6 +29,25 @@ class RecordStoreTest(unittest.TestCase):
         self.store.update("landing/r/branches/a.toml", lambda old: b"x = 1\n", "add a")
         self.assertEqual(self.store.read("landing/r/branches/a.toml"), b"x = 1\n")
 
+    def test_a_failing_git_command_is_a_store_error(self) -> None:
+        # Deleting a file writes only a tree object, through a git command
+        # that raises on failure; an object database that cannot be written
+        # makes it fail for real. Callers handle StoreError alone.
+        self.store.update("f", lambda old: b"1", "one")
+        objects = self.checkout / ".git" / "objects"
+
+        def chmod(mode_off: int) -> None:
+            for directory, subdirs, _ in os.walk(objects):
+                os.chmod(directory, (os.stat(directory).st_mode | 0o200) & ~mode_off)
+
+        if os.geteuid() == 0:
+            self.skipTest("root writes into a read-only directory")
+        chmod(0o222)
+        self.addCleanup(chmod, 0)
+        with self.assertRaises(StoreError) as caught:
+            self.store.update("f", lambda old: None, "delete f")
+        self.assertIn("git failed on the record store", str(caught.exception))
+
     def test_missing_file_reads_as_none(self) -> None:
         self.assertIsNone(self.store.read("landing/r/branches/none.toml"))
 
