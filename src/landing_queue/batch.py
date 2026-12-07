@@ -259,6 +259,8 @@ def build_batch(
         _require_commit(checkout, candidate.snapshot, f"the snapshot of {candidate.branch}")
         try:
             outcome = _merge_one(checkout, tip, candidate, sessions, landing_branch, publication)
+            if outcome is None:
+                outcome = _classify_contained(checkout, base, merged, candidate)
         except gitcmd.GitError as error:
             # A timeout or a git failure is no verdict on the candidate.
             outcome = Postponed(candidate.branch, candidate.snapshot, str(error), "git-failure")
@@ -269,16 +271,31 @@ def build_batch(
             left_out.append(outcome)
         elif isinstance(outcome, Postponed):
             postponed.append(outcome)
-        elif _is_ancestor(checkout, candidate.snapshot, base):
-            already_landed.append(candidate)
+        elif isinstance(outcome, Carried):
+            carried.append(outcome)
         else:
-            # The first merge of the batch whose tree history holds it.
-            carrier = next(m for m in merged if _is_ancestor(checkout, candidate.snapshot, m.merge))
-            carried.append(Carried(candidate.branch, candidate.snapshot, carrier.merge))
+            already_landed.append(candidate)
     return Batch(
         base, tip, tuple(merged), tuple(left_out), tuple(postponed), tuple(already_landed),
         tuple(carried), tuple(rest),
     )
+
+
+def _classify_contained(
+    checkout: Path, base: str, merged: list[Merged], candidate: Candidate
+) -> Carried | None:
+    """For a snapshot the tip contains: ``None`` if the landing tip already
+    did, else the first merge of this batch whose history holds it.
+
+    Raises:
+        gitcmd.GitError: a git step failed or timed out.
+    """
+    if _is_ancestor(checkout, candidate.snapshot, base):
+        return None
+    for merge in merged:
+        if _is_ancestor(checkout, candidate.snapshot, merge.merge):
+            return Carried(candidate.branch, candidate.snapshot, merge.merge)
+    raise gitcmd.GitError(f"{candidate.snapshot[:12]} is in the tip but in no merge of the batch")
 
 
 def _merge_one(
