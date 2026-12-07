@@ -193,6 +193,14 @@ class LandTest(LandingFixture):
         self.assertIn("a.txt", git(self.gate_dir, "ls-tree", "--name-only", gate.calls[0][0]))
         self.assertEqual([(x.candidate.branch, x.reason) for x in third.bounces], [("a", RED)])
 
+    def test_with_only_struck_candidates_one_is_tried_again(self) -> None:
+        a, b = self.candidate("a"), self.candidate("b", 1)
+        env = GateOutcome(NO_VERDICT, "environment", "host trouble")
+        self.land(Scripted(env, env, env), [a, b])  # both struck, nothing landed
+        gate = Scripted(env, env)
+        self.land(gate, [a, b])
+        self.assertEqual(len(gate.calls), 1)
+
     def test_a_round_ends_when_every_candidate_had_its_turn(self) -> None:
         a, b = self.candidate("a"), self.candidate("b", 1)
         env = GateOutcome(NO_VERDICT, "environment", "host trouble")

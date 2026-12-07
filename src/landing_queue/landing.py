@@ -156,12 +156,16 @@ def land(
     due = [c for c in candidates if struck(c) and strikes.no_verdict[c.snapshot] < strikes.landings]
     clean = [c for c in candidates if not struck(c)]
     waiting = [c for c in candidates if struck(c) and c not in due]
+    singles_cap = batch_max
     if due:
         candidates, limit = due + clean + waiting, 1
     elif clean:
         candidates = clean
     else:
-        candidates, limit = waiting, 1
+        # Only candidates that got no verdict, with no landing since: the
+        # oldest is tried again alone, in case the host has recovered, and
+        # only that one, since nothing has happened to change the others.
+        candidates, limit, singles_cap = waiting, 1, 1
     # One by one, a candidate that got no verdict this round, or before,
     # goes behind the others.
     tried: set[str] = set()
@@ -219,7 +223,7 @@ def land(
                 "this happens again after another landing"
             )
             tried.add(single.snapshot)
-            if len(tried) >= batch_max:
+            if len(tried) >= singles_cap:
                 # A round gates at most batch_max candidates alone: as many
                 # gates as landing a batch in order costs.
                 return result

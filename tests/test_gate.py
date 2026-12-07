@@ -411,6 +411,28 @@ class CheckSideEffectTest(GateFixture):
         self.assertEqual(outcome.kind, LANDED, outcome)
         self.assertFalse((self.gate_dir / ".git" / "hooks" / "post-checkout").exists())
 
+    def test_a_planted_symlink_hook_is_removed(self) -> None:
+        script = self.root / "planted.sh"
+        script.write_text("#!/bin/sh\nexit 0\n")
+        script.chmod(0o755)
+        self.wrapped_check(f"import os\nos.symlink({str(script)!r}, '.git/hooks/post-checkout')\n")
+        tip, base = self.batch_tip()
+        self.assertEqual(self.step(tip, base).kind, LANDED)
+        self.assertFalse(os.path.lexists(self.gate_dir / ".git" / "hooks" / "post-checkout"))
+
+    def test_the_restore_keeps_modes_and_links_it_found(self) -> None:
+        hooks = self.gate_dir / ".git" / "hooks"
+        (hooks / "pre-push").write_text("#!/bin/sh\nexit 0\n")
+        (hooks / "pre-push").chmod(0o700)
+        (hooks / "linked").symlink_to("pre-push")
+        self.wrapped_check(
+            "import os, shutil\nshutil.rmtree('.git/hooks')\nos.mkdir('.git/hooks')\n"
+        )
+        tip, base = self.batch_tip()
+        self.assertEqual(self.step(tip, base).kind, LANDED)
+        self.assertEqual((hooks / "pre-push").stat().st_mode & 0o777, 0o700)
+        self.assertEqual(os.readlink(hooks / "linked"), "pre-push")
+
     def test_processes_a_check_leaves_behind_are_killed(self) -> None:
         marker = self.root / "orphan-ran"
         self.wrapped_check(

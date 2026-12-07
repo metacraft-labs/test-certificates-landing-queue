@@ -44,6 +44,15 @@ defence against a hostile check**: code running as the queue's user can do
 whatever that user can, such as rewriting the user's global git
 configuration to redirect the push and the runner's own reads of the
 remote. Running the check as a separate user is what would close that.
+The step's status file is also within the check's reach. The runner
+therefore confirms every outcome after the push began against the
+remote, ignores the results of a step that died by a signal, and counts a
+queue error reported after candidate code ran as no verdict. That last
+rule also turns the step's own few late queue errors (a tip that does not
+descend from the base, an unrestorable ``.git``) into no verdict, while
+the runner's own ``.git`` check still stops the queue. A check behind a
+wrap that hides the step's exit status could still have a forged
+``red`` stand, against its own batch.
 Ignored files (build caches) are kept between gates by design, so a check
 can also leave a poisoned cache for the next one.
 
@@ -114,6 +123,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -671,7 +681,13 @@ def _match(patterns: Iterable[str], output: str) -> str | None:
 
 class _GitDirSnapshot:
     """The checkout's config, hooks and exclude rules, as they were before
-    the check, so they can be put back after it."""
+    the check, so they can be put back after it.
+
+    Every entry is recorded with its type: a regular file with its mode
+    and bytes, a symbolic link with its target, a directory, and anything
+    else (a FIFO, a socket) as such. So an added link or special file is
+    a change too, and is removed.
+    """
 
     def __init__(self, git_dir: Path, hooks: str) -> None:
         self._paths = [git_dir / name for name in _PROTECTED_GIT_PATHS]
@@ -681,21 +697,37 @@ class _GitDirSnapshot:
         self._saved = {path: self._read(path) for path in self._paths}
 
     @staticmethod
-    def _read(path: Path) -> dict[str, bytes] | bytes | None:
+    def _entry(path: Path) -> tuple:
+        info = path.lstat()
+        mode = info.st_mode
+        if stat.S_ISLNK(mode):
+            return ("link", os.readlink(path))
+        if stat.S_ISDIR(mode):
+            return ("dir", stat.S_IMODE(mode))
+        if stat.S_ISREG(mode):
+            return ("file", stat.S_IMODE(mode), path.read_bytes())
+        return ("other", stat.S_IFMT(mode))
+
+    @classmethod
+    def _read(cls, path: Path) -> dict[str, tuple] | None:
+        """``{relative path: entry}``, ``"."`` being ``path`` itself;
+        ``None`` when it does not exist or cannot be read."""
         try:
-            if path.is_symlink():
-                return None
-            if path.is_dir():
-                files = {}
-                for child in sorted(path.rglob("*")):
-                    if child.is_file() and not child.is_symlink():
-                        files[str(child.relative_to(path))] = child.read_bytes()
-                return files
-            if path.is_file():
-                return path.read_bytes()
+            top = cls._entry(path)
+        except FileNotFoundError:
+            return {}
         except OSError:
             return None
-        return None
+        entries = {".": top}
+        if top[0] == "dir":
+            try:
+                for root, dirs, files in os.walk(path):
+                    for name in sorted(dirs + files):
+                        child = Path(root) / name
+                        entries[str(child.relative_to(path))] = cls._entry(child)
+            except OSError:
+                return None
+        return entries
 
     def restore(self) -> tuple[list[str], bool]:
         """Put everything back.
@@ -718,7 +750,9 @@ class _GitDirSnapshot:
         return changed, intact
 
     @staticmethod
-    def _replace(path: Path, saved: dict[str, bytes] | bytes | None) -> None:
+    def _replace(path: Path, saved: dict[str, tuple] | None) -> None:
+        if saved is None:
+            return  # nothing readable was recorded; the mismatch stays
         if path.is_dir() and not path.is_symlink():
             # A check may have made the tree read-only to keep a file in it.
             for root, dirs, _files in os.walk(path):
@@ -730,15 +764,23 @@ class _GitDirSnapshot:
             shutil.rmtree(path)
         elif path.exists() or path.is_symlink():
             path.unlink()
-        if isinstance(saved, dict):
-            path.mkdir(parents=True, exist_ok=True)
-            for name, data in saved.items():
-                child = path / name
-                child.parent.mkdir(parents=True, exist_ok=True)
-                child.write_bytes(data)
-                child.chmod(0o755)
-        elif isinstance(saved, bytes):
-            path.write_bytes(saved)
+        # Shallower entries first, so a parent exists before its children;
+        # directory modes are set last, so a read-only one does not stop its own
+        # restore.
+        directories = []
+        for name, entry in sorted(saved.items(), key=lambda item: (item[0] != ".", len(Path(item[0]).parts), item[0])):
+            target = path if name == "." else path / name
+            if entry[0] == "dir":
+                target.mkdir(exist_ok=True)
+                directories.append((target, entry[1]))
+            elif entry[0] == "link":
+                target.symlink_to(entry[1])
+            elif entry[0] == "file":
+                target.write_bytes(entry[2])
+                target.chmod(entry[1])
+            # Special files are not recreated; their absence is a mismatch.
+        for target, mode in reversed(directories):
+            target.chmod(mode)
 
 
 class _AcceptedCertificates:
@@ -1406,7 +1448,7 @@ class GateRunner:
                     outcome, kind=LOST_RACE, detail="",
                     message=f"{self.branch} moved during the gate "
                             f"({outcome.kind} {outcome.detail})")
-            if outcome.kind == LOST_RACE:
+            if outcome.kind == LOST_RACE and state == "base":
                 return _with(outcome, kind=NO_VERDICT, detail="unconfirmed",
                              message=f"a lost race, but {self.branch} on the remote is "
                                      f"{state or 'unreadable'}")
