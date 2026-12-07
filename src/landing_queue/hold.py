@@ -289,6 +289,10 @@ def check_holds(
     ``unreadable``, because a hold is advice and a broken check must never
     stop a push that the full gate would accept.
 
+    Holds belong to the remote, not to a branch: this counts every hold,
+    whatever the push's destination. The caller applies the result only to
+    a push to the landing branch; a push to any other branch is never held.
+
     Args:
         checkout: Any local repository; ``remote`` is resolved from it.
         remote: A remote name or URL.
@@ -400,7 +404,10 @@ class HoldKeeper:
             instance: The queue instance's name; see :func:`instance_component`.
                 It must be the same across restarts (a host name, never one
                 that includes a pid), or :meth:`release_leftovers` cannot find
-                the holds of the run before.
+                the holds of the run before. Instances of one repository must
+                also differ after sanitising (``gate@a`` and ``gate:a`` are
+                both ``gate-a``), or they share an exemption and delete each
+                other's leftovers.
             settings: The project's hold settings; validated here.
             log: Receives one line per failure or notable event.
 
@@ -557,15 +564,15 @@ class HoldKeeper:
         """
         now = _seconds(now)
         self._overridden = False
-        current = self._current
-        if current is None:
+        current, target = self._current, self._target
+        if current is None or target is None:
             return
         self._current = None
         self._released_at = now
         if self._push(
             f"release hold {current.ref}",
             [f":{current.ref}"],
-            {current.ref: self._target or ""},
+            {current.ref: target},
             quiet=True,
         ):
             return
