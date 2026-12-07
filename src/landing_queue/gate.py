@@ -949,6 +949,10 @@ def _absolute_includes(copy: Path, base: Path) -> None:
     git itself reads and edits the file, so every form git accepts (a key
     on its section's line, comments, continued lines, quoting) is handled
     as git handles it. ``~/`` and ``%(prefix)/`` paths are left alone.
+    One difference remains: the same relative path included twice ends up
+    included twice at its later place (``--replace-all`` moves both), which
+    changes no single-valued lookup, only the order ``--get-all`` gives
+    for a key set both in that file and between the two includes.
 
     Raises:
         OSError: git could not be run, or refused the file.
