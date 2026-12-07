@@ -258,8 +258,7 @@ def check_push(
                 "LANDING_STORE_BRANCH): direct mode is assumed and R1 is not checked")
         else:
             try:
-                view = _read_store(store_dir, store_ref, repo,
-                                   [b for b in branches if b != plugin.landing_branch],
+                view = _read_store(store_dir, store_ref, repo, branches,
                                    _store_timeout(environ))
             except (StoreError, QueueConfigError, RegistryError, UnicodeDecodeError) as error:
                 say(f"cannot read the record store ({error}): direct mode is assumed and R1 "
@@ -270,13 +269,16 @@ def check_push(
         if not remote_ref.startswith("refs/heads/"):
             continue
         branch = remote_ref[len("refs/heads/"):]
-        if branch == plugin.landing_branch:
+        found = view.entries.get(branch) if view is not None else None
+        # A registered branch is a session's, never the landing branch,
+        # whatever a plug-in says: a candidate whose own pushed plug-in
+        # names its branch must not be spared R1 (land-queue3's review).
+        if branch == plugin.landing_branch and (found is None or found.state != "active"):
             if view is not None and view.mode == "queue" and not hookenv.is_zero(local):
                 say(f"{repo} lands through the queue (in queue mode): this direct push to "
                     f"{branch} goes through, but you can register your branch and push it "
                     "instead, and the queue lands it")
             continue
-        found = view.entries.get(branch) if view is not None else None
         if found is None or found.state != "active":
             continue
         if hookenv.is_zero(local):

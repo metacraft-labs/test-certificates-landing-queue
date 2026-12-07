@@ -284,6 +284,26 @@ class ModeTest(HookFixture):
         done = self.push("HEAD:main")
         self.assertIn("in queue mode", done.stderr)
 
+    def test_the_store_clone_s_tracked_branch_comes_first(self) -> None:
+        # The store's default branch is main; this clone was made with
+        # -b other, where the queue's records are.
+        other = RecordStore(self.records, branch="other")
+        set_mode(other, "proj", "queue")
+        clone = self.root / "records-other"
+        git(self.root, "clone", "--quiet", "-b", "other",
+            str(self.root / "origins" / "records.git"), str(clone))
+        self.commit("a.txt")
+        done = self.push("HEAD:main", env={"LANDING_STORE": str(clone)})
+        self.assertIn("in queue mode", done.stderr)
+
+    def test_private_refs_an_interrupted_hook_left_are_removed(self) -> None:
+        stale = (f"refs/landing-queue/store/unknown-unknown-1-1-{int(time.time()) - 3 * 86400}"
+                 f"-{'0' * 32}")
+        git(self.records, "update-ref", stale, git(self.records, "rev-parse", "HEAD"))
+        self.commit("a.txt")
+        self.push("HEAD:main")
+        self.assertEqual(git(self.records, "for-each-ref", "refs/landing-queue/store/"), "")
+
     def test_a_store_that_is_a_linked_worktree(self) -> None:
         set_mode(self.store, "proj", "queue")
         linked = self.root / "records-linked"
@@ -397,6 +417,15 @@ class R1Test(HookFixture):
         self.assertIn("landing-queue close", done.stderr)
 
 
+def default_branch_without_plugin(fixture: HookFixture) -> None:
+    """Make the origin's default branch ``stable``, from before the plug-in."""
+    first = git(fixture.work, "rev-parse", "origin/main~1")
+    git(fixture.work, "push", "--quiet", "--no-verify", "origin", f"{first}:refs/heads/stable")
+    git(fixture.origin, "symbolic-ref", "HEAD", "refs/heads/stable")
+    git(fixture.work, "fetch", "--quiet", "origin")
+    git(fixture.work, "remote", "set-head", "origin", "stable")
+
+
 class DefaultBranchWithoutPluginTest(HookFixture):
     """A remote whose default branch is not the landing branch and has no
     plug-in (a product repository defaults to stable and lands on dev):
@@ -404,12 +433,7 @@ class DefaultBranchWithoutPluginTest(HookFixture):
 
     def setUp(self) -> None:
         super().setUp()
-        first = git(self.work, "rev-parse", "origin/main~1")
-        git(self.work, "push", "--quiet", "--no-verify", "origin",
-            f"{first}:refs/heads/stable")
-        git(self.origin, "symbolic-ref", "HEAD", "refs/heads/stable")
-        git(self.work, "fetch", "--quiet", "origin")
-        git(self.work, "remote", "set-head", "origin", "stable")
+        default_branch_without_plugin(self)
         self.register("feat")
         git(self.work, "switch", "--quiet", "-c", "feat", "origin/main")
         self.first = self.commit("f.txt")
@@ -426,6 +450,64 @@ class DefaultBranchWithoutPluginTest(HookFixture):
         self.hold("gate-1", now - 60, now + 120)
         done = self.push("HEAD:main")
         self.assertIn("held by gate-1", done.stderr)
+
+
+    def test_a_candidate_naming_its_own_branch_still_gets_r1(self) -> None:
+        # Its tracked tip "confirms" feat as the landing branch; feat is
+        # registered, so it is a session's branch all the same.
+        text = (self.work / ".landing-queue.toml").read_text()
+        (self.work / ".landing-queue.toml").write_text(
+            text.replace('landing_branch = "main"', 'landing_branch = "feat"'))
+        git(self.work, "commit", "--quiet", "-am", "self-named")
+        self.assertEqual(self.push("feat").returncode, 0)
+        git(self.work, "commit", "--quiet", "--amend", "-m", "rewritten")
+        done = self.push("+feat")
+        self.assertNotEqual(done.returncode, 0, done.stderr)
+        self.assertIn("merge, do not rebase", done.stderr)
+
+
+class TrustedPluginTest(HookFixture):
+    refuse = "true"
+
+    def setUp(self) -> None:
+        super().setUp()
+        default_branch_without_plugin(self)
+
+    def test_a_tracked_branch_whose_plugin_names_another_is_not_trusted(self) -> None:
+        # side's tip holds a plug-in naming main with refuse off; pushed
+        # first, side is a candidate name, but its plug-in does not name
+        # side, so main's own plug-in (refuse on) is the one used.
+        git(self.work, "switch", "--quiet", "-c", "side", "origin/main")
+        text = (self.work / ".landing-queue.toml").read_text()
+        (self.work / ".landing-queue.toml").write_text(text.replace("refuse = true",
+                                                                    "refuse = false"))
+        git(self.work, "commit", "--quiet", "-am", "refuse off")
+        git(self.work, "push", "--quiet", "--no-verify", "origin", "side")
+        git(self.work, "switch", "--quiet", "--detach", "origin/main")
+        now = int(time.time())
+        self.hold("gate-1", now - 60, now + 120)
+        self.commit("a.txt")
+        done = self.push("side", "HEAD:main")
+        self.assertNotEqual(done.returncode, 0, done.stderr)
+        self.assertIn("landing on main (held by gate-1", done.stderr)
+
+    def test_an_unconfirmed_plugin_is_not_used_and_is_reported(self) -> None:
+        # main's plug-in names dev, which is not tracked, so main is not
+        # confirmed; the pushed commit's plug-in names main, which is
+        # tracked, so the pushed commit's own plug-in is not used either.
+        self.seed_plugin('landing_branch = "dev"\n')
+        git(self.work, "switch", "--quiet", "-c", "feat", "origin/main")
+        (self.work / ".landing-queue.toml").write_text('landing_branch = "main"\n')
+        git(self.work, "commit", "--quiet", "-am", "names main")
+        done = self.push("feat")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("cannot confirm the landing branch's plug-in", done.stderr)
+        self.assertIn("(main)", done.stderr)
+
+    def seed_plugin(self, text: str) -> None:
+        """Replace the origin main's plug-in, and fetch it."""
+        self.scratch.commit_on_origin("proj", ".landing-queue.toml", text)
+        git(self.work, "fetch", "--quiet", "origin")
 
 
 class NoDefaultBranchTest(HookFixture):
