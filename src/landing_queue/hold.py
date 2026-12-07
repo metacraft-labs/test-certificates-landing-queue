@@ -67,6 +67,7 @@ from __future__ import annotations
 
 import math
 import re
+import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -79,12 +80,23 @@ from landing_queue.refnames import is_commit_id
 HOLD_PREFIX = "refs/landing/hold/"
 
 #: How long the hook waits for ``ls-remote`` before it treats the holds as
-#: unreadable, and so as not held.
+#: unreadable, and so as not held. This bounds the remote round trip, as
+#: the policy does. Before it, :func:`gitcmd.git_env` reads the local
+#: ``core.sshCommand`` (milliseconds, at most 30 s), and stopping a timed-out
+#: command takes up to 7 s more, so a hook that needs a hard wall-clock
+#: bound must enforce it around the whole check.
 LS_REMOTE_TIMEOUT = 60.0
 
 #: How long the queue waits for one hold push. A hold is advice, so a slow
-#: remote costs the hold, never the gate's time.
+#: remote costs the hold, never the gate's time. One keeper call makes at
+#: most three remote calls (push, list, push), so on a stalled remote it can
+#: block for about a minute and a half, longer than ``ttl``: the queue loop
+#: runs renewals off the gate's own thread.
 PUSH_TIMEOUT = 30.0
+
+#: The largest ``ttl`` or ``cap`` accepted. It keeps ``expires`` within the
+#: 12 digits a hold stamp may have, for as long as Unix time has 10.
+MAX_SECONDS = 10**9
 
 #: The environment variables naming the pusher's own instance, whose holds
 #: the hook skips. The first is this project's; the second is the name
@@ -137,8 +149,12 @@ class HoldSettings:
             )
         if self.cap < self.ttl:
             raise HoldError(f"hold.cap ({self.cap} s) must be at least hold.ttl ({self.ttl} s)")
-        if self.gap < 0:
-            raise HoldError("hold.gap must not be negative")
+        if self.cap > MAX_SECONDS:
+            raise HoldError(f"hold.cap must be at most {MAX_SECONDS} s")
+        # A gap of 0 would give direct pushers no window at all after a
+        # capped streak, which the policy guarantees them.
+        if self.gap <= 0:
+            raise HoldError("hold.gap must be positive")
 
 
 @dataclass(frozen=True, order=True)
@@ -248,8 +264,15 @@ class HoldCheck:
 
 
 def exempt_instances(environ: Mapping[str, str]) -> frozenset[str]:
-    """The instances whose holds a pusher with this environment skips."""
-    return frozenset(environ[name] for name in INSTANCE_VARIABLES if environ.get(name))
+    """The instances whose holds a pusher with this environment skips.
+
+    Each value is mapped through :func:`instance_component`, so naming the
+    instance as configured (``gate@bare:004``) exempts its holds just as
+    the component (``gate-bare-004``) does.
+    """
+    return frozenset(
+        instance_component(environ[name]) for name in INSTANCE_VARIABLES if environ.get(name)
+    )
 
 
 def check_holds(
@@ -272,9 +295,11 @@ def check_holds(
         now: The current time, in Unix seconds.
         exempt: Instances whose holds are skipped (:func:`exempt_instances`).
         cap: The reader's own cap constant, if it keeps one.
-        timeout: How long to wait for the remote.
+        timeout: How long to wait for the remote (see
+            :data:`LS_REMOTE_TIMEOUT`).
     """
     try:
+        now = _seconds(now)
         refs = _list_hold_refs(checkout, remote, timeout)
         in_force = []
         ignored = []
@@ -289,18 +314,17 @@ def check_holds(
         return HoldCheck(in_force=(), unreadable=str(error) or type(error).__name__, ignored=())
 
 
-def hold_message(
-    holds: Iterable[Hold], now: int, branch: str, refuse: bool, cap: int | None
-) -> str:
+def hold_message(holds: Iterable[Hold], now: int, branch: str, refuse: bool, cap: int) -> str:
     """The hook's message for the holds in force.
 
     It names the holding instances and the time until the latest cap among
-    them, which bounds the wait; the hold usually ends sooner, when the
-    gate's push finishes. Without a ``cap`` the latest ``expires`` is used.
+    them (``started + cap``, with the project's ``hold.cap``), which bounds
+    the wait; the hold usually ends sooner, when the gate's push finishes.
     """
+    now = _seconds(now)
     holds = list(holds)
     names = ", ".join(sorted({hold.instance for hold in holds}))
-    ends = [hold.started + cap if cap is not None else hold.expires for hold in holds]
+    ends = [hold.started + cap for hold in holds]
     latest = max(ends, default=now)
     minutes = max(1, math.ceil((latest - now) / 60))
     clock = time.strftime("%H:%M", time.localtime(latest))
@@ -320,12 +344,38 @@ def hold_message(
 # --- The queue's side --------------------------------------------------------
 
 
+def _seconds(now: float) -> int:
+    """``now`` as whole Unix seconds.
+
+    A hold stamp holds digits only, so a fractional time (``time.time()``)
+    written into a ref would make a hold every reader ignores.
+    """
+    return math.floor(now)
+
+
+def _locked(method):
+    """Run a :class:`HoldKeeper` method under the keeper's lock."""
+
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    wrapper.__name__ = method.__name__
+    wrapper.__doc__ = method.__doc__
+    return wrapper
+
+
 class HoldKeeper:
     """Takes, renews and releases one queue instance's holds.
 
     Every method is best effort: a failure is passed to ``log`` and the
     keeper carries on as if no hold were held, so the gate never waits on,
-    or fails because of, a hold.
+    or fails because of, a hold. The methods are serialised by a lock, so
+    a heartbeat thread may renew while the gate's thread takes and releases.
+
+    The intended use is one :meth:`take` when a gate push is admitted,
+    :meth:`renew` whenever :meth:`renew_due` says so, and one
+    :meth:`release` when that push ends, however it ends.
 
     Attributes:
         instance: The ``<instance>`` component of this keeper's refs.
@@ -348,8 +398,14 @@ class HoldKeeper:
                 at (the gate checkout).
             remote: The target's remote, as a name or URL.
             instance: The queue instance's name; see :func:`instance_component`.
+                It must be the same across restarts (a host name, never one
+                that includes a pid), or :meth:`release_leftovers` cannot find
+                the holds of the run before.
             settings: The project's hold settings; validated here.
             log: Receives one line per failure or notable event.
+
+        Raises:
+            HoldError: the settings or the instance name are invalid.
         """
         settings.validate()
         self.checkout = checkout
@@ -357,9 +413,12 @@ class HoldKeeper:
         self.instance = instance_component(instance)
         self.settings = settings
         self._log = log
+        self._lock = threading.RLock()
         self._current: Hold | None = None
         self._target: str | None = None
         self._pushed_at = 0
+        # Set when the operator deleted this gate's hold; cleared by release.
+        self._overridden = False
         self._streak_started: int | None = None
         self._released_at: int | None = None
         self._gap_until: int | None = None
@@ -376,14 +435,19 @@ class HoldKeeper:
         skips this instance's holds."""
         return {name: self.instance for name in INSTANCE_VARIABLES}
 
-    def take(self, target: str, now: int) -> Hold | None:
+    @_locked
+    def take(self, target: str, now: float) -> Hold | None:
         """Take a hold pointing at ``target``, the batch's base.
 
         Returns the hold, or ``None`` when none was taken: the gap is open,
-        or the push failed. A hold already held is returned unchanged.
+        the operator deleted this gate's hold, or the push failed. A hold
+        already held is returned unchanged.
         """
+        now = _seconds(now)
         if self._current is not None:
             return self._current
+        if self._overridden:
+            return None
         if not self._is_local_commit(target):
             self._log(f"cannot take a hold at {target!r}: not a commit in {self.checkout}")
             return None
@@ -400,33 +464,42 @@ class HoldKeeper:
             capped_at = started + settings.cap
             if now >= capped_at:
                 # The streak reached its cap while no hold was held: the
-                # direct pushers' gap runs from that moment.
+                # direct pushers' gap runs from that moment. It is still
+                # open now, because the release was less than a gap ago.
                 self._end_streak(gap_from=max(capped_at, self._released_at))
-                if now < self._gap_until:
-                    return None
-                started = now
+                return None
         hold = Hold(self.instance, started, self._expires(started, now))
         if not self._push(f"take hold {hold.ref}", [f"{target}:{hold.ref}"], {}):
+            # The push may have landed with its reply lost (a timeout); then
+            # the ref would hold direct pushers off with nobody renewing or
+            # releasing it. Delete it if it is there.
+            found = self._own_holds()
+            if found and hold in found:
+                self._delete("delete unconfirmed hold", {hold: found[hold]})
             return None
         self._current, self._target, self._pushed_at = hold, target, now
         self._streak_started = started
         self.holds_total += 1
         return hold
 
-    def renew_due(self, now: int) -> bool:
+    def renew_due(self, now: float) -> bool:
         """Whether :meth:`renew` should run now."""
-        return self._current is not None and now - self._pushed_at >= self.settings.renew
+        return self._current is not None and _seconds(now) - self._pushed_at >= self.settings.renew
 
-    def renew(self, now: int) -> Hold | None:
+    @_locked
+    def renew(self, now: float) -> Hold | None:
         """Push the held hold's ``expires`` forward.
 
         At the cap, the hold is released and the gap opens instead. If the
-        atomic replacement fails, the keeper lists its own holds on the
-        remote and replaces whatever it finds; if it finds none, someone
-        deleted the hold (the operator's override), and it is not recreated.
+        atomic replacement fails, the keeper lists the remote for this
+        hold's refs (this instance, the same ``started``) and replaces what
+        it finds; if it finds none, someone deleted the hold (the
+        operator's override), and no hold is taken again until
+        :meth:`release`.
 
         Returns the hold now held, or ``None`` when none is.
         """
+        now = _seconds(now)
         current, target = self._current, self._target
         if current is None or target is None:
             return None
@@ -450,26 +523,40 @@ class HoldKeeper:
             # The remote cannot be read; keep the old hold, which lapses at
             # its expires unless a later renewal gets through.
             return current
-        if not found:
+        # Only this hold's own refs count: a leftover of an earlier hold
+        # (a release that failed) must not make a deleted hold look alive.
+        mine = {
+            hold.ref: oid
+            for hold, oid in found.items()
+            if hold.started == current.started and hold != renewed
+        }
+        if not mine and renewed not in found:
             self._log(
                 f"hold {current.ref} was deleted from {self.remote}; "
                 "gating on without a hold"
             )
             self._current = None
+            self._overridden = True
             self._released_at = now
             return None
-        others = {hold.ref: oid for hold, oid in found.items() if hold != renewed}
         if self._push(
-            f"replace holds {', '.join(others)}",
-            [f"{target}:{renewed.ref}", *(f":{ref}" for ref in others)],
-            others,
+            f"replace holds {', '.join(mine)}",
+            [f"{target}:{renewed.ref}", *(f":{ref}" for ref in mine)],
+            mine,
         ):
             self._current, self._pushed_at = renewed, now
             return renewed
         return current
 
-    def release(self, now: int) -> None:
-        """Delete the held hold. Without one, nothing happens."""
+    @_locked
+    def release(self, now: float) -> None:
+        """Delete the held hold, at the end of a gate push.
+
+        It also ends an operator's override, so the next gate push may take
+        a hold again. Without a hold, nothing is pushed.
+        """
+        now = _seconds(now)
+        self._overridden = False
         current = self._current
         if current is None:
             return
@@ -483,11 +570,15 @@ class HoldKeeper:
         ):
             return
         # The ref may have been renamed under us (a renewal whose reply was
-        # lost); delete whatever of ours is there. Failing that, it lapses.
+        # lost); delete whatever of this hold is there. Failing that, it
+        # lapses at its expires.
         found = self._own_holds()
         if found:
-            self._delete("release holds", found)
+            mine = {hold: oid for hold, oid in found.items() if hold.started == current.started}
+            if mine:
+                self._delete("release holds", mine)
 
+    @_locked
     def release_leftovers(self) -> int:
         """Delete this instance's holds left by a previous run.
 

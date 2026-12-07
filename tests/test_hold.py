@@ -9,9 +9,11 @@ exist, which git itself fails to read.
 from __future__ import annotations
 
 import unittest
+from unittest import mock
 
 from gitfixture import Scratch, git, pin_git_environment
 
+from landing_queue import hold as hold_module
 from landing_queue.hold import (
     HOLD_PREFIX, INSTANCE_VARIABLES, Hold, HoldError, HoldKeeper, HoldSettings, check_holds,
     exempt_instances, hold_message, instance_component, list_holds, parse_hold_ref,
@@ -32,6 +34,8 @@ class SettingsTest(unittest.TestCase):
             (dict(ttl=100, renew=60), "renew"),
             (dict(cap=60), "cap"),
             (dict(gap=-1), "gap"),
+            (dict(gap=0), "gap"),
+            (dict(cap=10**9 + 1), "cap"),
         ):
             with self.subTest(bad=bad), self.assertRaises(HoldError) as caught:
                 HoldSettings(**{**SETTINGS.__dict__, **bad}).validate()
@@ -79,6 +83,10 @@ class NamesTest(unittest.TestCase):
         new, old = INSTANCE_VARIABLES
         self.assertEqual(exempt_instances({new: "a", old: "b"}), frozenset({"a", "b"}))
         self.assertEqual(exempt_instances({new: ""}), frozenset())
+
+    def test_exempt_instances_accepts_the_configured_name(self) -> None:
+        self.assertEqual(exempt_instances({INSTANCE_VARIABLES[0]: "gate@bare:004"}),
+                         frozenset({"gate-bare-004"}))
 
 
 class RemoteTest(unittest.TestCase):
@@ -269,6 +277,68 @@ class KeeperTest(RemoteTest):
         self.assertEqual(keeper.instance, "gate-bare-004")
         self.assertEqual(keeper.exemption_env(), {name: "gate-bare-004" for name in INSTANCE_VARIABLES})
 
+    def test_fractional_times_are_whole_seconds(self) -> None:
+        keeper = self.keeper()
+        self.assertEqual(keeper.take(self.base, now=1000.7), Hold("gate-1", 1000, 1180))
+        self.assertEqual(keeper.renew(now=1060.9), Hold("gate-1", 1000, 1240))
+        self.assertEqual(self.remote_holds(), [Hold("gate-1", 1000, 1240)])
+        self.assertEqual(check_holds(self.pusher, "origin", now=1100.5).in_force,
+                         (Hold("gate-1", 1000, 1240),))
+
+    def test_a_leftover_does_not_revive_a_deleted_hold(self) -> None:
+        self.put_ref(f"{HOLD_PREFIX}gate-1/500-680")
+        keeper = self.keeper()
+        keeper.take(self.base, now=1000)
+        git(self.pusher, "push", "--quiet", "origin", f":{HOLD_PREFIX}gate-1/1000-1180")
+        self.assertIsNone(keeper.renew(now=1060))
+        self.assertEqual(self.remote_holds(), [Hold("gate-1", 500, 680)])
+
+    def test_an_override_lasts_until_the_gate_push_ends(self) -> None:
+        keeper = self.keeper()
+        keeper.take(self.base, now=1000)
+        git(self.pusher, "push", "--quiet", "origin", f":{HOLD_PREFIX}gate-1/1000-1180")
+        self.assertIsNone(keeper.renew(now=1060))
+        # A retry within the same gate push takes no hold again.
+        self.assertIsNone(keeper.take(self.base, now=1070))
+        self.assertEqual(self.remote_holds(), [])
+        keeper.release(now=1080)
+        self.assertIsNotNone(keeper.take(self.base, now=1090))
+
+    def test_renewal_at_the_cap_with_nothing_to_change_pushes_nothing(self) -> None:
+        keeper = self.keeper()
+        keeper.take(self.base, now=1000)
+        keeper.renew(now=2700)  # expires is now the cap, 2800
+        git(self.pusher, "push", "--quiet", "origin", f":{HOLD_PREFIX}gate-1/1000-2800")
+        # Nothing to change, so no push, and no look at the remote either.
+        self.assertEqual(keeper.renew(now=2750), Hold("gate-1", 1000, 2800))
+
+    def test_a_remote_lost_while_held(self) -> None:
+        keeper = self.keeper()
+        held = keeper.take(self.base, now=1000)
+        git(self.gate, "remote", "set-url", "origin", str(self.scratch.root / "nowhere.git"))
+        # The old hold is kept, to lapse at its expires; nothing raises.
+        self.assertEqual(keeper.renew(now=1060), held)
+        self.assertTrue(keeper.active)
+        keeper.release(now=1100)
+        self.assertFalse(keeper.active)
+        self.assertTrue(any("cannot list holds" in line for line in self.log), self.log)
+        self.assertEqual(self.remote_holds(), [held])
+
+    def test_a_take_whose_reply_is_lost_leaves_no_hold(self) -> None:
+        # The remote applies the push, then stalls past the push timeout
+        # (only on creating a ref), so the keeper never hears it succeed.
+        hook = self.scratch.root / "origins" / "proj.git" / "hooks" / "post-receive"
+        hook.write_text(
+            "#!/bin/sh\n"
+            "while read old new ref; do\n"
+            "  case $old in *[!0]*) ;; *) exec sleep 5 ;; esac\n"
+            "done\n"
+        )
+        hook.chmod(0o755)
+        with mock.patch.object(hold_module, "PUSH_TIMEOUT", 2.0):
+            self.assertIsNone(self.keeper().take(self.base, now=1000))
+        self.assertEqual(self.remote_holds(), [])
+
 
 class CheckTest(RemoteTest):
     def test_no_holds(self) -> None:
@@ -308,6 +378,11 @@ class CheckTest(RemoteTest):
         self.assertEqual(check.in_force, ())
         self.assertIsNotNone(check.unreadable)
 
+    def test_a_ref_that_only_ends_like_a_hold_is_not_one(self) -> None:
+        self.put_ref(f"refs/x/{HOLD_PREFIX}gate-9/1000-1180")
+        check = check_holds(self.pusher, "origin", now=1100)
+        self.assertEqual((check.in_force, check.ignored), ((), ()))
+
     def test_a_slow_remote_means_not_held(self) -> None:
         check = check_holds(self.pusher, "origin", now=1000, timeout=0)
         self.assertEqual(check.in_force, ())
@@ -330,10 +405,10 @@ class MessageTest(unittest.TestCase):
         self.assertIn("89 min", message)
         self.assertIn("gate again", message)
 
-    def test_without_a_cap_the_expiry_bounds_it(self) -> None:
+    def test_the_cap_bounds_the_wait_not_the_expiry(self) -> None:
         message = hold_message((Hold("gate-1", 1000, 1180),), now=1060, branch="agents",
-                               refuse=True, cap=None)
-        self.assertIn("retry in 2 min", message)
+                               refuse=True, cap=1800)
+        self.assertIn("retry in 29 min", message)
 
 
 if __name__ == "__main__":

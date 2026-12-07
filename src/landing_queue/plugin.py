@@ -197,7 +197,11 @@ def _hold_settings(table: dict[str, Any]) -> HoldSettings:
         raise PluginError("hold.refuse must be true or false")
     settings = HoldSettings(
         **{
-            name: parse_duration(f"hold.{name}", table[name]) if name in table else getattr(defaults, name)
+            name: (
+                parse_duration(f"hold.{name}", table[name])
+                if name in table
+                else getattr(defaults, name)
+            )
             for name in ("cap", "gap", "ttl", "renew")
         },
         refuse=refuse,
