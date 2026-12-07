@@ -53,7 +53,6 @@ _PRIVATE_REF_MAX_AGE = 24 * 3600
 _PRIVATE_REFS = "refs/landing-queue/store/"
 
 
-
 class StoreError(Exception):
     """The store could not be read or written."""
 
@@ -347,7 +346,6 @@ class RecordStore:
         if parent is not None:
             args[2:2] = ["-p", parent]
         return gitcmd.git(self.checkout, *args, extra_env=identity)
-
 
 
 def _remote_moved(store: "RecordStore", parent: str | None) -> bool:

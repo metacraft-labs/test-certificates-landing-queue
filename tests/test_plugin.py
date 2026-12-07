@@ -90,6 +90,14 @@ class ParsePluginTest(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertRefused(MINIMAL + f"batch_max = {bad}\n", "batch_max")
 
+    def test_submodule_hosts(self) -> None:
+        self.assertEqual(parse_plugin(MINIMAL).submodule_hosts, ())
+        plugin = parse_plugin(MINIMAL + '[submodules]\nhosts = ["github.com", "git.example"]\n')
+        self.assertEqual(plugin.submodule_hosts, ("github.com", "git.example"))
+        for bad in ('"github.com"', '[""]', '["https://github.com"]', '["a b"]', "[1]"):
+            with self.subTest(bad=bad):
+                self.assertRefused(MINIMAL + f"[submodules]\nhosts = {bad}\n", "submodules.hosts")
+
     def test_hold_defaults_to_the_policy_values(self) -> None:
         self.assertEqual(parse_plugin(MINIMAL).hold, HoldSettings())
 

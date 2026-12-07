@@ -56,6 +56,7 @@ _SCHEMA: dict[str, frozenset[str] | None] = {
     "batch_max": None,
     "store": frozenset({"hint"}),
     "siblings": frozenset({"pins"}),
+    "submodules": frozenset({"hosts"}),
     "hold": frozenset({"cap", "gap", "ttl", "renew", "refuse"}),
 }
 
@@ -82,6 +83,9 @@ class Plugin:
             checkouts the gate needs and the commits they are pinned at, or
             ``None`` when the project has no siblings. See
             :mod:`landing_queue.siblings` for its contract.
+        submodule_hosts: Hosts a candidate's submodule urls may name,
+            beyond the landing repository's own host and those the landing
+            tip's ``.gitmodules`` already uses (``submodules.hosts``).
         batch_max: The most candidates merged into one batch (policy
             "Throughput"); 4 unless the project states its own.
         hold: The hold settings (``[hold]``): the policy's values unless
@@ -93,6 +97,7 @@ class Plugin:
     sibling_pins: tuple[str, ...] | None
     hold: HoldSettings = field(default_factory=HoldSettings)
     batch_max: int = 4
+    submodule_hosts: tuple[str, ...] = ()
 
 
 def load_plugin(repo: Path, revision: str) -> Plugin:
@@ -190,9 +195,16 @@ def parse_plugin(text: str) -> Plugin:
     if not isinstance(batch_max, int) or isinstance(batch_max, bool) or batch_max < 1:
         raise PluginError("batch_max must be a positive integer")
 
+    hosts = data.get("submodules", {}).get("hosts", [])
+    if not isinstance(hosts, list) or not all(
+        isinstance(host, str) and host and not set(host) & set("/:@ ") for host in hosts
+    ):
+        raise PluginError("submodules.hosts must be a list of host names, such as \"github.com\"")
+
     return Plugin(
         landing_branch=landing_branch,
         batch_max=batch_max,
+        submodule_hosts=tuple(hosts),
         store_hint=hint,
         sibling_pins=pins,
         hold=_hold_settings(data.get("hold", {})),

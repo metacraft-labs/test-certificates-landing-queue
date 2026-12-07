@@ -194,12 +194,17 @@ def run(
 ) -> subprocess.CompletedProcess[bytes]:
     """Run ``git <args>`` in ``cwd`` and return the finished process.
 
+    git runs in the C locale, so its messages are the same on every host
+    and output the queue reads never depends on a translation. File names
+    are bytes either way.
+
     Raises:
         GitError: git could not be started, or ran longer than ``timeout``
             seconds (the message says "longer than").
     """
+    env = {"LC_ALL": "C", **(extra_env or {})}
     try:
-        return run_command(["git", *args], cwd, timeout, extra_env, input_bytes)
+        return run_command(["git", *args], cwd, timeout, env, input_bytes)
     except CommandTimeout as error:
         raise GitError(f"git {' '.join(args)} in {cwd}: {error}") from error
     except OSError as error:

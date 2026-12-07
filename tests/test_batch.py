@@ -9,9 +9,12 @@ told otherwise (``allow_file_urls``), exactly because a candidate's
 
 from __future__ import annotations
 
+import os
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+
+from unittest import mock
 
 from gitfixture import Scratch, git, pin_git_environment
 
@@ -69,8 +72,11 @@ class BatchTest(unittest.TestCase):
 
     def test_no_candidates_leaves_the_tip(self) -> None:
         batch = self.build([])
-        self.assertEqual((batch.base, batch.tip, batch.merged, batch.left_out, batch.rest),
-                         (self.base, self.base, (), (), ()))
+        self.assertEqual(
+            (batch.base, batch.tip, batch.merged, batch.left_out, batch.postponed,
+             batch.contained, batch.rest),
+            (self.base, self.base, (), (), (), (), ()),
+        )
 
     def test_one_candidate_is_merged_no_ff(self) -> None:
         snap = self.branch("a", {"a.txt": "a\n"})
@@ -166,6 +172,53 @@ class BatchTest(unittest.TestCase):
         del self.sessions["a"]
         batch = self.build([self.candidate("a", a)])
         self.assertIn("unknown", git(self.gate, "log", "-1", "--format=%B", batch.tip))
+
+    def test_a_snapshot_the_base_contains_gets_no_merge(self) -> None:
+        a = self.branch("a", {"a.txt": "a\n"})
+        first = self.build([self.candidate("a", a)])
+        self.base = first.tip
+        again = self.build([self.candidate("a", a)])
+        self.assertEqual((again.tip, again.merged, again.left_out), (first.tip, (), ()))
+        self.assertEqual([c.branch for c in again.contained], ["a"])
+
+    def test_the_same_snapshot_twice_is_merged_once(self) -> None:
+        a = self.branch("a", {"a.txt": "a\n"})
+        self.sessions["a2"] = "s"
+        batch = self.build([self.candidate("a", a), self.candidate("a2", a)])
+        self.assertEqual([m.branch for m in batch.merged], ["a"])
+        self.assertEqual([c.branch for c in batch.contained], ["a2"])
+
+    def test_a_snapshot_with_no_common_history_is_left_out(self) -> None:
+        empty = git(self.seed, "hash-object", "-w", "-t", "tree", "/dev/null")
+        alien = git(self.seed, "commit-tree", empty, "-m", "alien")
+        git(self.seed, "push", "--quiet", "origin", f"{alien}:refs/heads/alien")
+        git(self.gate, "fetch", "--quiet", "origin", "+refs/heads/alien:refs/remotes/origin/alien")
+        # In any locale: the check must not read git's translated messages.
+        with mock.patch.dict(os.environ, {"LC_ALL": "de_DE.UTF-8", "LANGUAGE": "de"}):
+            batch = self.build([self.candidate("alien", alien)])
+        self.assertEqual([(o.branch, o.reason) for o in batch.left_out], [("alien", "conflict")])
+        self.assertIn("no history", batch.left_out[0].detail)
+
+    def test_a_rename_delete_conflict_is_left_out(self) -> None:
+        git(self.seed, "switch", "--quiet", "main")
+        self.base = self.scratch.commit_on_origin("proj", "moved.txt", "content\n")
+        git(self.gate, "fetch", "--quiet", "origin")
+        git(self.seed, "switch", "--quiet", "-C", "ren", self.base)
+        git(self.seed, "mv", "moved.txt", "renamed.txt")
+        git(self.seed, "commit", "--quiet", "-m", "rename")
+        git(self.seed, "push", "--quiet", "origin", "ren")
+        ren = git(self.seed, "rev-parse", "HEAD")
+        git(self.seed, "switch", "--quiet", "-C", "del", self.base)
+        git(self.seed, "rm", "--quiet", "moved.txt")
+        git(self.seed, "commit", "--quiet", "-m", "delete")
+        git(self.seed, "push", "--quiet", "origin", "del")
+        dele = git(self.seed, "rev-parse", "HEAD")
+        git(self.gate, "fetch", "--quiet", "origin")
+        self.sessions.update(ren="s", dele="s")
+        batch = self.build([self.candidate("ren", ren), self.candidate("dele", dele)])
+        self.assertEqual([m.branch for m in batch.merged], ["ren"])
+        self.assertEqual([o.reason for o in batch.left_out], ["conflict"])
+        self.assertTrue(set(batch.left_out[0].paths) & {"moved.txt", "renamed.txt"})
 
 
 class SubmoduleTest(BatchTest):
@@ -284,16 +337,94 @@ class SubmoduleTest(BatchTest):
         snap = self.pin_branch("evil", self.sub_commit(push=True), url="--upload-pack=touch /tmp/x")
         batch = self.build([self.candidate("evil", snap)])
         self.assertEqual([o.reason for o in batch.left_out], ["unpublished-submodule"])
+        self.assertIn("would refuse", batch.left_out[0].detail)
 
     def test_file_urls_are_refused_unless_allowed(self) -> None:
         snap = self.pin_branch("ok", self.sub_commit(push=True))
         batch = self.build([self.candidate("ok", snap)], allow_file_urls=False)
-        # The remote cannot be read, which is no verdict on the candidate:
-        # postponed to a later round, not bounced.
+        # A url the queue will not fetch is the candidate's to fix: it is
+        # bounced, not postponed round after round.
         self.assertEqual(batch.merged, ())
+        self.assertEqual([(o.reason, o.paths) for o in batch.left_out],
+                         [("unpublished-submodule", ("sub",))])
+        self.assertIn("local url", batch.left_out[0].detail)
+
+    def test_other_transports_are_refused(self) -> None:
+        for url in ("ext::sh -c touch% /tmp/pwned", "http://h.example/sub.git",
+                    "fd::17", "foo://h.example/sub.git"):
+            with self.subTest(url=url):
+                snap = self.pin_branch("t", self.published, url=url)
+                batch = self.build([self.candidate("t", snap)])
+                self.assertEqual([o.reason for o in batch.left_out], ["unpublished-submodule"])
+                self.assertIn("does not fetch", batch.left_out[0].detail)
+
+    def test_a_host_nobody_allowed_is_refused_without_a_fetch(self) -> None:
+        snap = self.pin_branch("evil", self.published, url="https://intranet.invalid/sub.git")
+        batch = self.build([self.candidate("evil", snap)])
+        self.assertEqual([o.reason for o in batch.left_out], ["unpublished-submodule"])
+        self.assertIn("intranet.invalid", batch.left_out[0].detail)
+        self.assertEqual(list(self.cache.glob("*.git")) if self.cache.exists() else [], [])
+
+    def test_a_host_the_plugin_allows_is_fetched(self) -> None:
+        snap = self.pin_branch("ok", self.published, url="git@forge.invalid:org/sub.git")
+        batch = self.build([self.candidate("ok", snap)], submodule_hosts=["FORGE.invalid"])
+        # Allowed, so fetched; the host does not resolve, so: postponed.
         self.assertEqual(batch.left_out, ())
         self.assertEqual([p.branch for p in batch.postponed], ["ok"])
-        self.assertTrue(batch.postponed[0].detail)
+
+    def test_a_url_changed_to_a_remote_without_the_pin_is_left_out(self) -> None:
+        other = self.scratch.origin("other")
+        snap = self.pin_branch("moved", self.published, url=str(other))
+        batch = self.build([self.candidate("moved", snap)])
+        self.assertEqual([(o.reason, o.paths) for o in batch.left_out],
+                         [("unpublished-submodule", ("sub",))])
+
+    def test_unpublished_outweighs_unreadable(self) -> None:
+        git(self.seed, "switch", "--quiet", "-C", "both", self.base)
+        (self.seed / ".gitmodules").write_text(
+            '[submodule "sub"]\n\tpath = sub\n\turl = ../sub.git\n'
+            f'[submodule "far"]\n\tpath = far\n\turl = {self.scratch.root / "nowhere.git"}\n'
+        )
+        git(self.seed, "add", ".gitmodules")
+        self.set_gitlink(self.seed, "far", self.published)
+        self.set_gitlink(self.seed, "sub", self.sub_commit(push=False))
+        git(self.seed, "commit", "--quiet", "-m", "both")
+        git(self.seed, "push", "--quiet", "origin", "both")
+        git(self.gate, "fetch", "--quiet", "origin", "+refs/heads/both:refs/remotes/origin/both")
+        self.sessions["both"] = "s"
+        batch = self.build([self.candidate("both", git(self.seed, "rev-parse", "HEAD"))])
+        self.assertEqual([(o.reason, o.paths) for o in batch.left_out],
+                         [("unpublished-submodule", ("sub",))])
+        self.assertEqual(batch.postponed, ())
+
+    def test_a_gitmodules_that_does_not_parse(self) -> None:
+        git(self.seed, "switch", "--quiet", "-C", "broken", self.base)
+        (self.seed / ".gitmodules").write_text("[submodule \"sub\"\n\tpath = sub\n")
+        git(self.seed, "add", ".gitmodules")
+        self.set_gitlink(self.seed, "sub", self.sub_commit(push=True))
+        git(self.seed, "commit", "--quiet", "-m", "broken")
+        git(self.seed, "push", "--quiet", "origin", "broken")
+        git(self.gate, "fetch", "--quiet", "origin", "+refs/heads/broken:refs/remotes/origin/broken")
+        self.sessions["broken"] = "s"
+        batch = self.build([self.candidate("broken", git(self.seed, "rev-parse", "HEAD"))])
+        self.assertEqual([o.reason for o in batch.left_out], ["unpublished-submodule"])
+        self.assertIn("does not parse", batch.left_out[0].detail)
+
+    def test_a_pin_on_an_annotated_tag_is_published(self) -> None:
+        commit = self.sub_commit(push=False)
+        git(self.sub_seed, "tag", "-a", "-m", "release", "v2", commit)
+        git(self.sub_seed, "push", "--quiet", "origin", "v2")
+        snap = self.pin_branch("annotated", commit)
+        self.assertEqual([m.branch for m in self.build([self.candidate("annotated", snap)]).merged],
+                         ["annotated"])
+
+    def test_a_host_that_only_allows_explicit_bare_repositories(self) -> None:
+        config = self.scratch.root / "hardened.gitconfig"
+        config.write_text("[safe]\n\tbareRepository = explicit\n")
+        snap = self.pin_branch("ok", self.sub_commit(push=True))
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(config)}):
+            batch = self.build([self.candidate("ok", snap)])
+        self.assertEqual([m.branch for m in batch.merged], ["ok"])
 
     def test_an_unreachable_submodule_remote_postpones(self) -> None:
         snap = self.pin_branch("gone", self.published, url=str(self.scratch.root / "nowhere.git"))
@@ -312,10 +443,17 @@ class ResolveUrlTest(unittest.TestCase):
             ("git@h.example:org/proj.git", "../sub.git", "git@h.example:org/sub.git"),
             ("/srv/git/proj.git", "../sub.git", "/srv/git/sub.git"),
             ("https://h.example/org/proj.git/", "../sub.git", "https://h.example/org/sub.git"),
+            ("git@h.example:proj.git", "../sub.git", "git@h.example:sub.git"),
+            ("git@h.example:org/proj.git", "../../sub.git", "git@h.example:sub.git"),
+            ("host:/srv/proj", "../../sub.git", "host:/sub.git"),
         ]
         for base, url, expected in cases:
             with self.subTest(base=base, url=url):
                 self.assertEqual(resolve_submodule_url(base, url), expected)
+
+    def test_climbing_above_the_root_is_refused(self) -> None:
+        with self.assertRaises(ValueError):
+            resolve_submodule_url("proj", "../../sub.git")
 
     def test_absolute_urls_are_unchanged(self) -> None:
         self.assertEqual(resolve_submodule_url("https://a/b.git", "https://c/d.git"), "https://c/d.git")
