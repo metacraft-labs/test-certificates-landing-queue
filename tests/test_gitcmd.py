@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import time
 import unittest
+import unittest.mock
 
 from gitfixture import Scratch, git, pin_git_environment
 
@@ -98,6 +99,20 @@ class TimeoutTest(unittest.TestCase):
             gitcmd.run(self.clone, "fetch", "origin", timeout=1.0)
         self.assertLess(time.monotonic() - started, 10)
         self.assertIn("longer than", str(caught.exception))
+
+
+
+class LocaleTest(unittest.TestCase):
+    def test_git_messages_are_untranslated(self) -> None:
+        from test_batch import GERMAN, require_german_git
+
+        pin_git_environment()
+        require_german_git(self)
+        scratch = Scratch()
+        self.addCleanup(scratch.close)
+        with unittest.mock.patch.dict(os.environ, GERMAN):
+            done = gitcmd.run(scratch.root, "rev-parse", "--verify", "no-such-revision")
+        self.assertIn("fatal:", gitcmd.text(done.stderr))
 
 
 if __name__ == "__main__":

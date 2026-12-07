@@ -10,8 +10,10 @@ order, as the landing-queue policy's "Merge" step describes:
   landings. The second parent is the candidate's snapshot itself, so the
   candidate's commits land unchanged: same ids, authors, dates and
   signatures, and the lock records their pushes published stay valid.
-  A snapshot the tip already contains gets no merge commit (``contained``),
-  as ``git merge`` would say "Already up to date".
+  A snapshot the tip already contains gets no merge commit, as
+  ``git merge`` would say "Already up to date": either the landing tip
+  contains it (``already_landed``), or an earlier merge of this batch
+  carried it (``carried``), so it lands only if that merge does.
 * **The message names the branch, the snapshot and the session.**
 * **A candidate that does not merge cleanly is left out,** with the
   conflicting paths, and the batch goes on without it. The queue never
@@ -133,13 +135,29 @@ class Postponed:
     Attributes:
         kind: ``unreadable`` (a submodule remote could not be read) or
             ``git-failure`` (a git step failed or timed out on this
-            candidate), for the wording of an eventual bounce.
+            candidate), or ``queue-config`` (the candidate adds a relative
+            submodule url, and the gate's remote cannot be fetched), for
+            the wording of an eventual bounce or alert.
     """
 
     branch: str
     snapshot: str
     detail: str
     kind: str = "unreadable"
+
+
+@dataclass(frozen=True)
+class Carried:
+    """A candidate whose snapshot an earlier merge of this batch contains.
+
+    It lands exactly when ``merge`` lands, so the caller treats it with the
+    candidate of that merge: landed if the batch lands, and still waiting
+    if that merge is dropped.
+    """
+
+    branch: str
+    snapshot: str
+    merge: str
 
 
 @dataclass(frozen=True)
@@ -153,10 +171,12 @@ class Batch:
             from ``tip`` back to ``base`` is their merge commits.
         left_out: Candidates to bounce, in order.
         postponed: Candidates to try again in a later round.
-        contained: Candidates whose snapshot the tip already contains
-            (landed earlier, or the same commit as an earlier candidate):
-            nothing to merge, and nothing to bounce.
-        rest: Candidates beyond ``batch_max``, untouched.
+        already_landed: Candidates whose snapshot the landing tip already
+            contains: nothing to merge, nothing to bounce.
+        carried: Candidates whose snapshot an earlier merge of this batch
+            contains, with that merge.
+        rest: Candidates beyond ``batch_max``, or left when the deadline
+            passed, untouched.
     """
 
     base: str
@@ -164,7 +184,8 @@ class Batch:
     merged: tuple[Merged, ...]
     left_out: tuple[LeftOut, ...]
     postponed: tuple[Postponed, ...]
-    contained: tuple[Candidate, ...]
+    already_landed: tuple[Candidate, ...]
+    carried: tuple[Carried, ...]
     rest: tuple[Candidate, ...]
 
 
@@ -179,6 +200,7 @@ def build_batch(
     remote: str = "origin",
     submodule_hosts: Iterable[str] = (),
     allow_file_urls: bool = False,
+    deadline: float | None = None,
 ) -> Batch:
     """Merge ``candidates`` onto ``base``, in order.
 
@@ -202,12 +224,17 @@ def build_batch(
         allow_file_urls: Let submodule urls use the file transport and
             local paths. Only for tests: a candidate's ``.gitmodules`` is
             untrusted.
+        deadline: A :func:`time.monotonic` time after which no further
+            candidate is started; those left go to ``rest``. It bounds the
+            merge phase of a round as a whole, since each candidate's
+            submodule fetches have only their own budget.
 
     Raises:
         BatchError: ``batch_max`` is not positive, ``base`` or a snapshot is
             not a commit the checkout holds, or the checkout has no
             ``remote``. Nothing a candidate contains raises: a candidate is
-            merged, left out, postponed or found contained.
+            merged, left out, postponed, found landed or carried, or left
+            for later.
     """
     if batch_max < 1:
         raise BatchError(f"batch_max must be at least 1, not {batch_max}")
@@ -221,10 +248,12 @@ def build_batch(
     merged: list[Merged] = []
     left_out: list[LeftOut] = []
     postponed: list[Postponed] = []
-    contained: list[Candidate] = []
+    already_landed: list[Candidate] = []
+    carried: list[Carried] = []
     rest: list[Candidate] = []
     for candidate in candidates:
-        if len(merged) == batch_max:
+        out_of_time = deadline is not None and time.monotonic() >= deadline
+        if len(merged) == batch_max or out_of_time:
             rest.append(candidate)
             continue
         _require_commit(checkout, candidate.snapshot, f"the snapshot of {candidate.branch}")
@@ -240,10 +269,15 @@ def build_batch(
             left_out.append(outcome)
         elif isinstance(outcome, Postponed):
             postponed.append(outcome)
+        elif _is_ancestor(checkout, candidate.snapshot, base):
+            already_landed.append(candidate)
         else:
-            contained.append(candidate)
+            # The first merge of the batch whose tree history holds it.
+            carrier = next(m for m in merged if _is_ancestor(checkout, candidate.snapshot, m.merge))
+            carried.append(Carried(candidate.branch, candidate.snapshot, carrier.merge))
     return Batch(
-        base, tip, tuple(merged), tuple(left_out), tuple(postponed), tuple(contained), tuple(rest)
+        base, tip, tuple(merged), tuple(left_out), tuple(postponed), tuple(already_landed),
+        tuple(carried), tuple(rest),
     )
 
 
@@ -280,7 +314,7 @@ def _merge_one(
         kind, paths, detail = verdict
         if kind == "unpublished":
             return LeftOut(branch, snapshot, "unpublished-submodule", paths, detail)
-        return Postponed(branch, snapshot, detail)
+        return Postponed(branch, snapshot, detail, kind)
     message = (
         f"Merge branch '{branch}' into {landing_branch}\n\n"
         f"Snapshot: {snapshot}\n"
@@ -454,7 +488,8 @@ class _Publication:
 
     def check(self, before: str, tree: str) -> tuple[str, tuple[str, ...], str] | None:
         """``None`` if every changed pin is published; otherwise
-        ``("unpublished", paths, detail)`` or ``("unreadable", paths, detail)``."""
+        ``(kind, paths, detail)`` with kind ``unpublished``, ``unreadable``
+        or ``queue-config``."""
         changed = dict(self._changed_gitlinks(before, tree))
         urls, broken = self._submodule_urls(tree)
         if broken is not None and self._gitmodules(tree) != self._gitmodules(f"{before}^{{tree}}"):
@@ -471,16 +506,18 @@ class _Publication:
                     changed[path] = commit
         if not changed:
             return None
-        unpublished: list[tuple[str, str]] = []
-        unreadable: list[tuple[str, str]] = []
+        problems: dict[str, list[tuple[str, str]]] = {
+            "unpublished": [], "queue-config": [], "unreadable": []
+        }
         deadline = time.monotonic() + CANDIDATE_FETCH_BUDGET
         for path, commit in sorted(changed.items()):
             problem = self._check_one(path, commit, urls.get(path), broken, deadline)
             if problem is None:
                 continue
             kind, detail = problem
-            (unpublished if kind == "unpublished" else unreadable).append((path, detail))
-        for kind, found in (("unpublished", unpublished), ("unreadable", unreadable)):
+            problems[kind].append((path, detail))
+        # A verdict on the candidate outweighs a failure that is not one.
+        for kind, found in problems.items():
             if found:
                 return kind, tuple(p for p, _ in found), "; ".join(d for _, d in found)
         return None
@@ -499,7 +536,11 @@ class _Publication:
         except ValueError as error:
             return "unpublished", f"{path}: {error}"
         if resolved != url:
-            self._require_usable_remote()
+            unusable = self._remote_refusal()
+            if unusable is not None:
+                # Not the candidate's fault, and it must not stop the round
+                # either: postponed, so the queue alerts and moves on.
+                return "queue-config", unusable
         refusal = self._refusal(resolved)
         if refusal is not None:
             return "unpublished", f"{path}: {refusal}"
@@ -523,15 +564,24 @@ class _Publication:
         if any(url.startswith(("./", "../")) for url in urls.values()):
             self._require_usable_remote()
 
-    def _require_usable_remote(self) -> None:
-        # A relative url inherits the gate's own remote; if that cannot be
-        # fetched, the queue is misconfigured, not the candidate.
+    def _remote_refusal(self) -> str | None:
+        """Why relative urls cannot be checked, or ``None``.
+
+        A relative url inherits the gate's own remote; if that cannot be
+        fetched, the queue is misconfigured, not the candidate.
+        """
         refusal = self._refusal(self._superproject(), relative=True)
+        if refusal is None:
+            return None
+        return (
+            f"the gate's remote {self._superproject()} cannot be fetched, so relative "
+            f"submodule urls cannot be checked: {refusal}"
+        )
+
+    def _require_usable_remote(self) -> None:
+        refusal = self._remote_refusal()
         if refusal is not None:
-            raise BatchError(
-                f"the gate's remote {self._superproject()} cannot be fetched, so relative "
-                f"submodule urls cannot be checked: {refusal}"
-            )
+            raise BatchError(refusal)
 
     def _refusal(self, url: str, relative: bool = False) -> str | None:
         """Why the queue will not fetch ``url``, or ``None``.
@@ -590,6 +640,8 @@ class _Publication:
         done = gitcmd.run(
             self.checkout, "ls-tree", "-z", "--full-tree", tree, "--", path, timeout=STEP_TIMEOUT
         )
+        if done.returncode != 0:
+            raise gitcmd.GitError(f"git ls-tree {tree[:12]} failed: {gitcmd.text(done.stderr)}")
         for record in done.stdout.split(b"\0"):
             header, _, name = record.partition(b"\t")
             parts = header.decode("ascii", "replace").split()
@@ -628,6 +680,10 @@ class _Publication:
                 paths[key[len("submodule."):-len(".path")]] = value
             elif key.endswith(".url"):
                 urls[key[len("submodule."):-len(".url")]] = value
+        if len(set(paths.values())) != len(paths):
+            # Two entries for one path: whichever url git used, the other
+            # would go unchecked.
+            return {}, "two submodules share one path"
         return {path: urls[name] for name, path in paths.items() if name in urls}, None
 
     def _superproject(self) -> str:

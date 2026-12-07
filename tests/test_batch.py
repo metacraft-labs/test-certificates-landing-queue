@@ -1,6 +1,8 @@
 """A batch: candidates merged --no-ff onto the landing tip, conflicts left out.
 
-Uses real git repositories (see ``gitfixture``); nothing is mocked. The
+Uses real git repositories (see ``gitfixture``); nothing is mocked. A git
+failure on one candidate is produced for real, by removing an object the
+merge needs from the gate's object store. The
 submodule tests use real bare repositories as the submodules' remotes,
 reached over the file transport, which the code under test refuses unless
 told otherwise (``allow_file_urls``), exactly because a candidate's
@@ -10,6 +12,8 @@ told otherwise (``allow_file_urls``), exactly because a candidate's
 from __future__ import annotations
 
 import os
+import subprocess
+import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,10 +22,30 @@ from unittest import mock
 
 from gitfixture import Scratch, git, pin_git_environment
 
-from landing_queue.batch import BatchError, build_batch, resolve_submodule_url
+from landing_queue import gitcmd
+from landing_queue.batch import (
+    BatchError, Carried, _Publication, build_batch, resolve_submodule_url,
+)
 from landing_queue.collect import Candidate
 
 T0 = datetime(2026, 12, 1, tzinfo=timezone.utc)
+
+GERMAN = {"LC_ALL": "de_DE.UTF-8", "LANGUAGE": "de"}
+
+
+def require_german_git(test: unittest.TestCase) -> None:
+    """Skip, saying why, unless git really prints German under :data:`GERMAN`.
+
+    A host without that locale or git's German catalog prints English
+    whatever the environment says, and a locale test would then pass
+    without testing anything.
+    """
+    probe = subprocess.run(
+        ["git", "rev-parse", "--verify", "no-such-revision-for-locale-probe"],
+        capture_output=True, text=True, env={**os.environ, **GERMAN},
+    )
+    if "fatal:" in probe.stderr and "Schwerwiegend" not in probe.stderr:
+        test.skipTest("git prints no German on this host (locale or catalog missing)")
 
 
 class BatchTest(unittest.TestCase):
@@ -74,8 +98,8 @@ class BatchTest(unittest.TestCase):
         batch = self.build([])
         self.assertEqual(
             (batch.base, batch.tip, batch.merged, batch.left_out, batch.postponed,
-             batch.contained, batch.rest),
-            (self.base, self.base, (), (), (), (), ()),
+             batch.already_landed, batch.carried, batch.rest),
+            (self.base, self.base, (), (), (), (), (), ()),
         )
 
     def test_one_candidate_is_merged_no_ff(self) -> None:
@@ -179,14 +203,64 @@ class BatchTest(unittest.TestCase):
         self.base = first.tip
         again = self.build([self.candidate("a", a)])
         self.assertEqual((again.tip, again.merged, again.left_out), (first.tip, (), ()))
-        self.assertEqual([c.branch for c in again.contained], ["a"])
+        self.assertEqual([c.branch for c in again.already_landed], ["a"])
+        self.assertEqual(again.carried, ())
 
     def test_the_same_snapshot_twice_is_merged_once(self) -> None:
         a = self.branch("a", {"a.txt": "a\n"})
         self.sessions["a2"] = "s"
         batch = self.build([self.candidate("a", a), self.candidate("a2", a)])
         self.assertEqual([m.branch for m in batch.merged], ["a"])
-        self.assertEqual([c.branch for c in batch.contained], ["a2"])
+        self.assertEqual(batch.already_landed, ())
+        self.assertEqual(batch.carried, (Carried("a2", a, batch.merged[0].merge),))
+
+    def test_a_snapshot_an_earlier_branch_includes_is_carried_by_its_merge(self) -> None:
+        inner = self.branch("inner", {"i.txt": "i\n"})
+        outer = self.branch("outer", {"o.txt": "o\n"}, start=inner)
+        other = self.branch("other", {"x.txt": "x\n"})
+        batch = self.build([self.candidate("other", other), self.candidate("outer", outer),
+                            self.candidate("inner", inner)])
+        self.assertEqual([m.branch for m in batch.merged], ["other", "outer"])
+        self.assertEqual(batch.carried, (Carried("inner", inner, batch.merged[1].merge),))
+
+    def test_attributes_come_from_the_tip_not_the_checkout(self) -> None:
+        # The tip says f.txt merges by union; the gate's checked-out tree has
+        # no .gitattributes at all. Two candidates' edits to one line then
+        # merge only if the tip's attributes are the ones read.
+        git(self.seed, "switch", "--quiet", "main")
+        (self.seed / ".gitattributes").write_text("f.txt merge=union\n")
+        (self.seed / "f.txt").write_text("start\n")
+        git(self.seed, "add", ".gitattributes", "f.txt")
+        git(self.seed, "commit", "--quiet", "-m", "union")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        git(self.gate, "fetch", "--quiet", "origin")
+        self.base = git(self.seed, "rev-parse", "main")
+        self.assertFalse((self.gate / ".gitattributes").exists())
+        a = self.branch("a", {"f.txt": "start\nfrom a\n"})
+        b = self.branch("b", {"f.txt": "start\nfrom b\n"})
+        batch = self.build([self.candidate("a", a), self.candidate("b", b)])
+        self.assertEqual([m.branch for m in batch.merged], ["a", "b"])
+        self.assertEqual(self.show(batch.tip, "f.txt"), "start\nfrom a\nfrom b")
+
+    def test_a_git_failure_postpones_only_that_candidate(self) -> None:
+        # A commit whose tree is missing from the gate: merge-tree fails.
+        blob = git(self.gate, "hash-object", "-w", "--stdin")
+        tree = subprocess.run(
+            ["git", "mktree"], cwd=self.gate, input=f"100644 blob {blob}\tlost.txt\n",
+            capture_output=True, text=True, check=True, env=gitcmd.git_env(),
+        ).stdout.strip()
+        broken = git(self.gate, "commit-tree", tree, "-p", self.base, "-m", "broken")
+        (self.gate / ".git" / "objects" / tree[:2] / tree[2:]).unlink()
+        self.sessions["broken"] = "s"
+        good = self.branch("good", {"g.txt": "g\n"})
+        batch = self.build([self.candidate("broken", broken), self.candidate("good", good)])
+        self.assertEqual([(p.branch, p.kind) for p in batch.postponed], [("broken", "git-failure")])
+        self.assertEqual([m.branch for m in batch.merged], ["good"])
+
+    def test_a_passed_deadline_starts_no_candidate(self) -> None:
+        a = self.branch("a", {"a.txt": "a\n"})
+        batch = self.build([self.candidate("a", a)], deadline=time.monotonic() - 1)
+        self.assertEqual((batch.merged, [r.branch for r in batch.rest]), ((), ["a"]))
 
     def test_a_snapshot_with_no_common_history_is_left_out(self) -> None:
         empty = git(self.seed, "hash-object", "-w", "-t", "tree", "/dev/null")
@@ -194,6 +268,7 @@ class BatchTest(unittest.TestCase):
         git(self.seed, "push", "--quiet", "origin", f"{alien}:refs/heads/alien")
         git(self.gate, "fetch", "--quiet", "origin", "+refs/heads/alien:refs/remotes/origin/alien")
         # In any locale: the check must not read git's translated messages.
+        require_german_git(self)
         with mock.patch.dict(os.environ, {"LC_ALL": "de_DE.UTF-8", "LANGUAGE": "de"}):
             batch = self.build([self.candidate("alien", alien)])
         self.assertEqual([(o.branch, o.reason) for o in batch.left_out], [("alien", "conflict")])
@@ -366,6 +441,49 @@ class SubmoduleTest(BatchTest):
         snap = self.pin_branch("ok", self.sub_commit(push=True))
         with self.assertRaises(BatchError):
             self.build([self.candidate("ok", snap)], allow_file_urls=False)
+
+    def test_a_candidate_adding_the_first_relative_url_is_postponed(self) -> None:
+        # The landing tip names its submodule absolutely; the gate's remote
+        # is local, so a relative url a candidate adds cannot be resolved.
+        # That is the queue's configuration, not the candidate's fault, and
+        # it must not stop the round.
+        git(self.seed, "switch", "--quiet", "main")
+        self.write_gitmodules(self.seed, "https://forge.invalid/sub.git")
+        git(self.seed, "commit", "--quiet", "-m", "absolute url")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        git(self.gate, "fetch", "--quiet", "origin")
+        self.base = git(self.seed, "rev-parse", "main")
+        snap = self.pin_branch("rel", self.published, url="../sub.git")
+        other = self.branch("other", {"o.txt": "o\n"})
+        batch = self.build([self.candidate("rel", snap), self.candidate("other", other)],
+                           allow_file_urls=False)
+        self.assertEqual([(p.branch, p.kind) for p in batch.postponed], [("rel", "queue-config")])
+        self.assertEqual([m.branch for m in batch.merged], ["other"])
+
+    def test_two_submodules_on_one_path_are_refused(self) -> None:
+        git(self.seed, "switch", "--quiet", "-C", "dup", self.base)
+        (self.seed / ".gitmodules").write_text(
+            '[submodule "sub"]\n\tpath = sub\n\turl = ../sub.git\n'
+            '[submodule "shadow"]\n\tpath = sub\n\turl = https://evil.invalid/x.git\n'
+        )
+        git(self.seed, "commit", "--quiet", "-am", "dup")
+        git(self.seed, "push", "--quiet", "origin", "dup")
+        git(self.gate, "fetch", "--quiet", "origin", "+refs/heads/dup:refs/remotes/origin/dup")
+        self.sessions["dup"] = "s"
+        batch = self.build([self.candidate("dup", git(self.seed, "rev-parse", "HEAD"))])
+        self.assertEqual([(o.reason, o.paths) for o in batch.left_out],
+                         [("unpublished-submodule", (".gitmodules",))])
+
+    def test_protocol_allow_binds_on_its_own(self) -> None:
+        # Bypass the queue's own url checks and call the fetch directly: git
+        # itself must still refuse a transport the queue does not allow.
+        marker = self.scratch.root / "ran"
+        publication = _Publication(self.gate, "origin", self.base, self.cache, (), allow_file=False)
+        deadline = time.monotonic() + 60
+        error = publication._fetch(f"ext::sh -c touch% {marker}", deadline)
+        self.assertIsNotNone(error)
+        self.assertFalse(marker.exists())
+        self.assertIn("transport", publication._fetch(str(self.sub_origin), deadline))
 
     def test_urls_parsers_disagree_on_are_refused(self) -> None:
         # curl ends the authority at "#" or "?", so these reach evil.invalid

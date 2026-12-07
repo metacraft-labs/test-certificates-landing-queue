@@ -85,6 +85,9 @@ class Plugin:
             :mod:`landing_queue.siblings` for its contract.
         submodule_hosts: Hosts a candidate's submodule urls may name,
             beyond the landing repository's own host (``submodules.hosts``).
+            A submodule's first fetch into the queue's cache must finish
+            within one fetch timeout (2 minutes; commits only), so a very
+            large submodule's cache is warmed by hand once.
         batch_max: The most candidates merged into one batch (policy
             "Throughput"); 4 unless the project states its own.
         hold: The hold settings (``[hold]``): the policy's values unless
