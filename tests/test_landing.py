@@ -316,6 +316,16 @@ class RedBatchTest(LandingFixture):
         self.assertEqual([b.candidate.branch for b in result.bounces], ["a"])
         self.assertEqual([b for b, _ in result.landed], ["b", "c"])
 
+    def test_a_no_verdict_re_gate_confirms_no_blame(self) -> None:
+        cands = [self.candidate(name, i) for i, name in enumerate("abc")]
+        gate = Scripted(self.red("src/c.nim(1, 1) Error: x\n"),
+                        GateOutcome(NO_VERDICT, "environment", "host trouble"),
+                        GateOutcome(LANDED), GateOutcome(LANDED), GateOutcome(LANDED),
+                        push=self.gate_dir)
+        result = self.land(gate, cands, diagnostics=(NIM,))
+        self.assertEqual(result.bounces, [])
+        self.assertEqual([b for b, _ in result.landed], ["a", "b", "c"])
+
     def test_a_blame_the_round_never_confirmed_bounces_no_one(self) -> None:
         cands = [self.candidate(name, i) for i, name in enumerate("ab")]
         gate = Scripted(self.red("src/b.nim(1, 1) Error: x\n"),
@@ -511,6 +521,20 @@ class OneVerdictTest(LandingFixture):
         merges = git(self.gate_dir, "rev-list", "--count", "--first-parent",
                      f"{regate_base}..{regate_tip}")
         self.assertLessEqual(int(merges), 2)
+
+    def test_when_every_other_candidate_contains_the_culprit_the_batch_lands_in_order(self) -> None:
+        base = git(self.seed, "rev-parse", "main")
+        a = self.commit_on("a", base, {"src/a.nim": "a\n"})
+        b = self.commit_on("b", a, {"src/b.nim": "b\n"})
+        cands = [Candidate("a", a, T0), Candidate("b", b, T0.replace(minute=1))]
+        gate = Scripted(self.red("src/a.nim(1, 1) Error: x\n"), self.red("x\n"),
+                        GateOutcome(LANDED), push=self.gate_dir)
+        result = self.land(gate, cands, diagnostics=(NIM,))
+        self.assertEqual(len(gate.calls), 3)  # the batch, then a and b alone
+        # b, containing a, landed: a's commits are on the branch, so a counts
+        # as landed and is not bounced.
+        self.assertEqual(sorted(x for x, _ in result.landed), ["a", "b"])
+        self.assertEqual(result.bounces, [])
 
     def test_a_lost_race_in_order_retries_the_same_candidate(self) -> None:
         base = git(self.seed, "rev-parse", "main")
