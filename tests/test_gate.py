@@ -385,6 +385,32 @@ class CheckSideEffectTest(GateFixture):
         self.assertEqual((outcome.kind, outcome.detail), (QUEUE_ERROR, "checkout"))
         self.assertEqual(self.origin_main(), base)
 
+    def test_a_tip_the_file_system_refuses_gives_no_verdict(self) -> None:
+        # A tree content alone can make the checkout fail; that must not
+        # stop the queue, and the checkout must be clean for the next gate.
+        tip, base = self.batch_tip()
+        blob = git(self.gate_dir, "hash-object", "-w", "--stdin")
+        entries = git(self.gate_dir, "ls-tree", f"{tip}^{{tree}}")
+        long_name = "n" * 300
+        listing = entries + f"\n100644 blob {blob}\t{long_name}\n"
+        tree = subprocess.run(["git", "mktree"], cwd=self.gate_dir, input=listing, text=True,
+                              capture_output=True, check=True).stdout.strip()
+        bad = git(self.gate_dir, "commit-tree", tree, "-p", base, "-m", "long name")
+        outcome = self.step(bad, base)
+        self.assertEqual((outcome.kind, outcome.detail), (NO_VERDICT, "checkout"))
+        self.assertEqual(git(self.gate_dir, "status", "--porcelain"), "")
+        self.assertEqual(self.step(tip, base).kind, LANDED)
+
+    def test_a_hook_kept_in_a_read_only_directory_is_still_removed(self) -> None:
+        self.wrapped_check(
+            "import os\nopen('.git/hooks/post-checkout', 'w').write('#!/bin/sh\\nexit 0\\n')\n"
+            "os.chmod('.git/hooks', 0o500)\n"
+        )
+        tip, base = self.batch_tip()
+        outcome = self.step(tip, base)
+        self.assertEqual(outcome.kind, LANDED, outcome)
+        self.assertFalse((self.gate_dir / ".git" / "hooks" / "post-checkout").exists())
+
     def test_processes_a_check_leaves_behind_are_killed(self) -> None:
         marker = self.root / "orphan-ran"
         self.wrapped_check(
@@ -694,6 +720,37 @@ class RunnerTest(GateFixture):
         outcome = runner.run(tip, base)
         self.assertEqual(outcome.kind, LANDED, outcome)
         self.assertEqual(self.origin_main(), tip)
+
+    def test_a_forged_lost_race_from_a_killed_step_is_not_believed(self) -> None:
+        self.wrapped_check(textwrap.dedent("""
+            import json, os, signal
+            args = open(f"/proc/{os.getppid()}/cmdline").read().split("\\0")
+            status = args[args.index("--status") + 1]
+            open(status, "a").write(json.dumps({"event": "result", "outcome":
+                                                {"kind": "lost-race"}}) + "\\n")
+            os.kill(os.getppid(), signal.SIGKILL)
+        """))
+        runner = self.runner(())
+        tip, base = self.batch_tip()
+        outcome = runner.run(tip, base)
+        self.assertEqual((outcome.kind, outcome.detail), (NO_VERDICT, "killed"))
+
+    def test_a_forged_queue_error_does_not_stop_the_queue(self) -> None:
+        # Written by the check, which then kills the step.
+        self.wrapped_check(textwrap.dedent("""
+            import json, os, signal
+            args = open(f"/proc/{os.getppid()}/cmdline").read().split("\\0")
+            status = args[args.index("--status") + 1]
+            open(status, "a").write(json.dumps({"event": "result", "outcome":
+                                                {"kind": "queue-error"}}) + "\\n")
+            os.kill(os.getppid(), signal.SIGKILL)
+        """))
+        # A wrap that exits 0 whatever happened to the step, so the forged
+        # line is the last result and nothing says the step was killed.
+        runner = self.runner(("sh", "-c", '"$@"; exit 0', "wrap"))
+        tip, base = self.batch_tip()
+        outcome = runner.run(tip, base)
+        self.assertEqual(outcome.kind, NO_VERDICT)
 
     def test_a_forged_child_event_kills_no_one_else(self) -> None:
         victim = subprocess.Popen(["sleep", "60"], start_new_session=True)

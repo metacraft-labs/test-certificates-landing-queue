@@ -223,7 +223,9 @@ class GateOutcome:
             ``killed``, ``environment``, ``checkout-changed``,
             ``certificate``, ``remote-rejected``, ``transient``,
             ``remote-unreachable``, ``stopped``, ``admission``,
-            ``checkout``, ``push``, ``step``.
+            ``checkout``, ``push``, ``step``, ``unconfirmed`` (a result
+            the remote does not bear out), ``git-dir`` (``.git`` could not
+            be restored).
         message: One line for a log, an alert or a bounce.
         lines: The end of the output that decided it, capped.
         remote_lines: The remote's ``remote:`` lines, capped.
@@ -387,30 +389,41 @@ def run_step(
 
     try:
         dirty = _dirt(checkout, remaining())
-        if dirty:
-            return finish(GateOutcome(
-                QUEUE_ERROR, "checkout",
-                "the gate checkout has changes the queue did not make", lines=dirty,
-            ))
+    except gitcmd.GitError as error:
+        return finish(GateOutcome(QUEUE_ERROR, "checkout", f"cannot read the checkout: {error}"))
+    if dirty:
+        return finish(GateOutcome(
+            QUEUE_ERROR, "checkout",
+            "the gate checkout has changes the queue did not make", lines=dirty,
+        ))
+    # From here on a failure can come from the tip itself (a path the file
+    # system refuses, a submodule that cannot be checked out), so it gives
+    # no verdict rather than stopping the queue, and the checkout, clean
+    # before, is made clean again.
+    try:
         _git(checkout, remaining(), "checkout", "--quiet", "--detach", request.tip)
         _update_submodules(request, remaining())
         _remove_departed_submodules(checkout, remaining())
         problem = _not_at(checkout, request.tip, remaining())
         if problem:
-            return finish(GateOutcome(QUEUE_ERROR, "checkout", problem))
+            _reset(checkout, "HEAD")
+            return finish(GateOutcome(NO_VERDICT, "checkout", problem))
         dirty = _dirt(checkout, remaining())
         if dirty:
+            _reset(checkout, request.tip)
             return finish(GateOutcome(
-                QUEUE_ERROR, "checkout", "checking out the tip left changes", lines=dirty,
+                NO_VERDICT, "checkout", "checking out the tip left changes", lines=dirty,
             ))
         tree = _git(checkout, remaining(), "rev-parse", f"{request.tip}^{{tree}}")
         hooks = _hooks_dir(checkout, remaining())
         snapshot = _GitDirSnapshot(Path(_git(checkout, remaining(), "rev-parse",
                                              "--absolute-git-dir")), hooks)
     except gitcmd.GitError as error:
+        _reset(checkout, "HEAD")
         if remaining() <= 0:
             return finish(GateOutcome(TIMEOUT, "checkout", str(error)))
-        return finish(GateOutcome(QUEUE_ERROR, "checkout", f"cannot check out the tip: {error}"))
+        return finish(GateOutcome(NO_VERDICT, "checkout", f"cannot check out the tip: {error}",
+                                  lines=_tail(str(error))))
 
     if plugin.sibling_pins and request.workspace_root is not None:
         status.write("phase", name="siblings")
@@ -454,9 +467,13 @@ def run_step(
                                       tree=tree))
         # A dev shell may install hooks on entry, so a changed .git is put
         # back and noted, never held against the tree.
-        restored = snapshot.restore()
+        restored, intact = snapshot.restore()
         if restored:
             status.write("restored", paths=restored)
+        if not intact:
+            return finish(GateOutcome(QUEUE_ERROR, "git-dir",
+                                      "the check changed .git in a way that cannot be undone",
+                                      tree=tree, lines=tuple(restored)))
         if returncode != 0:
             _reset(checkout, request.tip)
             lines = _log_tail(request.log)
@@ -680,28 +697,48 @@ class _GitDirSnapshot:
             return None
         return None
 
-    def restore(self) -> list[str]:
-        """Put everything back; return the names of what had changed."""
+    def restore(self) -> tuple[list[str], bool]:
+        """Put everything back.
+
+        Returns the names of what had changed, and whether everything now
+        matches the snapshot again; never raises. A mismatch means the
+        checkout cannot be trusted for another gate.
+        """
         changed = []
         for path in self._paths:
             saved = self._saved[path]
             if self._read(path) == saved:
                 continue
             changed.append(path.name)
-            if path.is_dir() and not path.is_symlink():
-                shutil.rmtree(path, ignore_errors=True)
-            elif path.exists() or path.is_symlink():
-                path.unlink()
-            if isinstance(saved, dict):
-                path.mkdir(parents=True, exist_ok=True)
-                for name, data in saved.items():
-                    child = path / name
-                    child.parent.mkdir(parents=True, exist_ok=True)
-                    child.write_bytes(data)
-                    child.chmod(0o755)
-            elif isinstance(saved, bytes):
-                path.write_bytes(saved)
-        return changed
+            try:
+                self._replace(path, saved)
+            except OSError:
+                pass
+        intact = all(self._read(path) == self._saved[path] for path in self._paths)
+        return changed, intact
+
+    @staticmethod
+    def _replace(path: Path, saved: dict[str, bytes] | bytes | None) -> None:
+        if path.is_dir() and not path.is_symlink():
+            # A check may have made the tree read-only to keep a file in it.
+            for root, dirs, _files in os.walk(path):
+                for name in dirs:
+                    child = Path(root) / name
+                    if not child.is_symlink():
+                        child.chmod(0o700)
+            path.chmod(0o700)
+            shutil.rmtree(path)
+        elif path.exists() or path.is_symlink():
+            path.unlink()
+        if isinstance(saved, dict):
+            path.mkdir(parents=True, exist_ok=True)
+            for name, data in saved.items():
+                child = path / name
+                child.parent.mkdir(parents=True, exist_ok=True)
+                child.write_bytes(data)
+                child.chmod(0o755)
+        elif isinstance(saved, bytes):
+            path.write_bytes(saved)
 
 
 class _AcceptedCertificates:
@@ -881,7 +918,7 @@ def become_subreaper() -> bool:
     return _subreaper
 
 
-def reap_descendants(rounds: int = 50) -> None:
+def reap_descendants(rounds: int = 50, budget: float = 5.0) -> None:
     """Kill and reap every child of this process, and the orphans that
     come back to it as a subreaper, until none is left (bounded).
 
@@ -891,7 +928,12 @@ def reap_descendants(rounds: int = 50) -> None:
     if not _subreaper:
         return
     me = os.getpid()
+    # Bounded in rounds and time: a process that forks without end can
+    # outrun it, and then only the service's own cgroup stops it.
+    stop_at = time.monotonic() + budget
     for _ in range(rounds):
+        if time.monotonic() >= stop_at:
+            break
         children = _children_of(me)
         if not children:
             break
@@ -900,7 +942,7 @@ def reap_descendants(rounds: int = 50) -> None:
                 os.kill(pid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
                 pass
-        end = time.monotonic() + 1.0
+        end = min(time.monotonic() + 1.0, stop_at)
         while time.monotonic() < end:
             try:
                 pid, _status = os.waitpid(-1, os.WNOHANG)
@@ -1157,19 +1199,25 @@ class GateRunner:
         self.steps_total = 0
         # The checkout's .git config, hooks and exclude rules as the runner
         # found them before its first gate; restored after every gate.
-        self._baseline: _GitDirSnapshot | None = None
         self._hold: _HoldThread | None = None
+        #: Set when a gate left the checkout's .git in a state that could
+        #: not be restored: every later gate is refused (a queue error)
+        #: until a new runner is made, after the operator's repair.
+        self.broken: str | None = None
 
     def run(self, tip: str, base: str) -> GateOutcome:
         """Gate ``tip``, built on ``base``, and push it."""
+        if self.broken:
+            return GateOutcome(QUEUE_ERROR, "git-dir", self.broken)
         if self._hold is not None and not self._hold.finish():
             return GateOutcome(QUEUE_ERROR, "step",
                                "the previous gate's hold is still being released")
         try:
             url = self._push_url()
-            if self._baseline is None:
-                git_dir = Path(gitcmd.git(self.checkout, "rev-parse", "--absolute-git-dir"))
-                self._baseline = _GitDirSnapshot(git_dir, _hooks_dir(self.checkout, 60.0))
+            # Taken before every gate, after the last one was restored, so
+            # changes the operator makes between gates are kept.
+            git_dir = Path(gitcmd.git(self.checkout, "rev-parse", "--absolute-git-dir"))
+            baseline = _GitDirSnapshot(git_dir, _hooks_dir(self.checkout, 60.0))
             self.work_dir.mkdir(parents=True, exist_ok=True)
             self._prune_logs()
             stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
@@ -1181,16 +1229,24 @@ class GateRunner:
         except (OSError, gitcmd.GitError) as error:
             return GateOutcome(QUEUE_ERROR, "checkout", f"cannot prepare the gate: {error}")
         try:
-            return self._run(tip, base, url, status_path, ack_path, log_path)
+            outcome = self._run(tip, base, url, status_path, ack_path, log_path)
         finally:
-            restored = self._baseline.restore()
+            restored, intact = baseline.restore()
             if restored:
                 self._log(f"restored .git {', '.join(restored)} after the gate of {tip[:12]}")
+            if not intact:
+                self.broken = (f"the gate of {tip[:12]} changed the checkout's .git "
+                               f"({', '.join(restored)}) beyond repair; no gate runs until "
+                               "the operator restores it")
+                self._log(self.broken)
             for path in (status_path, ack_path):
                 try:
                     path.unlink()
                 except OSError:
                     pass
+        if self.broken and outcome.kind != LANDED:
+            return _with(outcome, kind=QUEUE_ERROR, detail="git-dir", message=self.broken)
+        return outcome
 
     def _run(self, tip: str, base: str, url: str, status_path: Path, ack_path: Path,
              log_path: Path) -> GateOutcome:
@@ -1282,12 +1338,16 @@ class GateRunner:
                  started_at: float | None, log_path: Path, waited: float) -> GateOutcome:
         results = [e for e in events if e.get("event") == "result"]
         result: GateOutcome | None = None
-        if results:
+        returncode = process.returncode if process.returncode is not None else -signal.SIGKILL
+        if results and not (stopped is None and is_signal_exit(returncode)):
+            # The step writes its result last, after everything it started
+            # has been killed; a step killed by a signal wrote none of its
+            # own, so whatever is there was written by something else.
             try:
-                result = _with(GateOutcome.from_json(results[0]["outcome"]), waited=waited)
+                result = _with(GateOutcome.from_json(results[-1]["outcome"]), waited=waited)
             except (KeyError, TypeError) as error:
-                return GateOutcome(QUEUE_ERROR, "step", f"unreadable step result: {error}",
-                                   log=str(log_path), waited=waited)
+                result = GateOutcome(NO_VERDICT, "step", f"unreadable step result: {error}",
+                                     log=str(log_path), waited=waited)
         if stopped == "admission":
             return GateOutcome(NO_VERDICT, "admission",
                                f"the gate step was not admitted within "
@@ -1299,7 +1359,6 @@ class GateRunner:
                                lines=_log_tail(log_path))
         if result is not None:
             return result
-        returncode = process.returncode if process.returncode is not None else -signal.SIGKILL
         wrap_tail = _log_tail(log_path.with_suffix(".wrap.log"))
         if is_signal_exit(returncode):
             return GateOutcome(NO_VERDICT, "killed",
@@ -1319,10 +1378,19 @@ class GateRunner:
         written by anything the check started. A gate that ended without a
         verdict after its push began may have landed, or lost a race.
         """
-        pushed = any(e.get("event") == "phase" and e.get("name") == "push" for e in events)
+        phases = {e.get("name") for e in events if e.get("event") == "phase"}
+        pushed = "push" in phases
+        if outcome.kind == QUEUE_ERROR and phases & {"siblings", "check", "push"}:
+            # After candidate code ran, a queue error may have been written
+            # by it; it must not stop the queue, so it counts as no verdict.
+            outcome = _with(outcome, kind=NO_VERDICT,
+                            message=outcome.message + " (after candidate code ran)")
+        if outcome.kind == LOST_RACE and not pushed:
+            return _with(outcome, kind=NO_VERDICT, detail="unconfirmed",
+                         message="a lost race reported before any push")
         # Once the push began, every outcome is checked: anything the check
         # started can write the status file.
-        if outcome.kind == LANDED or (pushed and outcome.kind != LOST_RACE):
+        if outcome.kind == LANDED or pushed:
             state = remote_state(self.checkout, url, self.branch, tip, base)
             if state == "landed":
                 return outcome if outcome.kind == LANDED else _with(
@@ -1334,9 +1402,14 @@ class GateRunner:
                              message=f"the step reported landing {tip[:12]}, but {self.branch} "
                                      f"on the remote is {state or 'unreadable'}")
             if state == "moved" and outcome.kind != RED:
-                return _with(outcome, kind=LOST_RACE, detail="",
-                             message=f"{self.branch} moved during the gate "
-                                     f"({outcome.kind} {outcome.detail})")
+                return outcome if outcome.kind == LOST_RACE else _with(
+                    outcome, kind=LOST_RACE, detail="",
+                    message=f"{self.branch} moved during the gate "
+                            f"({outcome.kind} {outcome.detail})")
+            if outcome.kind == LOST_RACE:
+                return _with(outcome, kind=NO_VERDICT, detail="unconfirmed",
+                             message=f"a lost race, but {self.branch} on the remote is "
+                                     f"{state or 'unreadable'}")
         return outcome
 
     @staticmethod
@@ -1369,13 +1442,15 @@ class GateRunner:
         for pgid, identity in children.items():
             if _same_process(identity):
                 groups.add(pgid)
-        if step is not None and _same_process(step):
-            try:
-                if os.getpgid(step.pid) == step.pid:
-                    groups.add(step.pid)
-            except ProcessLookupError:
-                pass
         groups.discard(os.getpgrp())
+        # The step itself by its pid: a wrap may have put it in a group of
+        # its own or in a daemon's, and only the step is the runner's.
+        step_alive = step is not None and _same_process(step)
+        if step_alive and grace > 0:
+            try:
+                os.kill(step.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
         if grace > 0:
             for pgid in groups:
                 try:
@@ -1383,10 +1458,17 @@ class GateRunner:
                 except (ProcessLookupError, PermissionError):
                     pass
             end = time.monotonic() + grace
-            while time.monotonic() < end and any(_group_exists(g) for g in groups):
+            while time.monotonic() < end and (
+                any(_group_exists(g) for g in groups) or (step_alive and _same_process(step))
+            ):
                 time.sleep(0.05)
         for pgid in groups:
             _kill_group(pgid)
+        if step is not None and _same_process(step):
+            try:
+                os.kill(step.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
         try:
             process.wait(timeout=10)
         except subprocess.TimeoutExpired:

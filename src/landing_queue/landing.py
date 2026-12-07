@@ -13,9 +13,12 @@ together for one round:
   another kind of no-verdict outcome with one candidate at a time; a
   single candidate's no-verdict gate goes to :class:`gate.Strikes`, which
   alerts first and bounces only on a second one with a landing in
-  between. One by one, candidates that already got no verdict go last,
-  and after one does the next takes its turn (at most ``batch_max`` in a
-  round), so one candidate cannot keep the others from landing.
+  between. A candidate with such a strike is never batched with others
+  again; it is gated alone first once another landing has happened since
+  its strike, and waits behind the others until then. One by one, after
+  a candidate gets no verdict the next takes its turn (at most
+  ``batch_max`` in a round), so one candidate cannot keep the others from
+  landing.
 * **Two timeouts of one snapshot gated alone bounce it** as
   ``gate-timeout``.
 * **A queue error alerts and bounces no one.**
@@ -67,7 +70,10 @@ class LandingResult:
     """How the round's landing attempt ended.
 
     Attributes:
-        batch: The last batch built, or ``None`` if none had a candidate.
+        batch: The last batch built, for its left-out, postponed and
+            already-landed candidates; ``None`` before any was built.
+        gated: The batch the last gate ran on, which ``outcome`` belongs
+            to; ``None`` when nothing was gated.
         outcome: The last gate's outcome, or ``None`` when nothing was
             gated.
         landed: The branches and snapshots that landed: the merged and
@@ -81,6 +87,7 @@ class LandingResult:
     """
 
     batch: Batch | None = None
+    gated: Batch | None = None
     outcome: GateOutcome | None = None
     landed: list[tuple[str, str]] = field(default_factory=list)
     bounces: list[Bounce] = field(default_factory=list)
@@ -139,10 +146,24 @@ def land(
     candidates = list(candidates)
     limit = batch_max
     result = LandingResult()
-    # One by one, a candidate that already got no verdict alone, or got
-    # none this round, goes behind the others: otherwise it would be gated
-    # first every round, nothing could land in between, and the strike
-    # rule would never let it bounce.
+    # A candidate that got no verdict alone is never batched with others
+    # again: it would cost them a gate each round. Once another landing
+    # has happened since its strike, it is gated alone first, so it either
+    # lands or is bounced; until then it waits behind the others.
+    def struck(c: Candidate) -> bool:
+        return c.snapshot in strikes.no_verdict
+
+    due = [c for c in candidates if struck(c) and strikes.no_verdict[c.snapshot] < strikes.landings]
+    clean = [c for c in candidates if not struck(c)]
+    waiting = [c for c in candidates if struck(c) and c not in due]
+    if due:
+        candidates, limit = due + clean + waiting, 1
+    elif clean:
+        candidates = clean
+    else:
+        candidates, limit = waiting, 1
+    # One by one, a candidate that got no verdict this round, or before,
+    # goes behind the others.
     tried: set[str] = set()
 
     def singles_order() -> list[Candidate]:
@@ -157,14 +178,13 @@ def land(
             remote=remote, submodule_hosts=submodule_hosts, allow_file_urls=allow_file_urls,
             deadline=deadline,
         )
-        if batch.merged and batch.merged[0].snapshot in tried:
-            # Every candidate still mergeable has had its turn this round;
-            # the result keeps the last batch that was gated.
-            return result
         result.batch = batch
-        if not batch.merged:
+        if not batch.merged or batch.merged[0].snapshot in tried:
+            # Nothing to merge, or every candidate still mergeable has had
+            # its turn this round.
             return result
         outcome = gate(batch.tip, base)
+        result.gated = batch
         result.outcome = outcome
         result.gates += 1
         merged = batch.merged

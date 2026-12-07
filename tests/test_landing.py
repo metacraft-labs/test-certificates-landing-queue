@@ -175,6 +175,24 @@ class LandTest(LandingFixture):
         second = self.land(gate, [a])
         self.assertEqual([(x.candidate.branch, x.reason) for x in second.bounces], [("a", RED)])
 
+    def test_a_struck_candidate_waits_alone_then_is_gated_alone_first(self) -> None:
+        a = self.candidate("a")
+        env = GateOutcome(NO_VERDICT, "environment", "a's own trouble")
+        self.land(Scripted(env), [a])  # first strike
+        b = self.candidate("b", 1)
+        gate = Scripted(GateOutcome(LANDED), push=self.gate_dir)
+        second = self.land(gate, [a, b])
+        # Not batched with b: b alone lands.
+        self.assertEqual(second.landed, [("b", b.snapshot)])
+        self.assertEqual(self.merged_count(gate, 0), 1)
+        self.assertNotIn("a.txt", git(self.gate_dir, "ls-tree", "--name-only", gate.calls[0][0]))
+        c = self.candidate("c", 2)
+        gate = Scripted(env)
+        third = self.land(gate, [a, c])
+        # A landing happened since a's strike: a goes alone, first, and bounces.
+        self.assertIn("a.txt", git(self.gate_dir, "ls-tree", "--name-only", gate.calls[0][0]))
+        self.assertEqual([(x.candidate.branch, x.reason) for x in third.bounces], [("a", RED)])
+
     def test_a_round_ends_when_every_candidate_had_its_turn(self) -> None:
         a, b = self.candidate("a"), self.candidate("b", 1)
         env = GateOutcome(NO_VERDICT, "environment", "host trouble")
