@@ -194,15 +194,19 @@ def run(
 ) -> subprocess.CompletedProcess[bytes]:
     """Run ``git <args>`` in ``cwd`` and return the finished process.
 
-    git runs in the C locale, so its messages are the same on every host
-    and output the queue reads never depends on a translation. File names
-    are bytes either way.
+    git's messages are untranslated (``LC_MESSAGES=C``, with an inherited
+    ``LC_ALL`` cleared, since it would override that), so output the queue
+    reads never depends on a translation. The rest of the locale is left
+    alone, so hooks git runs (a push's pre-push gate) see the host's
+    character set and collation. File names are bytes either way.
 
     Raises:
         GitError: git could not be started, or ran longer than ``timeout``
             seconds (the message says "longer than").
     """
-    env = {"LC_ALL": "C", **(extra_env or {})}
+    # An empty LC_ALL counts as unset (POSIX, "Internationalization
+    # Variables"), and gettext ignores LANGUAGE when messages are "C".
+    env = {"LC_ALL": "", "LC_MESSAGES": "C", **(extra_env or {})}
     try:
         return run_command(["git", *args], cwd, timeout, env, input_bytes)
     except CommandTimeout as error:

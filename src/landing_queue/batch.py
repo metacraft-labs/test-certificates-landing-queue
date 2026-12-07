@@ -39,10 +39,12 @@ only if the gate host's own git configuration defines it.
 **A candidate's ``.gitmodules`` is untrusted input.** Its urls are fetched
 only over ``https``, ``ssh`` and ``git``, enforced with git's own
 ``protocol.allow`` settings, and only from an allowed host: the landing
-repository's own host, a host the landing tip's ``.gitmodules`` already
-uses, or one the project's plug-in lists. So a candidate cannot point the
-gate host at an arbitrary address, or present its ssh keys to a host the
-candidate chose. An option-shaped url is refused outright. Every fetch has
+repository's own host, or one the project's plug-in lists
+(``submodules.hosts``). Nothing a candidate changes widens that list, so a
+candidate cannot point the gate host at an arbitrary address, or present
+its ssh keys to a host it chose. A url that url parsers could read
+differently (holding ``#``, ``?``, ``\\`` or whitespace) and an
+option-shaped url are refused outright. Every fetch has
 a timeout, and each candidate a time budget for all of its fetches.
 
 See git-merge-tree(1), gitsubmodules(7), and git-config(1),
@@ -51,11 +53,12 @@ See git-merge-tree(1), gitsubmodules(7), and git-config(1),
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import hashlib
 import re
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -77,9 +80,15 @@ _TRANSPORTS = ("https", "ssh", "git")
 _GITLINK = "160000"
 _OBJECT_ID = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
 # An scp-like url: "[user@]host:path", where no "/" comes before the ":".
-_SCP = re.compile(r"(?:[^@/:]+@)?(?P<host>[^/:]+):(?!//)")
-# A url with a scheme: "scheme://[user@]host[:port]/...".
-_SCHEMED = re.compile(r"(?P<scheme>[a-z][a-z0-9+.-]*)://(?:[^@/]*@)?(?P<host>\[[^\]]*\]|[^:/]*)")
+_SCP = re.compile(r"(?:[^@/:]+@)?(?P<host>[^/:@]+):(?!//)")
+# A url with a scheme: "scheme://authority...". The authority ends at the
+# first "/", and the host follows the last "@" within it.
+_SCHEMED = re.compile(r"(?P<scheme>[a-z][a-z0-9+.-]*)://(?P<authority>[^/]*)")
+# Characters that different url parsers split differently ("#" and "?"
+# end curl's authority, "\" is a separator to some), and characters no
+# address needs. A url holding any of them is refused, so the host the
+# queue checks is the host git connects to.
+_AMBIGUOUS = re.compile(r"[#?\\\s\x00-\x1f\x7f]")
 
 
 class BatchError(Exception):
@@ -114,11 +123,23 @@ class LeftOut:
 
 @dataclass(frozen=True)
 class Postponed:
-    """A candidate that could not be judged this round, and is not bounced."""
+    """A candidate that could not be judged this round, and is not bounced.
+
+    The caller must bound how many rounds one snapshot may be postponed,
+    and bounce it after that, because a remote that never answers (a
+    repository that does not exist, say) looks the same as one that is
+    down for a while.
+
+    Attributes:
+        kind: ``unreadable`` (a submodule remote could not be read) or
+            ``git-failure`` (a git step failed or timed out on this
+            candidate), for the wording of an eventual bounce.
+    """
 
     branch: str
     snapshot: str
     detail: str
+    kind: str = "unreadable"
 
 
 @dataclass(frozen=True)
@@ -207,7 +228,7 @@ def build_batch(
             outcome = _merge_one(checkout, tip, candidate, sessions, landing_branch, publication)
         except gitcmd.GitError as error:
             # A timeout or a git failure is no verdict on the candidate.
-            outcome = Postponed(candidate.branch, candidate.snapshot, str(error))
+            outcome = Postponed(candidate.branch, candidate.snapshot, str(error), "git-failure")
         if isinstance(outcome, Merged):
             merged.append(outcome)
             tip = outcome.merge
@@ -371,8 +392,11 @@ def _transport_and_host(url: str) -> tuple[str, str | None]:
     """The transport a url uses and its host (``None`` for local ones).
 
     The transport is ``https``, ``ssh``, ``git``, ``file``, or another
-    scheme's name, which the queue does not fetch from.
+    scheme's name, which the queue does not fetch from. A url that url
+    parsers could read differently is ``ambiguous``.
     """
+    if _AMBIGUOUS.search(url):
+        return "ambiguous", None
     schemed = _SCHEMED.match(url)
     if schemed:
         scheme = schemed.group("scheme")
@@ -380,7 +404,12 @@ def _transport_and_host(url: str) -> tuple[str, str | None]:
             return "file", None
         if scheme in ("ssh", "git+ssh", "ssh+git"):
             scheme = "ssh"
-        return scheme, schemed.group("host").lower()
+        host = schemed.group("authority").rpartition("@")[2]
+        if host.startswith("["):
+            host = host[: host.find("]") + 1]
+        else:
+            host = host.partition(":")[0]
+        return scheme, host.lower()
     if "::" in url:
         # "<transport>::<address>", a remote helper (ext::, fd::, ...).
         return url.split("::", 1)[0], None
@@ -424,6 +453,10 @@ class _Publication:
         ``("unpublished", paths, detail)`` or ``("unreadable", paths, detail)``."""
         changed = dict(self._changed_gitlinks(before, tree))
         urls, broken = self._submodule_urls(tree)
+        if broken is not None and self._gitmodules(tree) != self._gitmodules(f"{before}^{{tree}}"):
+            # A .gitmodules the merge breaks hides every url from the
+            # checks below, so it is refused whatever gitlinks it touches.
+            return "unpublished", (".gitmodules",), f".gitmodules does not parse: {broken}"
         # A pin published at the old url need not exist at a new one, so a
         # gitlink whose url the merge changes is checked too.
         old_urls, _ = self._submodule_urls(f"{before}^{{tree}}")
@@ -461,44 +494,62 @@ class _Publication:
             resolved = resolve_submodule_url(self._superproject(), url)
         except ValueError as error:
             return "unpublished", f"{path}: {error}"
+        if resolved != url and self._refusal(self._superproject(), relative=True) is not None:
+            # A relative url inherits the gate's own remote; if that cannot
+            # be fetched, the queue is misconfigured, not the candidate.
+            raise BatchError(
+                f"the gate's remote {self._superproject()} cannot be fetched, so relative "
+                f"submodule urls cannot be checked: {self._refusal(self._superproject(), relative=True)}"
+            )
         refusal = self._refusal(resolved)
         if refusal is not None:
             return "unpublished", f"{path}: {refusal}"
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return "unreadable", f"no time left this round to read {resolved} for {path}"
-        error = self._fetch(resolved, min(STEP_TIMEOUT, remaining))
+        error = self._fetch(resolved, deadline)
         if error is not None:
             return "unreadable", f"cannot read {resolved} for {path}: {error}"
-        if not self._published(resolved, commit):
+        published = self._published(resolved, commit, deadline)
+        if isinstance(published, str):
+            return "unreadable", f"cannot read the cache of {resolved} for {path}: {published}"
+        if not published:
             return "unpublished", f"{path} pins {commit}, which no branch or tag of {resolved} contains"
         return None
 
-    def _refusal(self, url: str) -> str | None:
-        """Why the queue will not fetch ``url``, or ``None``."""
+    def _refusal(self, url: str, relative: bool = False) -> str | None:
+        """Why the queue will not fetch ``url``, or ``None``.
+
+        Plain ``http`` is refused like any transport outside
+        :data:`_TRANSPORTS`: a project whose submodules use it moves them
+        to ``https``.
+        """
         transport, host = _transport_and_host(url)
+        if transport == "ambiguous":
+            return f"{url!r} holds characters url parsers disagree on (# ? \\ or whitespace)"
         if transport == "file":
             return None if self.allow_file else f"{url} is a local url, which the queue does not fetch"
         if transport not in _TRANSPORTS:
             return f"{url} uses {transport}, which the queue does not fetch (only {', '.join(_TRANSPORTS)})"
-        if host not in self._allowed_hosts():
+        if not relative and host not in self._allowed_hosts():
             return (
-                f"{url} names host {host}, which neither the landing branch's own submodules "
-                "nor the plug-in's submodules.hosts allow"
+                f"{url} names host {host}; the queue fetches submodules only from the landing "
+                "repository's own host and the plug-in's submodules.hosts"
             )
         return None
 
     def _allowed_hosts(self) -> set[str]:
+        """The landing repository's own host and the plug-in's list.
+
+        Nothing a candidate can change widens it: a host merely named in a
+        landed ``.gitmodules`` is not allowed, because an entry with no
+        gitlink is never checked and could have landed unseen.
+        """
         if self._hosts is None:
             hosts = set(self._extra_hosts)
-            superproject = self._superproject()
-            for url in [superproject, *self._submodule_urls(f"{self.base}^{{tree}}")[0].values()]:
-                try:
-                    _, host = _transport_and_host(resolve_submodule_url(superproject, url))
-                except ValueError:
-                    continue
-                if host:
-                    hosts.add(host)
+            transport, host = _transport_and_host(self._superproject())
+            if transport in _TRANSPORTS and host:
+                hosts.add(host)
             self._hosts = hosts
         return self._hosts
 
@@ -530,10 +581,19 @@ class _Publication:
                 return parts[2]
         return None
 
+    def _gitmodules(self, tree: str) -> str | None:
+        """The object id of the tree's ``.gitmodules``, if it has one."""
+        done = gitcmd.run(
+            self.checkout, "rev-parse", "--verify", "--quiet", f"{tree}:.gitmodules",
+            timeout=STEP_TIMEOUT,
+        )
+        return gitcmd.text(done.stdout) if done.returncode == 0 else None
+
     def _submodule_urls(self, tree: str) -> tuple[dict[str, str], str | None]:
         """``path -> url`` from the tree's ``.gitmodules``, and why it does not
         parse, if it does not. No ``.gitmodules`` gives no urls."""
-        if gitcmd.run(self.checkout, "cat-file", "-e", f"{tree}:.gitmodules").returncode != 0:
+        exists = gitcmd.run(self.checkout, "cat-file", "-e", f"{tree}:.gitmodules", timeout=STEP_TIMEOUT)
+        if exists.returncode != 0:
             return {}, None
         done = gitcmd.run(
             self.checkout, "config", "-z", "--blob", f"{tree}:.gitmodules",
@@ -574,10 +634,18 @@ class _Publication:
         # safe.bareRepository=explicit still lets the queue use it.
         return gitcmd.run(self.cache_dir, f"--git-dir={cache}", *args, timeout=timeout, **kwargs)
 
-    def _fetch(self, url: str, timeout: float) -> str | None:
-        """Fetch ``url``'s branches and tags into its cache; the error, if any."""
+    def _fetch(self, url: str, deadline: float) -> str | None:
+        """Fetch ``url``'s branches and tags into its cache; the error, if any.
+
+        The cache is a partial clone of that one url (``tree:0``), so the
+        fetch transfers commits only and even a large submodule's first
+        fetch fits a step's timeout. A result is remembered for the rest of
+        the batch, except a failure of a fetch that had less than a full
+        step's time, which a later candidate with more time may retry.
+        """
         if url in self._fetched:
             return self._fetched[url]
+        timeout = min(STEP_TIMEOUT, deadline - time.monotonic())
         cache = self._cache(url)
         allowed = [*_TRANSPORTS, *(("file",) if self.allow_file else ())]
         # protocol.allow=never then per-transport "always" overrides any
@@ -588,31 +656,72 @@ class _Publication:
         error = None
         try:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
-            with open(self.cache_dir / f"{cache.name}.lock", "w") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
+            with self._locked(cache, fcntl.LOCK_EX, deadline):
                 if not (cache / "HEAD").exists():
                     gitcmd.git(self.cache_dir, "init", "--quiet", "--bare", str(cache))
+                # One remote, the url itself, configured as the promisor of
+                # a partial clone: git accepts --filter only for that remote
+                # (git-config(1), extensions.partialClone).
+                for key, value in (
+                    ("core.repositoryformatversion", "1"),
+                    ("remote.origin.url", url),
+                    ("remote.origin.promisor", "true"),
+                    ("remote.origin.partialclonefilter", "tree:0"),
+                    ("extensions.partialClone", "origin"),
+                ):
+                    done = self._git(cache, "config", key, value)
+                    if done.returncode != 0:
+                        raise gitcmd.GitError(f"cannot configure {cache}: {gitcmd.text(done.stderr)}")
                 done = self._git(
                     cache, *protocols, "fetch", "--quiet", "--prune", "--no-tags", "--refmap=",
-                    "--end-of-options", url,
+                    "--filter=tree:0", "--end-of-options", "origin",
                     "+refs/heads/*:refs/published/heads/*", "+refs/tags/*:refs/published/tags/*",
-                    timeout=timeout,
+                    timeout=max(timeout, 0.001),
                 )
             if done.returncode != 0:
                 error = gitcmd.text(done.stderr) or f"git fetch exited {done.returncode}"
-        except (gitcmd.GitError, OSError) as caught:
-            error = str(caught)
-        self._fetched[url] = error
+        except (gitcmd.GitError, OSError, TimeoutError) as caught:
+            error = str(caught) or type(caught).__name__
+        if error is None or timeout >= STEP_TIMEOUT:
+            self._fetched[url] = error
         return error
 
-    def _published(self, url: str, commit: str) -> bool:
+    def _published(self, url: str, commit: str, deadline: float) -> bool | str:
+        """Whether a branch or tag of ``url`` contains ``commit``, or why
+        the cache could not be read."""
         cache = self._cache(url)
+        # A partial clone fetches a missing object on demand; a commit
+        # missing here must read as "not published", never start a fetch.
+        no_lazy = {"GIT_NO_LAZY_FETCH": "1"}
+        try:
+            with self._locked(cache, fcntl.LOCK_SH, deadline):
+                exists = self._git(cache, "cat-file", "-e", f"{commit}^{{commit}}", extra_env=no_lazy)
+                if exists.returncode != 0:
+                    return False
+                done = self._git(
+                    cache, "for-each-ref", "--count=1", "--format=%(refname)", "--contains",
+                    commit, "refs/published/", extra_env=no_lazy,
+                )
+        except (gitcmd.GitError, OSError, TimeoutError) as error:
+            return str(error) or type(error).__name__
+        if done.returncode != 0:
+            return gitcmd.text(done.stderr) or f"git for-each-ref exited {done.returncode}"
+        return bool(gitcmd.text(done.stdout))
+
+    @contextlib.contextmanager
+    def _locked(self, cache: Path, mode: int, deadline: float) -> Iterator[None]:
+        """Hold the cache's lock, waiting at most until ``deadline``.
+
+        Raises:
+            TimeoutError: another process held it until the deadline.
+        """
         with open(self.cache_dir / f"{cache.name}.lock", "w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_SH)
-            if self._git(cache, "cat-file", "-e", f"{commit}^{{commit}}").returncode != 0:
-                return False
-            done = self._git(
-                cache, "for-each-ref", "--count=1", "--format=%(refname)", "--contains", commit,
-                "refs/published/",
-            )
-        return done.returncode == 0 and bool(gitcmd.text(done.stdout))
+            while True:
+                try:
+                    fcntl.flock(lock, mode | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"{cache} stayed locked by another process") from None
+                    time.sleep(0.1)
+            yield

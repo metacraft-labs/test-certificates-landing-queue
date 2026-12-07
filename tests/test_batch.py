@@ -239,7 +239,12 @@ class SubmoduleTest(BatchTest):
         self.base = git(self.seed, "rev-parse", "main")
 
     def write_gitmodules(self, repo: Path, url: str, path: str = "sub") -> None:
-        (repo / ".gitmodules").write_text(f'[submodule "{path}"]\n\tpath = {path}\n\turl = {url}\n')
+        # Quoted, with git config's escapes, so "#", ";" and "\\" reach the
+        # url as they are (git-config(1), "Syntax").
+        quoted = url.replace("\\", "\\\\").replace('"', '\\"')
+        (repo / ".gitmodules").write_text(
+            f'[submodule "{path}"]\n\tpath = {path}\n\turl = "{quoted}"\n'
+        )
         git(repo, "add", ".gitmodules")
 
     def set_gitlink(self, repo: Path, path: str, commit: str) -> None:
@@ -340,7 +345,7 @@ class SubmoduleTest(BatchTest):
         self.assertIn("would refuse", batch.left_out[0].detail)
 
     def test_file_urls_are_refused_unless_allowed(self) -> None:
-        snap = self.pin_branch("ok", self.sub_commit(push=True))
+        snap = self.pin_branch("ok", self.sub_commit(push=True), url=str(self.sub_origin))
         batch = self.build([self.candidate("ok", snap)], allow_file_urls=False)
         # A url the queue will not fetch is the candidate's to fix: it is
         # bounced, not postponed round after round.
@@ -349,8 +354,47 @@ class SubmoduleTest(BatchTest):
                          [("unpublished-submodule", ("sub",))])
         self.assertIn("local url", batch.left_out[0].detail)
 
+    def test_a_local_gate_remote_with_relative_urls_is_a_queue_error(self) -> None:
+        snap = self.pin_branch("ok", self.sub_commit(push=True))
+        with self.assertRaises(BatchError):
+            self.build([self.candidate("ok", snap)], allow_file_urls=False)
+
+    def test_urls_parsers_disagree_on_are_refused(self) -> None:
+        # curl ends the authority at "#" or "?", so these reach evil.invalid
+        # although a naive parser reads the host as the allowed one.
+        for url in ("https://evil.invalid#@forge.invalid/x.git",
+                    "https://evil.invalid?@forge.invalid/x.git",
+                    "https://evil.invalid\\@forge.invalid/x.git",
+                    "https://forge.invalid/x y.git"):
+            with self.subTest(url=url):
+                snap = self.pin_branch("t", self.published, url=url)
+                batch = self.build([self.candidate("t", snap)], submodule_hosts=["forge.invalid"])
+                self.assertEqual([o.reason for o in batch.left_out], ["unpublished-submodule"])
+                self.assertIn("disagree", batch.left_out[0].detail)
+
+    def test_a_host_named_in_the_landed_gitmodules_is_not_allowed(self) -> None:
+        # An entry without a gitlink is never checked, so it could have
+        # landed unseen; it must not widen the allowed hosts.
+        git(self.seed, "switch", "--quiet", "main")
+        with open(self.seed / ".gitmodules", "a") as gitmodules:
+            gitmodules.write('[submodule "x"]\n\tpath = x\n\turl = https://evil.invalid/x.git\n')
+        git(self.seed, "commit", "--quiet", "-am", "unchecked entry")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        git(self.gate, "fetch", "--quiet", "origin")
+        self.base = git(self.seed, "rev-parse", "main")
+        snap = self.pin_branch("evil", self.published, url="https://evil.invalid/sub.git")
+        batch = self.build([self.candidate("evil", snap)])
+        self.assertEqual([o.reason for o in batch.left_out], ["unpublished-submodule"])
+        self.assertIn("submodules.hosts", batch.left_out[0].detail)
+
+    def test_the_cache_is_a_partial_clone(self) -> None:
+        snap = self.pin_branch("ok", self.sub_commit(push=True))
+        self.assertEqual(len(self.build([self.candidate("ok", snap)]).merged), 1)
+        (cache,) = self.cache.glob("*.git")
+        self.assertEqual(git(cache, "--git-dir", str(cache), "config", "extensions.partialClone"), "origin")
+
     def test_other_transports_are_refused(self) -> None:
-        for url in ("ext::sh -c touch% /tmp/pwned", "http://h.example/sub.git",
+        for url in ("ext::true", "http://h.example/sub.git",
                     "fd::17", "foo://h.example/sub.git"):
             with self.subTest(url=url):
                 snap = self.pin_branch("t", self.published, url=url)
@@ -409,6 +453,17 @@ class SubmoduleTest(BatchTest):
         batch = self.build([self.candidate("broken", git(self.seed, "rev-parse", "HEAD"))])
         self.assertEqual([o.reason for o in batch.left_out], ["unpublished-submodule"])
         self.assertIn("does not parse", batch.left_out[0].detail)
+
+    def test_a_gitmodules_broken_without_touching_a_gitlink(self) -> None:
+        git(self.seed, "switch", "--quiet", "-C", "broken2", self.base)
+        (self.seed / ".gitmodules").write_text("[submodule \"sub\"\n\tpath = sub\n")
+        git(self.seed, "commit", "--quiet", "-am", "broken")
+        git(self.seed, "push", "--quiet", "origin", "broken2")
+        git(self.gate, "fetch", "--quiet", "origin", "+refs/heads/broken2:refs/remotes/origin/broken2")
+        self.sessions["broken2"] = "s"
+        batch = self.build([self.candidate("broken2", git(self.seed, "rev-parse", "HEAD"))])
+        self.assertEqual([(o.reason, o.paths) for o in batch.left_out],
+                         [("unpublished-submodule", (".gitmodules",))])
 
     def test_a_pin_on_an_annotated_tag_is_published(self) -> None:
         commit = self.sub_commit(push=False)
