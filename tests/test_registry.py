@@ -21,6 +21,7 @@ from landing_queue.registry import (
     record_landing,
     register,
     serialize_entry,
+    session_field,
 )
 from landing_queue.store import RecordStore
 
@@ -58,6 +59,21 @@ class RegistryTest(unittest.TestCase):
                 register(self.store, "proj", "b", session=session, registered_by="m", now=NOW)
         register(self.store, "proj", "b", session="bare-1:lq3@agent-upgrades@m4:mgr",
                  registered_by="m", now=NOW)
+
+    def test_a_session_field_must_read_back_as_its_parts(self) -> None:
+        self.assertEqual(session_field("bare-1:lq3@agent-upgrades", "m4:mgr"),
+                         "bare-1:lq3@agent-upgrades@m4:mgr")
+        self.assertEqual(session_field("h:a@b:c", "m:x"), "h:a@b:c@m:x")
+        self.assertEqual(session_field("ah-7f3a", None), "ah-7f3a")
+        for session, manager, fragment in (
+            ("h:w", "ah-mgr-1", "manager must be <host>:<window>"),
+            ("h:w", "-x:y", "manager must be <host>:<window>"),
+            ("h:a@b:c", None, "would be read back as"),
+        ):
+            with self.subTest(session=session, manager=manager), \
+                    self.assertRaises(RegistryError) as caught:
+                session_field(session, manager)
+            self.assertIn(fragment, str(caught.exception))
 
     def test_close_records_the_tip_and_keeps_the_rest(self) -> None:
         register(self.store, "proj", "b", session="s", registered_by="m", now=NOW)

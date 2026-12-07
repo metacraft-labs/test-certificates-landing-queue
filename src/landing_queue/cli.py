@@ -29,9 +29,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from landing_queue import gitcmd
-from landing_queue.notices import is_address, parse_session
 from landing_queue.refnames import is_branch_name
-from landing_queue.registry import RegistryError, close, register
+from landing_queue.registry import RegistryError, close, register, session_field
 from landing_queue.store import RecordStore, StoreError
 
 
@@ -112,22 +111,10 @@ def _default_branch(clone: Path) -> str:
 
 
 def _register(args: argparse.Namespace) -> None:
-    # The manager is found again after the last "@" that a whole
-    # <host>:<window> follows (see landing_queue.notices), so it must be one.
-    if args.manager and not is_address(args.manager):
-        raise CliError(f"--manager must be <host>:<window>, not {args.manager!r}")
-    session = args.session if not args.manager else f"{args.session}@{args.manager}"
-    # Notices find the two parts again by parsing; refuse a session they
-    # would split differently (a window holding "@<host>:<window>").
-    own, manager = parse_session(session)
-    if own is None or own.to != args.session or (manager and manager.to) != (args.manager or None):
-        raise CliError(f"the session {args.session!r} would be read back as "
-                       f"{own.to if own else ''!r} with the manager "
-                       f"{manager.to if manager else None!r}; choose another window name")
     by = args.by or f"{getpass.getuser()}@{socket.gethostname()}"
     register(
-        _store(args), args.repo, args.branch, session=session, registered_by=by,
-        now=datetime.now(timezone.utc), target=args.target,
+        _store(args), args.repo, args.branch, session=session_field(args.session, args.manager),
+        registered_by=by, now=datetime.now(timezone.utc), target=args.target,
     )
     print(f"registered {args.repo} {args.branch}: every push of it asks the queue to land it")
 

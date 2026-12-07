@@ -63,7 +63,7 @@ class CliTest(unittest.TestCase):
                     "feat", "--session", "host:win", f"--manager={manager}",
                 )
                 self.assertNotEqual(code, 0)
-                self.assertIn("--manager must be <host>:<window>", out)
+                self.assertIn("manager must be <host>:<window>", out)
                 self.assertIsNone(entry(self.store(), "proj", "feat"))
 
     def test_a_session_that_would_be_read_back_differently_is_refused(self) -> None:

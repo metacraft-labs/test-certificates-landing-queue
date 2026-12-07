@@ -38,7 +38,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
 
-from landing_queue.notices import escape_unsafe
+from landing_queue.notices import escape_unsafe, is_address, parse_session
 from landing_queue.refnames import is_branch_name, is_commit_id, is_repo_name
 from landing_queue.store import RecordStore
 from landing_queue.tomltext import toml_key, toml_string, toml_value, utc_timestamp
@@ -94,7 +94,8 @@ def register(
     """Register a branch, or re-register it: it becomes ``active`` again.
 
     The queue's ``last_landed`` is kept, so R1 and R2 still apply to the
-    branch's next snapshot.
+    branch's next snapshot. ``session`` is the field as stored; build it
+    from a session's address and its manager's with :func:`session_field`.
     """
     _check_names(repo, branch)
     if not is_branch_name(target):
@@ -119,6 +120,29 @@ def register(
         return replace(old, **{key: getattr(new, key) for key in _LAUNCHER_KEYS}, closed_tip=None)
 
     _update(store, repo, branch, edit, f"landing: register {repo} {branch}")
+
+
+def session_field(session: str, manager: str | None) -> str:
+    """The registry's ``session`` for a session's address and its manager's
+    (``None``: it has none), as ``<session>@<manager>``.
+
+    Notices find the two parts again by parsing (:mod:`landing_queue.notices`),
+    so the manager must be ``<host>:<window>``, and a pair that would read
+    back differently (a window holding ``@<host>:<window>`` and no manager
+    given) is refused.
+
+    Raises:
+        RegistryError: naming the problem.
+    """
+    if manager is not None and not is_address(manager):
+        raise RegistryError(f"the manager must be <host>:<window>, not {manager!r}")
+    field = session if manager is None else f"{session}@{manager}"
+    own, found = parse_session(field)
+    if own is None or own.to != session or (found.to if found else None) != manager:
+        raise RegistryError(
+            f"the session {session!r} would be read back as {own.to if own else ''!r} "
+            f"with the manager {found.to if found else None!r}; choose another window name")
+    return field
 
 
 def close(store: RecordStore, repo: str, branch: str, tip: str | None) -> None:
