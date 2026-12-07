@@ -97,8 +97,10 @@ class LandingResult:
             to; ``None`` when nothing was gated.
         outcome: The last gate's outcome, or ``None`` when nothing was
             gated.
-        landed: The branches and snapshots that landed, in order: the
-            merged and carried candidates of each landed batch.
+        landed: The branches and snapshots that landed: the merged and
+            carried candidates of each landed batch, in landing order,
+            then those the round's end found the landing branch contains
+            (:meth:`settle`).
         already_landed: Candidates whose snapshot was already on the
             landing branch.
         left_out: Candidates a batch left out (conflicts, unpublished
@@ -405,7 +407,9 @@ def _land(
                                   and not contains(c.snapshot, culprit.snapshot)]
                     if not candidates:
                         return
-                    limit = len([m for m in merged if m.snapshot != culprit.snapshot])
+                    # Room for each: one the culprit carried merges on its
+                    # own now and needs a slot.
+                    limit = len(candidates)
                     regated = True
                     continue
             in_order = groups_of(batch)

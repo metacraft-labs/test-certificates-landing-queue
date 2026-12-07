@@ -83,7 +83,10 @@ def diagnostic_paths(log: str, patterns: Sequence[str], checkout: str | Path) ->
     tool prints relative to a subdirectory are not recognised as such:
     they match nothing, or, rarely, a file of the same name at the top,
     which can blame the wrong candidate; attribution is a heuristic, and
-    the rest of the batch is gated again either way.
+    the rest of the batch is gated again either way. The patterns come
+    from the landing tip's plug-in and run without a time limit, so a
+    pattern that backtracks badly on a large log would slow the round:
+    the plug-in's authors keep them anchored and simple.
     """
     root = os.path.realpath(str(checkout))
     paths: set[str] = set()

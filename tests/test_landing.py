@@ -451,6 +451,19 @@ class OneVerdictTest(LandingFixture):
         self.assertEqual([x for x, _ in result.landed], ["c"])
         self.assertEqual(len(gate.calls), 2)
 
+    def test_the_re_gate_has_room_for_what_the_culprit_carried(self) -> None:
+        base = git(self.seed, "rev-parse", "main")
+        c = self.commit_on("c", base, {"src/c.nim": "c\n"})
+        x = self.commit_on("x", c, {"src/x.nim": "x\n"})
+        d = self.commit_on("d", base, {"src/d.nim": "d\n"})
+        cands = [Candidate("x", x, T0), Candidate("c", c, T0.replace(minute=1)),
+                 Candidate("d", d, T0.replace(minute=2))]
+        gate = Scripted(self.red("src/x.nim(1, 1) Error: x\n"), GateOutcome(LANDED),
+                        push=self.gate_dir)
+        result = self.land(gate, cands, diagnostics=(NIM,))
+        self.assertEqual([b.candidate.branch for b in result.bounces], ["x"])
+        self.assertEqual(sorted(b for b, _ in result.landed), ["c", "d"])
+
     def test_a_lost_race_in_order_retries_the_same_candidate(self) -> None:
         base = git(self.seed, "rev-parse", "main")
         a = self.commit_on("a", base, {"src/a.nim": "a\n"})
@@ -461,8 +474,10 @@ class OneVerdictTest(LandingFixture):
         result = self.land(gate, cands, diagnostics=(NIM,))
         self.assertEqual([x for x, _ in result.landed], ["a", "b"])
         self.assertEqual(result.lost_races, 1)
-        # The race is retried with the same candidate, a, rebuilt on the new tip.
-        self.assertEqual(gate.calls[1][0] == gate.calls[2][0], True)
+        # The race is retried with the same candidate, a: both gated merges
+        # merge a's snapshot (their ids may differ by the commit time).
+        for call in gate.calls[1:3]:
+            self.assertEqual(git(self.gate_dir, "rev-parse", f"{call[0]}^2"), a)
         self.assertEqual(len(gate.calls), 4)
 
 
