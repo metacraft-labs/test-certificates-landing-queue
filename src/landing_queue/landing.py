@@ -407,9 +407,11 @@ def _land(
                                   and not contains(c.snapshot, culprit.snapshot)]
                     if not candidates:
                         return
-                    # Room for each: one the culprit carried merges on its
-                    # own now and needs a slot.
-                    limit = len(candidates)
+                    # Room for each, since one the culprit carried merges on
+                    # its own now and needs a slot; but never more than
+                    # batch_max, which sizes the gate's memory. One left
+                    # over waits for the next round.
+                    limit = min(len(candidates), batch_max)
                     regated = True
                     continue
             in_order = groups_of(batch)

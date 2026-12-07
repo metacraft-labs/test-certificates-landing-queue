@@ -464,6 +464,33 @@ class OneVerdictTest(LandingFixture):
         self.assertEqual([b.candidate.branch for b in result.bounces], ["x"])
         self.assertEqual(sorted(b for b, _ in result.landed), ["c", "d"])
 
+    def test_a_re_gate_never_exceeds_batch_max(self) -> None:
+        # x merges c1 and c2, so the batch carries both; with x blamed,
+        # both merge on their own and would make a re-gate of three.
+        base = git(self.seed, "rev-parse", "main")
+        c1 = self.commit_on("c1", base, {"src/c1.nim": "1\n"})
+        c2 = self.commit_on("c2", base, {"src/c2.nim": "2\n"})
+        git(self.seed, "switch", "--quiet", "-C", "x", c1)
+        git(self.seed, "merge", "--quiet", "--no-ff", "-m", "both", c2)
+        (self.seed / "src" / "x.nim").write_text("x\n")
+        git(self.seed, "add", "src/x.nim")
+        git(self.seed, "commit", "--quiet", "-m", "x")
+        git(self.seed, "push", "--quiet", "--force", "origin", "x")
+        git(self.seed, "switch", "--quiet", "main")
+        git(self.gate_dir, "fetch", "--quiet", "origin", "+refs/heads/x:refs/remotes/origin/x")
+        self.sessions["x"] = "host:x"
+        x = git(self.gate_dir, "rev-parse", "origin/x")
+        d = self.commit_on("d", base, {"src/d.nim": "d\n"})
+        cands = [Candidate("x", x, T0), Candidate("c1", c1, T0.replace(minute=1)),
+                 Candidate("c2", c2, T0.replace(minute=2)), Candidate("d", d, T0.replace(minute=3))]
+        gate = Scripted(self.red("src/x.nim(1, 1) Error: x\n"), GateOutcome(LANDED),
+                        push=self.gate_dir)
+        self.land(gate, cands, batch_max=2, diagnostics=(NIM,))
+        regate_tip, regate_base = gate.calls[1]
+        merges = git(self.gate_dir, "rev-list", "--count", "--first-parent",
+                     f"{regate_base}..{regate_tip}")
+        self.assertLessEqual(int(merges), 2)
+
     def test_a_lost_race_in_order_retries_the_same_candidate(self) -> None:
         base = git(self.seed, "rev-parse", "main")
         a = self.commit_on("a", base, {"src/a.nim": "a\n"})
