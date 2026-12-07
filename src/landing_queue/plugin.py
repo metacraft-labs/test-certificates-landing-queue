@@ -44,6 +44,7 @@ from typing import Any
 from landing_queue import gitcmd
 from landing_queue.gate import GateSettings
 from landing_queue.hold import HoldError, HoldSettings
+from landing_queue.notices import PLACEHOLDERS, NotifySettings
 from landing_queue.refnames import is_branch_name
 
 #: The plug-in's path, relative to the root of the landing branch's tree.
@@ -60,6 +61,7 @@ _SCHEMA: dict[str, frozenset[str] | None] = {
     "submodules": frozenset({"hosts"}),
     "hold": frozenset({"cap", "gap", "ttl", "renew", "refuse"}),
     "diagnostics": frozenset({"patterns"}),
+    "notify": frozenset({"command", "timeout"}),
     "gate": frozenset({
         "step", "wrap", "timeout", "certificate", "red_exit",
         "red_patterns", "infra_patterns", "transient_patterns",
@@ -105,6 +107,9 @@ class Plugin:
         gate: The gate settings (``[gate]``). See :mod:`landing_queue.gate`.
             ``hold.cap`` is never shorter than ``gate.timeout``, so a
             hold cannot lapse while the first gate of a streak runs.
+        notify: How landing and bounce notices reach a session
+            (``[notify]``), or ``None`` when the project sends none; the
+            records are written either way. See :mod:`landing_queue.notices`.
     """
 
     landing_branch: str
@@ -115,6 +120,7 @@ class Plugin:
     submodule_hosts: tuple[str, ...] = ()
     gate: GateSettings = field(default_factory=GateSettings)
     diagnostics: tuple[str, ...] = ()
+    notify: NotifySettings | None = None
 
 
 def load_plugin(repo: Path, revision: str) -> Plugin:
@@ -228,6 +234,7 @@ def parse_plugin(text: str) -> Plugin:
 
     return Plugin(
         diagnostics=_diagnostics(data.get("diagnostics", {})),
+        notify=_notify(data.get("notify")),
         landing_branch=landing_branch,
         batch_max=batch_max,
         submodule_hosts=tuple(hosts),
@@ -253,6 +260,26 @@ def _diagnostics(table: dict[str, Any]) -> tuple[str, ...]:
         if "path" not in compiled.groupindex:
             raise PluginError(f"diagnostics.patterns: {pattern!r} needs a 'path' group")
     return tuple(patterns)
+
+
+def _notify(table: dict[str, Any] | None) -> NotifySettings | None:
+    """The ``[notify]`` table: the command, whose arguments may hold the
+    placeholders :data:`notices.PLACEHOLDERS`, and its time limit."""
+    if table is None:
+        return None
+    if "command" not in table:
+        raise PluginError("notify.command is required in a [notify] table")
+    command = _command("notify.command", table["command"])
+    for part in command:
+        for name in re.findall(r"\{([^{}]*)\}?", part):
+            if f"{{{name}}}" not in PLACEHOLDERS or f"{{{name}}}" not in part:
+                raise PluginError(
+                    f"notify.command: unknown placeholder '{{{name}}}' in {part!r}; "
+                    f"the placeholders are {', '.join(PLACEHOLDERS)}")
+    timeout = parse_duration("notify.timeout", table.get("timeout", 120))
+    if timeout < 1:
+        raise PluginError("notify.timeout must be at least one second")
+    return NotifySettings(command, timeout)
 
 
 def _gate_settings(table: dict[str, Any], hold_cap: int) -> GateSettings:

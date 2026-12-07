@@ -216,6 +216,37 @@ patterns = ['^(?P<path>[^\\s(]+\\.nim)\\(\\d+, \\d+\\) Error:',
             self.assertIn(fragment, str(caught.exception))
 
 
+class NotifyTableTest(unittest.TestCase):
+    def test_no_notices_by_default(self) -> None:
+        self.assertIsNone(parse_plugin(MINIMAL).notify)
+
+    def test_command_and_timeout(self) -> None:
+        plugin = parse_plugin(MINIMAL + """
+[notify]
+command = ["fleet-campaign", "send", "{host}", "{window}", "{message}"]
+timeout = "30s"
+""")
+        self.assertEqual(plugin.notify.command,
+                         ("fleet-campaign", "send", "{host}", "{window}", "{message}"))
+        self.assertEqual(plugin.notify.timeout, 30)
+        self.assertEqual(parse_plugin(MINIMAL + '[notify]\ncommand = ["n", "--to={to}"]\n')
+                         .notify.timeout, 120)
+
+    def test_notify_is_validated(self) -> None:
+        for body, fragment in (
+            ("command = []", "notify.command"),
+            ("command = 'n'", "notify.command"),
+            ("command = ['n', '{session}']", "unknown placeholder '{session}'"),
+            ("command = ['n', '{message']", "unknown placeholder"),
+            ("command = ['n', '{message}']\ntimeout = 0", "notify.timeout"),
+            ("timeout = 5", "notify.command is required"),
+            ("colour = 1", "unknown key 'notify.colour'"),
+        ):
+            with self.subTest(body=body), self.assertRaises(PluginError) as caught:
+                parse_plugin(MINIMAL + f"[notify]\n{body}\n")
+            self.assertIn(fragment, str(caught.exception))
+
+
 class DurationTest(unittest.TestCase):
     def test_accepted_forms(self) -> None:
         for value, seconds in ((90, 90), (0, 0), ("45s", 45), ("90m", 5400), ("2h", 7200),

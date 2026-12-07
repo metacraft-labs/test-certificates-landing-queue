@@ -23,7 +23,10 @@ Contributors register a branch and push it. The queue:
 4. pushes the result with a compare-and-swap, so it lands only if the
    landing branch has not moved;
 5. reports each landing, and bounces a branch that conflicts or fails, with
-   the reason, to its owner.
+   the reason, to its owner. A bounce is written as a record in the shared
+   record store, with the conflict hunks or the failing diagnostics, so its
+   owner can read it from any machine; a one-line notice, sent through the
+   project's own command, points to it.
 
 The queue is an optimisation, not a gate. Direct pushes to the landing
 branch stay allowed; a hook warns a direct pusher while a queue run is in

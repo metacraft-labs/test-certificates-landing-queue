@@ -78,12 +78,17 @@ class Bounce:
         outcome: The gate outcome behind it, for the bounce record.
         paths: For a candidate blamed by its diagnostics, the failing
             paths that only it changed.
+        tip: The batch tip the gate ran on, whose log is the evidence
+            (for a blamed candidate, the red batch's).
+        base: The landing tip that batch was built on.
     """
 
     candidate: Merged
     reason: str
     outcome: GateOutcome
     paths: tuple[str, ...] = ()
+    tip: str = ""
+    base: str = ""
 
 
 @dataclass
@@ -377,7 +382,7 @@ def _land(
         if outcome.kind == NO_VERDICT:
             single = merged[0]
             if strikes.strike(single.snapshot):
-                result.bounces.append(Bounce(single, RED, outcome))
+                result.bounces.append(Bounce(single, RED, outcome, tip=batch.tip, base=base))
                 if in_order is None:
                     return
             else:
@@ -401,10 +406,11 @@ def _land(
         if outcome.kind in (RED, TIMEOUT) and len(merged) == 1:
             single = merged[0]
             if outcome.kind == RED:
-                result.bounces.append(Bounce(single, RED, outcome))
+                result.bounces.append(Bounce(single, RED, outcome, tip=batch.tip, base=base))
             elif strikes.timed_out(single.snapshot):
                 # Only a gate of one candidate says the candidate is slow.
-                result.bounces.append(Bounce(single, "gate-timeout", outcome))
+                result.bounces.append(Bounce(single, "gate-timeout", outcome, tip=batch.tip,
+                                                  base=base))
             if in_order is None:
                 return
             in_order.pop(0)
@@ -417,7 +423,8 @@ def _land(
                                          checkout)
                 culprit = find_culprit(found, merged, checkout)
                 if culprit is not None:
-                    provisional = Bounce(culprit, RED, outcome, paths=tuple(sorted(found.paths)))
+                    provisional = Bounce(culprit, RED, outcome, paths=tuple(sorted(found.paths)),
+                                         tip=batch.tip, base=base)
                     blamed_in = batch
                     # The others, with what they carried; not one that
                     # contains the culprit's commits, which would bring

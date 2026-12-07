@@ -35,11 +35,12 @@ from __future__ import annotations
 
 import tomllib
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime, time, timezone
+from datetime import datetime
 from typing import Any
 
 from landing_queue.refnames import is_branch_name, is_commit_id, is_repo_name
 from landing_queue.store import RecordStore
+from landing_queue.tomltext import toml_key, toml_string, toml_value, utc_timestamp
 
 STATES = ("active", "closed")
 
@@ -104,7 +105,7 @@ def register(
     def edit(old: BranchEntry | None) -> BranchEntry:
         new = BranchEntry(
             repo=repo, branch=branch, target=target, session=session,
-            registered_at=_timestamp(now), registered_by=registered_by, state="active",
+            registered_at=utc_timestamp(now), registered_by=registered_by, state="active",
         )
         if old is None:
             return new
@@ -143,7 +144,7 @@ def record_landing(
     _update(
         store, repo, branch,
         lambda old: replace(
-            _existing(old, repo, branch), last_landed=(snapshot, merge), last_landed_at=_timestamp(now)
+            _existing(old, repo, branch), last_landed=(snapshot, merge), last_landed_at=utc_timestamp(now)
         ),
         f"landing: {repo} {branch} landed {snapshot[:12]}",
     )
@@ -227,21 +228,21 @@ def _parse_landed(landed: Any) -> tuple[tuple[str, str] | None, str | None]:
 
 def serialize_entry(item: BranchEntry) -> str:
     """The entry's file text (TOML 1.0, https://toml.io/en/v1.0.0)."""
-    lines = [f"schema = {_toml_string(item.schema)}"]
-    lines += [f"{key} = {_toml_string(getattr(item, key))}" for key in _LAUNCHER_KEYS]
+    lines = [f"schema = {toml_string(item.schema)}"]
+    lines += [f"{key} = {toml_string(getattr(item, key))}" for key in _LAUNCHER_KEYS]
     if item.closed_tip is not None:
-        lines.append(f"closed_tip = {_toml_string(item.closed_tip)}")
+        lines.append(f"closed_tip = {toml_string(item.closed_tip)}")
     landed = []
     if item.last_landed is not None:
         landed = [("snapshot", item.last_landed[0]), ("merge", item.last_landed[1])]
         if item.last_landed_at is not None:
             landed.append(("at", item.last_landed_at))
     if item.schema == AGENT_HARBOR_SCHEMA:
-        lines += [f"last_landed_{key} = {_toml_value(value)}" for key, value in landed]
+        lines += [f"last_landed_{key} = {toml_value(value)}" for key, value in landed]
         landed = []
-    lines += [f"{_toml_key(key)} = {_toml_value(value)}" for key, value in item.extra]
+    lines += [f"{toml_key(key)} = {toml_value(value)}" for key, value in item.extra]
     if landed:
-        lines += ["", "[last_landed]"] + [f"{key} = {_toml_value(value)}" for key, value in landed]
+        lines += ["", "[last_landed]"] + [f"{key} = {toml_value(value)}" for key, value in landed]
     return "\n".join(lines) + "\n"
 
 
@@ -276,58 +277,3 @@ def _check_names(repo: str, branch: str) -> None:
         raise RegistryError(f"{repo!r} is not a repository name")
     if not is_branch_name(branch):
         raise RegistryError(f"{branch!r} is not a branch name")
-
-
-def _timestamp(now: datetime) -> str:
-    return now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _toml_string(value: str) -> str:
-    """A TOML basic string, escaping what TOML requires."""
-    out = []
-    for char in value:
-        if char == '"':
-            out.append('\\"')
-        elif char == "\\":
-            out.append("\\\\")
-        elif char == "\n":
-            out.append("\\n")
-        elif char == "\t":
-            out.append("\\t")
-        elif ord(char) < 0x20 or ord(char) == 0x7F:
-            out.append(f"\\u{ord(char):04X}")
-        else:
-            out.append(char)
-    return '"' + "".join(out) + '"'
-
-
-def _toml_value(value: Any) -> str:
-    """Any value :mod:`tomllib` returns, written back as TOML.
-
-    Tables become inline tables, which keeps a key this version does not
-    know on its own line, whatever its type.
-    """
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, str):
-        return _toml_string(value)
-    if isinstance(value, int):
-        return str(value)
-    if isinstance(value, float):
-        if value != value:
-            return "nan"
-        if value in (float("inf"), float("-inf")):
-            return "inf" if value > 0 else "-inf"
-        return repr(value)
-    if isinstance(value, (datetime, date, time)):
-        return value.isoformat()
-    if isinstance(value, list):
-        return "[" + ", ".join(_toml_value(v) for v in value) + "]"
-    if isinstance(value, dict):
-        return "{" + ", ".join(f"{_toml_key(k)} = {_toml_value(v)}" for k, v in value.items()) + "}"
-    raise RegistryError(f"cannot write a value of type {type(value).__name__}")
-
-
-def _toml_key(key: str) -> str:
-    bare = key and all(c.isascii() and (c.isalnum() or c in "_-") for c in key)
-    return key if bare else _toml_string(key)

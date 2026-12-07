@@ -1,0 +1,180 @@
+"""Reporting a round: record each outcome, then tell its session.
+
+After a round (:func:`landing.land`, with :func:`collect.collect` before
+it), the queue records what happened and sends the notices
+(policy "Record and repeat", "Bounces Go to the Author"):
+
+* **each landed snapshot** gets its registry ``last_landed``: the snapshot
+  and the landing branch's merge that brought it in, the oldest commit on
+  the landing tip's first-parent history that contains it. For a
+  candidate carried by another's merge, that is the carrier's merge, which
+  is what R2 asks its next snapshot to contain;
+* **each bounce** gets its record (:mod:`landing_queue.bounces`): the
+  snapshots that broke R1–R3, those a batch left out, and those their gate
+  bounced;
+* then each gets a one-line **notice**, through the plug-in's notify
+  command when it has one (:mod:`landing_queue.notices`).
+
+Postponed snapshots are not bounced here (the run loop bounds how long one
+may wait), nor are those already on the landing branch.
+
+The record always comes first, so a session that missed a notice still
+finds the outcome in the store; a crash between the two loses only the
+notice. Reporting the same round twice writes nothing new: a landing
+recorded twice is the same entry, and a snapshot's first bounce record is
+kept. A failure on one item (a store write, a notice no one took) becomes
+an alert line, and the others are still reported.
+"""
+
+from __future__ import annotations
+
+import socket
+from collections.abc import Mapping, Sequence
+from datetime import datetime
+from pathlib import Path
+
+from landing_queue import gitcmd
+from landing_queue.bounces import (
+    BounceError, BounceRecord, from_gate, from_ineligible, from_left_out, record_path,
+    write_record,
+)
+from landing_queue.collect import Ineligible
+from landing_queue.landing import LandingResult
+from landing_queue.notices import NotifySettings, send
+from landing_queue.registry import RegistryError, record_landing
+from landing_queue.store import RecordStore, StoreError
+
+# How long one git query of the report may take.
+_GIT_TIMEOUT = 60.0
+
+
+def landing_merge(checkout: Path, snapshot: str, tip: str) -> str | None:
+    """The landing branch's merge that brought ``snapshot`` in: the oldest
+    commit on ``tip``'s first-parent history that contains it, or ``None``
+    when ``tip`` does not contain it (or git cannot say).
+
+    Two lists, intersected: the commits that descend from the snapshot and
+    lead to ``tip`` by any parent (``--ancestry-path``), and ``tip``'s
+    first-parent history down to what the snapshot already holds. One
+    command cannot do both: with ``--first-parent``, a merge that reaches
+    the snapshot only through its second parent does not count as its
+    descendant.
+    """
+    try:
+        descendants = gitcmd.run(checkout, "rev-list", "--ancestry-path", f"^{snapshot}", tip,
+                                 timeout=_GIT_TIMEOUT)
+        first_parent = gitcmd.run(checkout, "rev-list", "--first-parent", f"^{snapshot}", tip,
+                                  timeout=_GIT_TIMEOUT)
+    except gitcmd.GitError:
+        return None
+    if descendants.returncode != 0 or first_parent.returncode != 0:
+        return None
+    on_path = set(gitcmd.text(descendants.stdout).split())
+    merges = [commit for commit in gitcmd.text(first_parent.stdout).split() if commit in on_path]
+    return merges[-1] if merges else None
+
+
+def merge_base(checkout: Path, one: str | None, other: str) -> str | None:
+    """A merge base of two commits, or ``None`` when there is none to say."""
+    if not one:
+        return None
+    try:
+        done = gitcmd.run(checkout, "merge-base", one, other, timeout=_GIT_TIMEOUT)
+    except gitcmd.GitError:
+        return None
+    base = gitcmd.text(done.stdout)
+    return base if done.returncode == 0 and base else None
+
+
+def report_round(
+    store: RecordStore,
+    repo: str,
+    checkout: Path,
+    landing_branch: str,
+    sessions: Mapping[str, str],
+    landing_tip: str | None,
+    ineligible: Sequence[Ineligible],
+    result: LandingResult,
+    notify: NotifySettings | None,
+    diagnostics: Sequence[str],
+    now: datetime,
+    gate_host: str | None = None,
+) -> list[str]:
+    """Record the round's landings and bounces, and send their notices.
+
+    Args:
+        store: The record store.
+        repo: The project's repository name in the store.
+        checkout: The gate checkout, where the commits are.
+        sessions: Each registered branch's ``session``.
+        landing_tip: The landing tip collection checked R1–R3 against.
+        ineligible: Collection's ineligible snapshots.
+        result: The round's landing result.
+        notify: The plug-in's notify settings; ``None`` sends no notices.
+        diagnostics: The plug-in's diagnostic patterns, for red records.
+        gate_host: The host the gates ran on (default: this host).
+
+    Returns:
+        Alert lines for the queue's owner; empty when all went well.
+    """
+    gate_host = gate_host or socket.gethostname()
+    alerts: list[str] = []
+
+    def tell(branch: str, message: str, what: str) -> None:
+        session = sessions.get(branch, "")
+        if notify is None:
+            if not session:
+                alerts.append(f"{branch} has no session: {what} was recorded, but no one "
+                              "can be told")
+            return
+        delivery = send(notify, session, message)
+        if delivery.delivered_to is None:
+            alerts.append(f"notice for {branch} not delivered ({what}): "
+                          + "; ".join(delivery.errors))
+
+    for branch, snapshot in result.landed:
+        merge = landing_merge(checkout, snapshot, result.landed_tip) if result.landed_tip else None
+        if merge is None:
+            alerts.append(f"{branch} at {snapshot[:12]} was reported landed, but "
+                          f"{landing_branch} does not contain it: not recorded")
+            continue
+        try:
+            record_landing(store, repo, branch, snapshot, merge, now)
+        except (RegistryError, StoreError) as error:
+            alerts.append(f"cannot record the landing of {branch} at {snapshot[:12]}: {error}")
+            continue
+        tell(branch, f"{repo}: {branch} at {snapshot[:12]} landed on {landing_branch} as "
+                     f"{merge[:12]}", "its landing")
+
+    records: list[BounceRecord] = []
+    for item in ineligible:
+        records.append(from_ineligible(
+            repo, item, landing_branch, landing_tip,
+            merge_base(checkout, landing_tip, item.snapshot), sessions.get(item.branch, ""), now))
+    for item in result.left_out:
+        records.append(from_left_out(repo, item, landing_branch, sessions.get(item.branch, ""),
+                                     now))
+    for bounce in result.bounces:
+        records.append(from_gate(
+            repo, bounce, landing_branch, sessions.get(bounce.candidate.branch, ""), now,
+            diagnostics, merge_base(checkout, bounce.base, bounce.candidate.snapshot), gate_host))
+
+    for record in records:
+        try:
+            path = record_path(record.repo, record.branch, record.snapshot)
+            kept = write_record(store, record)
+        except BounceError as error:
+            alerts.append(f"cannot record the bounce of {record.branch} at "
+                          f"{record.snapshot[:12]} ({record.reason}): {error}")
+            continue
+        against = (f" against {landing_branch} {kept.tried_against[:12]}"
+                   if kept.tried_against else "")
+        tell(kept.branch,
+             # The record's path before the detail, so a cut line keeps it.
+             f"{repo}: {kept.branch} at {kept.snapshot[:12]} bounced ({kept.reason}){against}; "
+             f"record {path} in the record store: {kept.detail}",
+             f"its bounce ({kept.reason})")
+    return alerts
+
+
+__all__ = ["landing_merge", "merge_base", "report_round"]

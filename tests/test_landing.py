@@ -227,15 +227,20 @@ class LandTest(LandingFixture):
         a = self.candidate("a")
         timeout = GateOutcome(TIMEOUT, "check")
         self.assertEqual(self.land(Scripted(timeout), [a]).bounces, [])
-        second = self.land(Scripted(timeout), [a])
+        gate = Scripted(timeout)
+        second = self.land(gate, [a])
         self.assertEqual([(b.candidate.branch, b.reason) for b in second.bounces],
                          [("a", "gate-timeout")])
+        self.assertEqual((second.bounces[0].tip, second.bounces[0].base), gate.calls[0])
 
     def test_red_alone_bounces(self) -> None:
         a = self.candidate("a")
         red = GateOutcome(RED, "check", lines=("a.txt: bad",))
-        alone = self.land(Scripted(red), [a])
+        gate = Scripted(red)
+        alone = self.land(gate, [a])
         self.assertEqual([(b.candidate.branch, b.reason) for b in alone.bounces], [("a", RED)])
+        # Q5: the bounce names the tree the gate ran on, and the tip under it.
+        self.assertEqual((alone.bounces[0].tip, alone.bounces[0].base), gate.calls[0])
 
     def test_a_queue_error_alerts_and_bounces_no_one(self) -> None:
         a = self.candidate("a")
@@ -284,6 +289,8 @@ class RedBatchTest(LandingFixture):
         self.assertEqual([(b.candidate.branch, b.reason) for b in result.bounces], [("c", RED)])
         self.assertEqual(result.bounces[0].paths, ("src/c.nim",))
         self.assertEqual(len(gate.calls), 2)  # the batch, then one re-gate
+        # Its evidence is the red batch's gate: that tree, on that tip.
+        self.assertEqual((result.bounces[0].tip, result.bounces[0].base), gate.calls[0])
         self.assertEqual(self.names_in(*gate.calls[1]), ["a", "b", "d"])
         self.assertEqual(sorted(b for b, _ in result.landed), ["a", "b", "d"])
 
@@ -297,6 +304,7 @@ class RedBatchTest(LandingFixture):
         self.assertEqual([self.names_in(*call) for call in gate.calls[1:]],
                          [["a"], ["b"], ["c"], ["d"]])
         self.assertEqual([(b.candidate.branch, b.reason) for b in result.bounces], [("b", RED)])
+        self.assertEqual((result.bounces[0].tip, result.bounces[0].base), gate.calls[2])
         self.assertEqual([b for b, _ in result.landed], ["a", "c", "d"])
         # Each lands on the one before: c's gate was built on a's landing.
         self.assertEqual(gate.calls[3][1], gate.calls[1][0])

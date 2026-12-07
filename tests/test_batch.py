@@ -48,7 +48,7 @@ def require_german_git(test: unittest.TestCase) -> None:
         test.skipTest("git prints no German on this host (locale or catalog missing)")
 
 
-class BatchTest(unittest.TestCase):
+class BatchFixture(unittest.TestCase):
     def setUp(self) -> None:
         pin_git_environment()
         self.scratch = Scratch()
@@ -92,7 +92,9 @@ class BatchTest(unittest.TestCase):
     def show(self, commit: str, path: str) -> str:
         return git(self.gate, "show", f"{commit}:{path}")
 
-    # --- tests ---------------------------------------------------------------
+
+
+class BatchTest(BatchFixture):
 
     def test_no_candidates_leaves_the_tip(self) -> None:
         batch = self.build([])
@@ -294,6 +296,145 @@ class BatchTest(unittest.TestCase):
         self.assertEqual([m.branch for m in batch.merged], ["ren"])
         self.assertEqual([o.reason for o in batch.left_out], ["conflict"])
         self.assertTrue(set(batch.left_out[0].paths) & {"moved.txt", "renamed.txt"})
+        # Q5: no file holds markers for this kind, so git's own line says it.
+        report = "\n".join(batch.left_out[0].hunks)
+        self.assertIn("CONFLICT (rename/delete)", report)
+
+
+class ConflictReportTest(BatchFixture):
+    """Q5: a conflict's bounce carries its hunks, its merge base and the tip."""
+
+    def conflicting(self, landing: dict[str, str], candidate: dict[str, str]) -> tuple[str, str]:
+        """A landing tip and a candidate that both change ``base``'s files."""
+        start = self.base
+        git(self.seed, "switch", "--quiet", "main")
+        for path, text in landing.items():
+            (self.seed / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.seed / path).write_text(text)
+            git(self.seed, "add", path)
+        git(self.seed, "commit", "--quiet", "-m", "landing side")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        self.base = git(self.seed, "rev-parse", "main")
+        git(self.gate, "fetch", "--quiet", "origin")
+        return start, self.branch("bad", candidate, start=start)
+
+    def test_a_content_conflict_carries_its_hunks_base_and_tip(self) -> None:
+        lines = [f"line {n}\n" for n in range(1, 21)]
+        git(self.seed, "switch", "--quiet", "main")
+        (self.seed / "f.txt").write_text("".join(lines))
+        git(self.seed, "add", "f.txt")
+        git(self.seed, "commit", "--quiet", "-m", "f")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        self.base = git(self.seed, "rev-parse", "main")
+        ours = "".join(lines[:9] + ["landing ten\n"] + lines[10:])
+        theirs = "".join(lines[:9] + ["candidate ten\n"] + lines[10:])
+        start, bad = self.conflicting({"f.txt": ours}, {"f.txt": theirs})
+        batch = self.build([self.candidate("bad", bad)])
+        out = batch.left_out[0]
+        self.assertEqual(out.tip, self.base)
+        self.assertEqual(out.merge_base, start)
+        report = "\n".join(out.hunks)
+        self.assertIn("CONFLICT (content): Merge conflict in f.txt", report)
+        self.assertIn("f.txt, line 10", report)
+        for part in ("landing ten", "candidate ten", "=======", self.base, bad):
+            self.assertIn(part, report)
+        # The hunk, not the whole file.
+        self.assertNotIn("line 1\n", report + "\n")
+        self.assertNotIn("line 20", report)
+
+    def test_binary_and_modify_delete_conflicts_are_named(self) -> None:
+        git(self.seed, "switch", "--quiet", "main")
+        (self.seed / "blob.bin").write_bytes(b"\0base")
+        (self.seed / "gone.txt").write_text("k\n")
+        git(self.seed, "add", "blob.bin", "gone.txt")
+        git(self.seed, "commit", "--quiet", "-m", "files")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        start = git(self.seed, "rev-parse", "main")
+        (self.seed / "blob.bin").write_bytes(b"\0landing")
+        git(self.seed, "rm", "--quiet", "gone.txt")
+        git(self.seed, "commit", "--quiet", "-am", "landing side")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        self.base = git(self.seed, "rev-parse", "main")
+        git(self.seed, "switch", "--quiet", "-C", "bad", start)
+        (self.seed / "blob.bin").write_bytes(b"\0candidate")
+        (self.seed / "gone.txt").write_text("changed\n")
+        git(self.seed, "commit", "--quiet", "-am", "candidate side")
+        git(self.seed, "push", "--quiet", "--force", "origin", "bad")
+        bad = git(self.seed, "rev-parse", "HEAD")
+        git(self.gate, "fetch", "--quiet", "origin")
+        out = self.build([self.candidate("bad", bad)]).left_out[0]
+        report = "\n".join(out.hunks)
+        self.assertIn("Cannot merge binary files: blob.bin", report)
+        self.assertIn("CONFLICT (modify/delete)", report)
+        self.assertNotIn("\0", report)
+
+    def test_the_hunks_are_capped(self) -> None:
+        from landing_queue import batch as batch_module
+        many = "".join(f"landing {n}\n" for n in range(500))
+        other = "".join(f"candidate {n}\n" for n in range(500))
+        git(self.seed, "switch", "--quiet", "main")
+        (self.seed / "big.txt").write_text("start\n")
+        git(self.seed, "add", "big.txt")
+        git(self.seed, "commit", "--quiet", "-m", "big")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        self.base = git(self.seed, "rev-parse", "main")
+        _, bad = self.conflicting({"big.txt": many}, {"big.txt": other})
+        out = self.build([self.candidate("bad", bad)]).left_out[0]
+        self.assertLessEqual(len(out.hunks), batch_module.HUNK_LINES + 1)
+        self.assertLessEqual(sum(len(line) + 1 for line in out.hunks), batch_module.HUNK_BYTES + 200)
+        self.assertRegex(out.hunks[-1], r"more lines? not shown")
+        with mock.patch.object(batch_module, "HUNK_BYTES", 300):
+            small = self.build([self.candidate("bad", bad)]).left_out[0]
+        self.assertLessEqual(sum(len(line) + 1 for line in small.hunks[:-1]), 300)
+        self.assertRegex(small.hunks[-1], r"not shown")
+
+    def test_files_past_the_cap_are_not_read(self) -> None:
+        from landing_queue import batch as batch_module
+        names = [f"f{n:02}.txt" for n in range(30)]
+        git(self.seed, "switch", "--quiet", "main")
+        for name in names:
+            (self.seed / name).write_text("start\n")
+        git(self.seed, "add", *names)
+        git(self.seed, "commit", "--quiet", "-m", "files")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        self.base = git(self.seed, "rev-parse", "main")
+        _, bad = self.conflicting({n: "landing\n" for n in names},
+                                  {n: "candidate\n" for n in names})
+        reads = []
+        real = batch_module._file_hunks
+
+        def counting(checkout, tree, path):
+            reads.append(path)
+            return real(checkout, tree, path)
+
+        with mock.patch.object(batch_module, "HUNK_LINES", 20), \
+                mock.patch.object(batch_module, "_file_hunks", counting):
+            out = self.build([self.candidate("bad", bad)]).left_out[0]
+        self.assertEqual(len(out.paths), 30)
+        self.assertLess(len(reads), 10)
+        self.assertLessEqual(len(out.hunks), 20)
+        self.assertRegex(out.hunks[-1], r"not shown")
+
+    def test_no_shared_history_has_no_merge_base(self) -> None:
+        git(self.seed, "switch", "--quiet", "--orphan", "alien")
+        git(self.seed, "rm", "-rf", "--quiet", "--ignore-unmatch", ".")
+        (self.seed / "x.txt").write_text("x\n")
+        git(self.seed, "add", "x.txt")
+        git(self.seed, "commit", "--quiet", "-m", "alien")
+        git(self.seed, "push", "--quiet", "origin", "alien")
+        alien = git(self.seed, "rev-parse", "HEAD")
+        git(self.gate, "fetch", "--quiet", "origin")
+        out = self.build([self.candidate("alien", alien)]).left_out[0]
+        self.assertEqual((out.tip, out.merge_base, out.hunks), (self.base, None, ()))
+
+    def test_an_earlier_candidate_s_merge_is_the_tip_it_was_tried_against(self) -> None:
+        a = self.branch("a", {"x.txt": "from a\n"})
+        b = self.branch("b", {"x.txt": "from b\n"})
+        batch = self.build([self.candidate("a", a), self.candidate("b", b, 1)])
+        out = batch.left_out[0]
+        self.assertEqual(out.tip, batch.merged[0].merge)
+        self.assertEqual(out.merge_base, self.base)
+        self.assertIn("from b", "\n".join(out.hunks))
 
 
 class SubmoduleTest(BatchTest):

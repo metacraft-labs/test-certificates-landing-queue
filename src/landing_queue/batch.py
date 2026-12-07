@@ -60,7 +60,7 @@ import fcntl
 import hashlib
 import re
 import time
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -114,6 +114,14 @@ class LeftOut:
         reason: ``conflict`` or ``unpublished-submodule``.
         paths: The conflicting paths, or the submodule paths at fault.
         detail: A sentence for the bounce.
+        tip: The tip it was merged onto: the landing tip, or the merge of
+            the batch's previous candidate.
+        merge_base: For a conflict, the merge base of ``tip`` and the
+            snapshot; ``None`` when they share no history.
+        hunks: For a conflict, git's ``CONFLICT`` lines and each conflict
+            hunk of the merged files, capped at :data:`HUNK_LINES` lines
+            and :data:`HUNK_BYTES` bytes (Q5): the session reads them in
+            the bounce record, with no access to the gate host.
     """
 
     branch: str
@@ -121,6 +129,9 @@ class LeftOut:
     reason: str
     paths: tuple[str, ...]
     detail: str
+    tip: str = ""
+    merge_base: str | None = None
+    hunks: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -314,23 +325,27 @@ def _merge_one(
     branch, snapshot = candidate.branch, candidate.snapshot
     if _is_ancestor(checkout, snapshot, tip):
         return None
-    if not _have_common_history(checkout, tip, snapshot):
+    base = _merge_base(checkout, tip, snapshot)
+    if base is None:
         return LeftOut(
             branch, snapshot, "conflict", (),
-            f"{branch} at {snapshot[:12]} shares no history with {tip[:12]}",
+            f"{branch} at {snapshot[:12]} shares no history with {tip[:12]}", tip=tip,
         )
-    tree, conflicts = _merge_tree(checkout, tip, snapshot)
-    if tree is None:
+    merged = _merge_tree(checkout, tip, snapshot)
+    if merged.conflicts:
         return LeftOut(
-            branch, snapshot, "conflict", conflicts,
+            branch, snapshot, "conflict", merged.conflicts,
             f"{branch} at {snapshot[:12]} does not merge cleanly onto {tip[:12]}: "
-            f"{', '.join(conflicts)}",
+            f"{', '.join(merged.conflicts)}",
+            tip=tip, merge_base=base, hunks=_conflict_report(checkout, merged),
         )
+    tree = merged.tree
     verdict = publication.check(tip, tree)
     if verdict is not None:
         kind, paths, detail = verdict
         if kind == "unpublished":
-            return LeftOut(branch, snapshot, "unpublished-submodule", paths, detail)
+            return LeftOut(branch, snapshot, "unpublished-submodule", paths, detail, tip=tip,
+                           merge_base=base)
         return Postponed(branch, snapshot, detail, kind)
     message = (
         f"Merge branch '{branch}' into {landing_branch}\n\n"
@@ -368,12 +383,19 @@ def _is_ancestor(checkout: Path, ancestor: str, descendant: str) -> bool:
     return done.returncode == 0
 
 
-def _have_common_history(checkout: Path, one: str, other: str) -> bool:
+def _merge_base(checkout: Path, one: str, other: str) -> str | None:
+    """The best common ancestor of two commits (one of them, when there
+    are several), or ``None`` when they share no history."""
     # merge-base exits 1, with no output, when the two share no commit.
     done = gitcmd.run(checkout, "merge-base", one, other, timeout=STEP_TIMEOUT)
     if done.returncode not in (0, 1):
         raise gitcmd.GitError(f"git merge-base failed: {gitcmd.text(done.stderr)}")
-    return done.returncode == 0
+    base = gitcmd.text(done.stdout)
+    if done.returncode == 1 or not base:
+        return None
+    if not _OBJECT_ID.fullmatch(base):
+        raise gitcmd.GitError(f"git merge-base printed {base!r}")
+    return base
 
 
 def _display(raw: bytes) -> str:
@@ -381,19 +403,38 @@ def _display(raw: bytes) -> str:
     return raw.decode("utf-8", errors="backslashreplace")
 
 
-def _merge_tree(checkout: Path, ours: str, theirs: str) -> tuple[str | None, tuple[str, ...]]:
-    """The merged tree, or ``None`` and the conflicting paths.
+@dataclass(frozen=True)
+class _MergeTree:
+    """What ``git merge-tree --write-tree`` said about one merge.
+
+    Attributes:
+        tree: The merged tree; for a conflicted merge, the tree with
+            conflict markers in the files git could merge line by line.
+        conflicts: The conflicted paths; empty for a clean merge.
+        messages: git's ``CONFLICT`` messages, one line each.
+    """
+
+    tree: str
+    conflicts: tuple[str, ...] = ()
+    messages: tuple[str, ...] = ()
+
+
+def _merge_tree(checkout: Path, ours: str, theirs: str) -> _MergeTree:
+    """Merge ``theirs`` onto ``ours`` in the object store.
 
     ``git merge-tree --write-tree`` exits 0 for a clean merge and 1 for a
-    conflicted one; with ``-z --name-only --no-messages`` its output is the
-    tree id, then each conflicted path, NUL-terminated.
+    conflicted one. With ``-z --name-only`` its output is NUL-separated:
+    the tree id; each conflicted path; an empty field; then each message
+    as ``<count>``, that many paths, a stable type, and the text. See
+    git-merge-tree(1), "OUTPUT". Only the types git prints for conflicts
+    (``CONFLICT (...)``) are kept: they are stable, untranslated tags.
 
     Raises:
         gitcmd.GitError: merge-tree failed, timed out, or printed no tree.
     """
     done = gitcmd.run(
         checkout, f"--attr-source={ours}", "merge-tree", "--write-tree", "-z", "--name-only",
-        "--no-messages", "--end-of-options", ours, theirs,
+        "--end-of-options", ours, theirs,
         timeout=STEP_TIMEOUT,
     )
     fields = done.stdout.split(b"\0")
@@ -401,10 +442,130 @@ def _merge_tree(checkout: Path, ours: str, theirs: str) -> tuple[str | None, tup
         raise gitcmd.GitError(
             f"git merge-tree {ours[:12]} {theirs[:12]} failed: {gitcmd.text(done.stderr)}"
         )
+    tree = fields[0].decode("ascii")
     if done.returncode == 0:
-        return fields[0].decode("ascii"), ()
-    paths = tuple(dict.fromkeys(_display(field) for field in fields[1:] if field))
-    return None, paths or ("(no path named)",)
+        return _MergeTree(tree)
+    # A path is never empty, so the first empty field ends the paths.
+    rest = fields[1:]
+    end = rest.index(b"") if b"" in rest else len(rest)
+    paths = tuple(dict.fromkeys(_display(field) for field in rest[:end]))
+    messages = []
+    index = end + 1
+    while index < len(rest) and rest[index].isdigit():
+        kind_at = index + 1 + int(rest[index])
+        if kind_at + 1 >= len(rest):
+            break  # cut short: keep what was read
+        kind, text = _display(rest[kind_at]), _display(rest[kind_at + 1])
+        if kind.startswith("CONFLICT"):
+            messages.append(" ".join(text.split()))
+        index = kind_at + 2
+    return _MergeTree(tree, paths or ("(no path named)",), tuple(dict.fromkeys(messages)))
+
+
+#: The cap on a conflict report (Q5), in lines and in bytes (UTF-8).
+HUNK_LINES = 200
+HUNK_BYTES = 16 * 1024
+
+#: A conflicted file larger than this is named, not read for hunks.
+_HUNK_FILE_LIMIT = 1024 * 1024
+
+# Conflict markers: seven or more of the character (gitattributes(5),
+# conflict-marker-size), then a space and a label, or the end of line.
+_MARKER_START = re.compile(r"<{7,}(?: |$)")
+_MARKER_END = re.compile(r">{7,}(?: |$)")
+
+
+def _conflict_report(checkout: Path, merged: _MergeTree) -> tuple[str, ...]:
+    """git's conflict messages, then each conflict hunk in the merged tree.
+
+    A file git could merge line by line holds its conflicts between
+    markers in the conflicted tree; each such region becomes a hunk, under
+    a heading with the file and line. A binary file, a modify/delete or a
+    rename conflict has no markers, and its message says what happened.
+    The report is capped (:data:`HUNK_LINES`, :data:`HUNK_BYTES`), with a
+    last line saying how much was left out.
+    """
+    lines: list[str] = list(merged.messages)
+    size = sum(len(line.encode("utf-8")) + 1 for line in lines)
+    for index, path in enumerate(merged.conflicts):
+        if len(lines) > HUNK_LINES or size > HUNK_BYTES:
+            # Past the cap already: the files left are named in the
+            # messages and the paths, and reading them would show nothing.
+            lines.append(f"--- {len(merged.conflicts) - index} more conflicted files not read")
+            break
+        hunks = _file_hunks(checkout, merged.tree, path)
+        lines += hunks
+        size += sum(len(line.encode("utf-8")) + 1 for line in hunks)
+    return cap_lines(lines, HUNK_LINES, HUNK_BYTES)
+
+
+def _file_hunks(checkout: Path, tree: str, path: str) -> list[str]:
+    spec = f"{tree}:{path}"
+    try:
+        kind = gitcmd.run(checkout, "cat-file", "-t", spec,
+                          timeout=STEP_TIMEOUT)
+        if kind.returncode != 0 or gitcmd.text(kind.stdout) != "blob":
+            return []
+        size = gitcmd.run(checkout, "cat-file", "-s", spec,
+                          timeout=STEP_TIMEOUT)
+        if size.returncode != 0:
+            return []
+        if int(gitcmd.text(size.stdout) or "0") > _HUNK_FILE_LIMIT:
+            return [f"--- {path}: too large to show its hunks"]
+        blob = gitcmd.run(checkout, "cat-file", "blob", spec,
+                          timeout=STEP_TIMEOUT)
+    except (gitcmd.GitError, ValueError):
+        return []
+    if blob.returncode != 0 or b"\0" in blob.stdout:
+        return []
+    out: list[str] = []
+    hunk: list[str] | None = None
+    for number, line in enumerate(blob.stdout.decode("utf-8", errors="backslashreplace")
+                                  .splitlines(), start=1):
+        if hunk is None and _MARKER_START.match(line):
+            hunk = [f"--- {path}, line {number}", line]
+        elif hunk is not None:
+            hunk.append(line)
+            if _MARKER_END.match(line):
+                out += hunk
+                hunk = None
+    if hunk is not None:
+        out += hunk  # an unterminated region: show what there is
+    return out
+
+
+def cap_lines(lines: Sequence[str], max_lines: int, max_bytes: int) -> tuple[str, ...]:
+    """``lines``, or when they exceed ``max_lines`` lines or ``max_bytes``
+    bytes (UTF-8, a newline after each), as many as fit with one last
+    line saying how many were left out.
+
+    The result always fits both limits, so capping it again changes
+    nothing. A single line longer than the byte budget is cut to it, so
+    even a minified file's first line cannot take a record over its cap.
+    """
+    sizes = [len(line.encode("utf-8")) + 1 for line in lines]
+    if len(lines) <= max_lines and sum(sizes) <= max_bytes:
+        return tuple(lines)
+    # Room for the closing line.
+    max_lines, max_bytes = max_lines - 1, max_bytes - _CAP_NOTE_BYTES
+    kept: list[str] = []
+    used = 0
+    for line, size in zip(lines, sizes):
+        if len(kept) >= max_lines:
+            break
+        if used + size > max_bytes:
+            if not kept and max_bytes > 1:
+                kept.append(line.encode("utf-8")[: max_bytes - 1].decode("utf-8", "ignore"))
+            break
+        kept.append(line)
+        used += size
+    left = len(lines) - len(kept)
+    kept.append(f"... {left} more line{'s' if left != 1 else ''} not shown")
+    return tuple(kept)
+
+
+# The most the closing line of a capped text takes, newline included.
+_CAP_NOTE_BYTES = 48
 
 
 def resolve_submodule_url(superproject_url: str, url: str) -> str:
