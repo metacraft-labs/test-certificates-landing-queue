@@ -52,7 +52,8 @@ class RegistryTest(unittest.TestCase):
         self.assertEqual(entry_path("proj", "feat/x"), "landing/proj/branches/feat/x.toml")
 
     def test_a_session_must_be_one_printable_word(self) -> None:
-        for session in ("host:w\x00", "host: w", "-oProxyCommand=x:y", "h:w\n"):
+        for session in ("host:w\x00", "host: w", "-oProxyCommand=x:y", "h:w\n", "h:w\x9b",
+                        "h:\u202ew"):
             with self.subTest(session=session), self.assertRaises(RegistryError):
                 register(self.store, "proj", "b", session=session, registered_by="m", now=NOW)
         register(self.store, "proj", "b", session="bare-1:lq3@agent-upgrades@m4:mgr",

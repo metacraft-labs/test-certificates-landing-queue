@@ -66,6 +66,20 @@ class CliTest(unittest.TestCase):
                 self.assertIn("--manager must be <host>:<window>", out)
                 self.assertIsNone(entry(self.store(), "proj", "feat"))
 
+    def test_a_session_that_would_be_read_back_differently_is_refused(self) -> None:
+        # Without --manager, "h:a@b:c" would read as window "a" of h with
+        # the manager b:c.
+        code, out = self.run_cli(
+            "register", "--store", str(self.records), "--repo", "proj", "--branch", "feat",
+            "--session", "h:a@b:c")
+        self.assertNotEqual(code, 0)
+        self.assertIn("would be read back as", out)
+        self.assertIsNone(entry(self.store(), "proj", "feat"))
+        code, out = self.run_cli(
+            "register", "--store", str(self.records), "--repo", "proj", "--branch", "feat",
+            "--session", "bare-1:lq3@agent-upgrades", "--manager", "m4:mgr")
+        self.assertEqual(code, 0, out)
+
     def test_close_of_a_branch_the_remote_lacks(self) -> None:
         self.run_cli(
             "register", "--store", str(self.records), "--repo", "proj", "--branch", "gone",

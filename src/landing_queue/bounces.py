@@ -54,7 +54,7 @@ from typing import Any
 from landing_queue.attribution import read_log
 from landing_queue.batch import LeftOut, cap_lines
 from landing_queue.collect import Ineligible
-from landing_queue.gate import GateOutcome
+from landing_queue.gate import NO_VERDICT, GateOutcome
 from landing_queue.landing import Bounce
 from landing_queue.notices import escape_unsafe, one_line
 from landing_queue.refnames import is_branch_name, is_commit_id, is_repo_name
@@ -223,8 +223,20 @@ def from_gate(
         diagnostics=diagnostic_lines(read_log(outcome.log, outcome.lines), diagnostics),
         output=outcome.lines, remote_output=outcome.remote_lines, hook=outcome.hook,
         log=outcome.log, gate_host=gate_host,
-        instruction=instruction(bounce.reason, landing_branch),
+        instruction=(_NO_VERDICT_INSTRUCTION if outcome.kind == NO_VERDICT
+                     else instruction(bounce.reason, landing_branch)),
     ))
+
+
+# A snapshot struck out after its gate gave no verdict twice, with another
+# landing in between, is bounced as "red" (policy "Never Stuck"), but no
+# check failed: the record says so, rather than "fix it".
+_NO_VERDICT_INSTRUCTION = (
+    "the gate gave no verdict on this snapshot twice, with another landing in between: it "
+    "was killed, ran out of memory or failed outside the checks; make sure the change does "
+    "not exhaust memory or hang the checks, then push again, and ask the queue's owner if "
+    "the cause is the gate host"
+)
 
 
 def diagnostic_lines(log: str, patterns: Sequence[str]) -> tuple[str, ...]:

@@ -52,7 +52,7 @@ from pathlib import Path
 
 from landing_queue import gitcmd
 from landing_queue.attribution import diagnostic_paths, find_culprit, read_log
-from landing_queue.batch import Batch, LeftOut, Merged, Postponed, build_batch
+from landing_queue.batch import Batch, LeftOut, Merged, Postponed, build_batch, conflict_against
 from landing_queue.collect import Candidate
 from landing_queue.gate import (
     LANDED, LOST_RACE, NO_VERDICT, QUEUE_ERROR, RED, TIMEOUT, GateOutcome, Strikes,
@@ -165,8 +165,13 @@ class LandingResult:
         again.
 
         A candidate left out for a conflict only with other candidates is
-        bounced only if their merge landed: then it conflicts with the
-        landing branch. Otherwise it is deferred, not bounced."""
+        judged against what landed: merged onto the last landed tip, a
+        conflict bounces it, with that tip and the hunks against it, which
+        is what its author merges; a clean merge, a git failure, or no
+        landing at all defers it, not bounced. Deciding by whether the
+        batch's own merge commit landed would depend on whether git rebuilt
+        it identically (only within the same second, land-queue3's
+        review)."""
 
         def contained(snapshot: str) -> bool:
             if self.landed_tip is None:
@@ -177,9 +182,23 @@ class LandingResult:
             except gitcmd.GitError:
                 return False
 
-        unresolved = [i for i in self.left_out if i.with_candidates and not contained(i.tip)]
-        self.left_out = [i for i in self.left_out if i not in unresolved]
-        self.deferred += unresolved
+        judged: list[LeftOut] = []
+        for item in self.left_out:
+            if not item.with_candidates:
+                judged.append(item)
+                continue
+            conflict = None
+            if self.landed_tip is not None:
+                try:
+                    conflict = conflict_against(checkout, self.landed_tip, item.branch,
+                                                item.snapshot)
+                except gitcmd.GitError:
+                    conflict = None
+            if conflict is None:
+                self.deferred.append(item)
+            else:
+                judged.append(conflict)
+        self.left_out = judged
         if self.landed_tip is None:
             return
 

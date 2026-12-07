@@ -34,8 +34,9 @@ just the part after the last ``@``. A host is a host name (letters,
 digits, ``.`` and ``-``, not starting with ``-``), and a window does not
 start with ``-``. ``{host}`` and ``{window}`` are empty for a handle that
 is not ``<host>:<window>``, and the queue sends nothing to an address
-that starts with ``-`` or holds a space or a control character, so no
-address can pass as an option to the notifier.
+that starts with ``-`` or holds a space, a control character or a
+bidirectional control, so no address can pass as an option to the
+notifier or disguise itself in a terminal.
 
 **When delivery fails**, the notice goes to the manager, prefixed with
 whom it was for (policy "Bounces Go to the Author"; the manager can pass
@@ -185,7 +186,7 @@ def _deliver(settings: NotifySettings, address: Address, message: str) -> str | 
     itself is waited for: a child it leaves running cannot hold the
     notice up by keeping a pipe open.
     """
-    if not _SENDABLE.fullmatch(address.to):
+    if not _SENDABLE.fullmatch(address.to) or escape_unsafe(address.to) != address.to:
         return f"{address.to!r} is not an address the queue sends to"
     argv = _argv(settings.command, address, message)
     with tempfile.TemporaryFile() as output:

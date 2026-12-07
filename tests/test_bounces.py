@@ -215,6 +215,15 @@ class RecordTest(StoreFixture):
         self.assertEqual(stored, written)
         self.assertIn("\\udce9", stored.output[0])
 
+    def test_a_no_verdict_strike_out_does_not_say_a_check_failed(self) -> None:
+        from landing_queue.gate import NO_VERDICT
+        outcome = GateOutcome(NO_VERDICT, "killed", "the step was killed")
+        bounce = Bounce(Merged("b", A, D), RED, outcome, tip=D, base=B)
+        record = from_gate("proj", bounce, landing_branch="agents", session="", now=NOW)
+        self.assertEqual(record.reason, "red")
+        self.assertIn("no verdict", record.instruction)
+        self.assertNotIn("fix it", record.instruction)
+
     def test_from_gate_without_a_readable_log(self) -> None:
         outcome = GateOutcome(RED, "check", "red", lines=("src/a.nim(1, 1) Error: x",),
                               log=str(self.root / "missing.log"))
@@ -280,7 +289,7 @@ class SendTest(StoreFixture):
         self.assertIn("no session", nobody.errors[0])
 
     def test_an_address_that_looks_like_an_option_is_not_sent_to(self) -> None:
-        for session in ("-oProxyCommand=x", "h:w\x00", "a b"):
+        for session in ("-oProxyCommand=x", "h:w\x00", "a b", "h:\u202ew", "h:w\x9b"):
             with self.subTest(session=session):
                 delivery = send(self.notifier(), session, "x")
                 self.assertIsNone(delivery.delivered_to)
@@ -403,10 +412,12 @@ class ReportTest(StoreFixture):
         # "stray" is on main but its registry entry is gone.
         self.store.update("landing/proj/branches/stray.toml", lambda old: None, "drop")
         result = LandingResult(landed=[("stray", stray), ("a", a)], landed_tip=merges[-1])
-        alerts = self.report(result)
+        alerts = self.report(result, notify=self.notifier())
         self.assertEqual(len(alerts), 1)
         self.assertIn("cannot record the landing of stray", alerts[0])
         self.assertEqual(entry(self.store, "proj", "a").last_landed, (a, merges[0]))
+        # No notice announces a landing the registry does not hold.
+        self.assertEqual([d[0] for d in self.deliveries()], ["host:a"])
 
     def test_notices_past_the_budget_are_not_sent(self) -> None:
         a, b = self.branch("a"), self.branch("b")

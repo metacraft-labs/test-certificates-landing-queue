@@ -38,6 +38,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
 
+from landing_queue.notices import escape_unsafe
 from landing_queue.refnames import is_branch_name, is_commit_id, is_repo_name
 from landing_queue.store import RecordStore
 from landing_queue.tomltext import toml_key, toml_string, toml_value, utc_timestamp
@@ -103,8 +104,8 @@ def register(
             raise RegistryError(f"{name} must not be empty")
     # The session is an address notices are sent to: one word, nothing a
     # notifier could take for an option or a control sequence.
-    if session.startswith("-") or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F
-                                      for c in session):
+    if (session.startswith("-") or any(c.isspace() for c in session)
+            or escape_unsafe(session) != session):
         raise RegistryError(f"session {session!r} must be one word of printable characters, "
                             "not starting with '-'")
 

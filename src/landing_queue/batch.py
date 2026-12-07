@@ -125,9 +125,9 @@ class LeftOut:
             the bounce record, with no access to the gate host.
         with_candidates: For a conflict only with the batch's earlier
             candidates (onto the landing tip alone it merges cleanly), their
-            branches. Such a candidate is bounced only if their merge
-            (``tip``) lands; otherwise it is deferred to the next round,
-            since what it conflicted with never reached the landing branch.
+            branches. What landed decides whether it is bounced
+            (:meth:`landing.LandingResult.settle`): what it conflicted with
+            may never reach the landing branch.
     """
 
     branch: str
@@ -310,22 +310,36 @@ def _conflict_with(
     When it conflicts with the landing tip alone too, that is the conflict
     its author must resolve, reported against the landing tip. When it
     merges cleanly onto the landing tip, it conflicts only with candidates
-    that have not landed: it is marked with them, and bounced only if
-    their merge lands (:meth:`landing.LandingResult.settle`).
+    that have not landed: it is marked with them, and the round's end
+    judges it against what landed (:meth:`landing.LandingResult.settle`).
 
     Raises:
         gitcmd.GitError: a git step failed or timed out.
     """
-    alone = _merge_tree(checkout, base, conflict.snapshot)
-    if alone.conflicts:
-        return LeftOut(
-            conflict.branch, conflict.snapshot, "conflict", alone.conflicts,
-            f"{conflict.branch} at {conflict.snapshot[:12]} does not merge cleanly onto "
-            f"{base[:12]}: {', '.join(alone.conflicts)}",
-            tip=base, merge_base=_merge_base(checkout, base, conflict.snapshot),
-            hunks=_conflict_report(checkout, alone),
-        )
+    against_tip = conflict_against(checkout, base, conflict.branch, conflict.snapshot)
+    if against_tip is not None:
+        return against_tip
     return replace(conflict, with_candidates=tuple(m.branch for m in merged))
+
+
+def conflict_against(checkout: Path, tip: str, branch: str, snapshot: str) -> LeftOut | None:
+    """The conflict of ``snapshot`` merged onto ``tip``, as a left-out
+    candidate with its paths, merge base and hunks, or ``None`` when it
+    merges cleanly.
+
+    Raises:
+        gitcmd.GitError: a git step failed or timed out.
+    """
+    merged = _merge_tree(checkout, tip, snapshot)
+    if not merged.conflicts:
+        return None
+    return LeftOut(
+        branch, snapshot, "conflict", merged.conflicts,
+        f"{branch} at {snapshot[:12]} does not merge cleanly onto {tip[:12]}: "
+        f"{', '.join(merged.conflicts)}",
+        tip=tip, merge_base=_merge_base(checkout, tip, snapshot),
+        hunks=_conflict_report(checkout, merged),
+    )
 
 
 def _classify_contained(

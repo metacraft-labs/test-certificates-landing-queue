@@ -443,6 +443,19 @@ class ConflictReportTest(BatchFixture):
         self.assertIn("--- caf\\xe9.txt, line 1", report)
         self.assertIn("candidate", report)
 
+    def test_an_unterminated_conflict_region_is_shown_as_it_is(self) -> None:
+        from landing_queue import batch as batch_module
+        text = "before\n<<<<<<< ours\nmine\n=======\ntheirs\n"
+        blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=self.gate,
+                              input=text.encode(), capture_output=True, check=True)
+        tree = subprocess.run(["git", "mktree"], cwd=self.gate, capture_output=True, check=True,
+                              input=f"100644 blob {blob.stdout.decode().strip()}\tf.txt\n"
+                              .encode())
+        hunks = batch_module._file_hunks(self.gate, tree.stdout.decode().strip(), "f.txt",
+                                         "f.txt")
+        self.assertEqual(hunks, ["--- f.txt, line 2", "<<<<<<< ours", "mine", "=======",
+                                 "theirs"])
+
     def test_no_shared_history_has_no_merge_base(self) -> None:
         git(self.seed, "switch", "--quiet", "--orphan", "alien")
         git(self.seed, "rm", "-rf", "--quiet", "--ignore-unmatch", ".")

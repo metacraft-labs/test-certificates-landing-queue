@@ -161,7 +161,7 @@ def report_round(
             continue
         try:
             record_landing(store, repo, branch, snapshot, merge, now)
-        except (RegistryError, StoreError) as error:
+        except (RegistryError, StoreError, ValueError) as error:
             alerts.append(f"cannot record the landing of {branch} at {snapshot[:12]}: {error}")
             continue
         tell(branch, f"{repo}: {branch} at {snapshot[:12]} landed on {landing_branch} as "
