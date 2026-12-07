@@ -13,7 +13,9 @@ together for one round:
   another kind of no-verdict outcome with one candidate at a time; a
   single candidate's no-verdict gate goes to :class:`gate.Strikes`, which
   alerts first and bounces only on a second one with a landing in
-  between.
+  between. One by one, candidates that already got no verdict go last,
+  and after one does the next takes its turn (at most ``batch_max`` in a
+  round), so one candidate cannot keep the others from landing.
 * **Two timeouts of one snapshot gated alone bounce it** as
   ``gate-timeout``.
 * **A queue error alerts and bounces no one.**
@@ -137,6 +139,17 @@ def land(
     candidates = list(candidates)
     limit = batch_max
     result = LandingResult()
+    # One by one, a candidate that already got no verdict alone, or got
+    # none this round, goes behind the others: otherwise it would be gated
+    # first every round, nothing could land in between, and the strike
+    # rule would never let it bounce.
+    tried: set[str] = set()
+
+    def singles_order() -> list[Candidate]:
+        def key(c: Candidate) -> tuple[bool, bool]:
+            return (c.snapshot in tried, c.snapshot in strikes.no_verdict)
+        return sorted((c for c in candidates), key=key)
+
     while True:
         base = fetch_landing_tip(checkout, remote, landing_branch)
         batch = build_batch(
@@ -144,6 +157,10 @@ def land(
             remote=remote, submodule_hosts=submodule_hosts, allow_file_urls=allow_file_urls,
             deadline=deadline,
         )
+        if batch.merged and batch.merged[0].snapshot in tried:
+            # Every candidate still mergeable has had its turn this round;
+            # the result keeps the last batch that was gated.
+            return result
         result.batch = batch
         if not batch.merged:
             return result
@@ -168,18 +185,28 @@ def land(
             # Memory pressure grows with the batch, so a kill halves it;
             # anything else may be one candidate's doing, so go one by one.
             limit = max(1, len(merged) // 2) if outcome.detail == "killed" else 1
+            if limit == 1:
+                candidates = singles_order()
             continue
         if outcome.kind == NO_VERDICT:
             single = merged[0]
             if strikes.strike(single.snapshot):
                 result.bounces.append(Bounce(single, RED, outcome))
-            else:
-                result.alerts.append(
-                    f"no verdict for {single.branch} at {single.snapshot[:12]} "
-                    f"({outcome.detail}): {outcome.message}; it waits, and is bounced if "
-                    "this happens again after another landing"
-                )
-            return result
+                return result
+            result.alerts.append(
+                f"no verdict for {single.branch} at {single.snapshot[:12]} "
+                f"({outcome.detail}): {outcome.message}; it waits, and is bounced if "
+                "this happens again after another landing"
+            )
+            tried.add(single.snapshot)
+            if len(tried) >= batch_max:
+                # A round gates at most batch_max candidates alone: as many
+                # gates as landing a batch in order costs.
+                return result
+            # Give the others their turn, one by one.
+            limit = 1
+            candidates = singles_order()
+            continue
         if outcome.kind == TIMEOUT:
             # Only a gate of one candidate says the candidate is slow; a
             # batch's timeout goes to attribution, as a red one does.

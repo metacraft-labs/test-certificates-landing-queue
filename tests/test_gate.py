@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import textwrap
 import time
@@ -153,6 +154,21 @@ class GateFixture(unittest.TestCase):
         tip = git(self.gate_dir, "commit-tree", tree, "-p", base, "-p", side, "-m", "merge")
         git(self.gate_dir, "checkout", "--quiet", "--detach", base)
         return tip, base
+
+    def wrapped_check(self, prelude: str) -> None:
+        wrapper = self.root / "wrapped.py"
+        wrapper.write_text(
+            "import runpy, subprocess, sys\n" + prelude
+            + f"sys.argv = [{str(self.check)!r}, {str(self.control)!r}]\n"
+            + f"runpy.run_path({str(self.check)!r}, run_name='__main__')\n"
+        )
+        (self.seed / ".landing-queue.toml").write_text(
+            'landing_branch = "main"\n[gate]\ncertificate = "check-set"\n'
+            "red_patterns = ['^(?P<hook>[a-z-]+)\\.{3,}Failed']\nstep = "
+            + json.dumps([sys.executable, str(wrapper)]) + "\n"
+        )
+        git(self.seed, "commit", "--quiet", "-am", "wrapped check")
+        git(self.seed, "push", "--quiet", "origin", "main")
 
     def request(self, tip: str, base: str, **more) -> StepRequest:
         more.setdefault("url", str(self.origin))
@@ -333,21 +349,6 @@ class StepTest(GateFixture):
 class CheckSideEffectTest(GateFixture):
     """What a check does to the gate checkout does not outlive it."""
 
-    def wrapped_check(self, prelude: str) -> None:
-        wrapper = self.root / "wrapped.py"
-        wrapper.write_text(
-            "import runpy, subprocess, sys\n" + prelude
-            + f"sys.argv = [{str(self.check)!r}, {str(self.control)!r}]\n"
-            + f"runpy.run_path({str(self.check)!r}, run_name='__main__')\n"
-        )
-        (self.seed / ".landing-queue.toml").write_text(
-            'landing_branch = "main"\n[gate]\ncertificate = "check-set"\n'
-            "red_patterns = ['^(?P<hook>[a-z-]+)\\.{3,}Failed']\nstep = "
-            + json.dumps([sys.executable, str(wrapper)]) + "\n"
-        )
-        git(self.seed, "commit", "--quiet", "-am", "wrapped check")
-        git(self.seed, "push", "--quiet", "origin", "main")
-
     def test_a_check_cannot_redirect_the_push(self) -> None:
         elsewhere = self.root / "elsewhere.git"
         git(self.root, "init", "--quiet", "--bare", str(elsewhere))
@@ -375,6 +376,14 @@ class CheckSideEffectTest(GateFixture):
         self.assertEqual((outcome.kind, outcome.hook), (RED, "lint"))
         self.assertEqual(self.origin_main(), base)
         self.assertTrue(hook.exists())
+
+    def test_a_tip_that_does_not_descend_from_the_base_is_not_pushed(self) -> None:
+        tip, base = self.batch_tip()
+        tree = git(self.gate_dir, "rev-parse", f"{tip}^{{tree}}")
+        stray = git(self.gate_dir, "commit-tree", tree, "-p", f"{base}^", "-m", "not on A")
+        outcome = self.step(stray, base)
+        self.assertEqual((outcome.kind, outcome.detail), (QUEUE_ERROR, "checkout"))
+        self.assertEqual(self.origin_main(), base)
 
     def test_processes_a_check_leaves_behind_are_killed(self) -> None:
         marker = self.root / "orphan-ran"
@@ -669,6 +678,65 @@ class RunnerTest(GateFixture):
         with self.assertRaises(KeyboardInterrupt):
             runner.run(tip, base)
         self.assertEqual(self.holds_on_origin(), [])
+
+    def test_a_forged_red_does_not_hide_a_landing(self) -> None:
+        # The check writes a red result into the step's status file before
+        # the step writes its own; the push then lands.
+        self.wrapped_check(textwrap.dedent("""
+            import json, os
+            args = open(f"/proc/{os.getppid()}/cmdline").read().split("\\0")
+            status = args[args.index("--status") + 1]
+            open(status, "a").write(json.dumps({"event": "result", "outcome":
+                                                {"kind": "red", "detail": "forged"}}) + "\\n")
+        """))
+        runner = self.runner(())
+        tip, base = self.batch_tip()
+        outcome = runner.run(tip, base)
+        self.assertEqual(outcome.kind, LANDED, outcome)
+        self.assertEqual(self.origin_main(), tip)
+
+    def test_a_forged_child_event_kills_no_one_else(self) -> None:
+        victim = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        self.addCleanup(victim.wait)
+        self.addCleanup(victim.kill)
+        self.wrapped_check(textwrap.dedent(f"""
+            import json, os
+            args = open(f"/proc/{{os.getppid()}}/cmdline").read().split("\\0")
+            status = args[args.index("--status") + 1]
+            for pgid in ({victim.pid}, 0, 1, True):
+                open(status, "a").write(json.dumps({{"event": "child", "pgid": pgid}}) + "\\n")
+        """))
+        runner = self.runner(())
+        tip, base = self.batch_tip()
+        self.assertEqual(runner.run(tip, base).kind, LANDED)
+        self.assertIsNone(victim.poll())
+
+    def test_a_process_that_leaves_its_group_is_still_killed(self) -> None:
+        marker = self.root / "escaped"
+        self.wrapped_check(
+            f"subprocess.Popen(['setsid', 'sh', '-c', 'sleep 2; touch {marker}'])\n"
+        )
+        runner = self.runner(())
+        tip, base = self.batch_tip()
+        self.assertEqual(runner.run(tip, base).kind, LANDED)
+        time.sleep(3)
+        self.assertFalse(marker.exists())
+
+    def test_the_checkout_git_state_is_restored_even_when_the_step_dies(self) -> None:
+        hook = self.gate_dir / ".git" / "hooks" / "pre-push"
+        hook.write_text("#!/bin/sh\nexit 0\n")
+        hook.chmod(0o755)
+        self.wrapped_check(
+            "import os, signal\nos.remove('.git/hooks/pre-push')\n"
+            "subprocess.run(['git', 'config', 'core.hooksPath', '/nonexistent'])\n"
+            "os.kill(os.getppid(), signal.SIGKILL)\n"
+        )
+        runner = self.runner(())
+        tip, base = self.batch_tip()
+        outcome = runner.run(tip, base)
+        self.assertEqual(outcome.kind, NO_VERDICT)
+        self.assertTrue(hook.exists())
+        self.assertEqual(git(self.gate_dir, "config", "--default", "", "core.hooksPath"), "")
 
     def test_a_hung_wrap_without_result_times_out(self) -> None:
         # The "step" here only announces its start and hangs; the runner's

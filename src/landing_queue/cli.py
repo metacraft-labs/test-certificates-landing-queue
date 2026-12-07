@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import os
 import signal
 import socket
 import sys
@@ -151,6 +152,16 @@ def _step(args: argparse.Namespace) -> None:
     # The runner stops a step with SIGTERM; unwinding stops its children,
     # which run in process groups of their own.
     signal.signal(signal.SIGTERM, stop)
+    from landing_queue.gate import become_subreaper
+
+    # A group of its own, so the runner can stop the step whatever group a
+    # wrap left it in; and the reaper of its orphans, so a check's process
+    # that leaves its group is still found and killed.
+    try:
+        os.setpgid(0, 0)
+    except OSError:
+        pass  # already a group (or session) leader
+    become_subreaper()
     request = StepRequest(
         checkout=args.checkout.resolve(), tip=args.tip, base=args.base, branch=args.branch,
         url=args.url, log=args.log, state_dir=args.state_dir, workspace_root=args.workspace_root,

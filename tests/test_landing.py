@@ -132,19 +132,20 @@ class LandTest(LandingFixture):
         # Q6: shrink, then alert for the last one.
         cands = [self.candidate(name, i) for i, name in enumerate("abcd")]
         killed = GateOutcome(NO_VERDICT, "killed", "killed (SIGKILL)")
-        gate = Scripted(killed, killed, killed)
+        gate = Scripted(*[killed] * 6)
         result = self.land(gate, cands)
-        self.assertEqual([self.merged_count(gate, i) for i in range(3)], [4, 2, 1])
+        # Halved to one, then each of the others alone.
+        self.assertEqual([self.merged_count(gate, i) for i in range(6)], [4, 2, 1, 1, 1, 1])
         self.assertEqual(result.bounces, [])
-        self.assertEqual(len(result.alerts), 1)
+        self.assertEqual(len(result.alerts), 4)
         self.assertIn("a at", result.alerts[0])
 
     def test_other_no_verdict_goes_one_candidate_at_a_time(self) -> None:
         cands = [self.candidate(name, i) for i, name in enumerate("abc")]
         env = GateOutcome(NO_VERDICT, "environment", "dev shell failed")
-        gate = Scripted(env, env)
+        gate = Scripted(env, env, env, env)
         self.land(gate, cands)
-        self.assertEqual([self.merged_count(gate, i) for i in range(2)], [3, 1])
+        self.assertEqual([self.merged_count(gate, i) for i in range(4)], [3, 1, 1, 1])
 
     def test_a_single_no_verdict_bounces_only_after_a_landing_in_between(self) -> None:
         a = self.candidate("a")
@@ -157,6 +158,38 @@ class LandTest(LandingFixture):
         third = self.land(Scripted(env), [a])
         self.assertEqual([(b.candidate.branch, b.reason) for b in third.bounces], [("a", RED)])
         self.assertIs(third.bounces[0].outcome, third.outcome)
+
+    def test_a_candidate_with_no_verdict_does_not_hold_the_others_back(self) -> None:
+        a, b = self.candidate("a"), self.candidate("b", 1)
+
+        def gate(tip: str, base: str) -> GateOutcome:
+            names = git(self.gate_dir, "ls-tree", "--name-only", tip).split()
+            if "a.txt" in names:
+                return GateOutcome(NO_VERDICT, "checkout-changed", "a dirties the tree")
+            git(self.gate_dir, "push", "--quiet", "origin", f"{tip}:refs/heads/main")
+            return GateOutcome(LANDED)
+
+        first = self.land(gate, [a, b])
+        self.assertEqual(first.landed, [("b", b.snapshot)])
+        self.assertEqual(len(first.alerts), 1)
+        second = self.land(gate, [a])
+        self.assertEqual([(x.candidate.branch, x.reason) for x in second.bounces], [("a", RED)])
+
+    def test_a_round_ends_when_every_candidate_had_its_turn(self) -> None:
+        a, b = self.candidate("a"), self.candidate("b", 1)
+        env = GateOutcome(NO_VERDICT, "environment", "host trouble")
+        gate = Scripted(env, env, env)
+        result = self.land(gate, [a, b])
+        self.assertEqual(len(gate.calls), 3)  # the pair, then each alone once
+        self.assertEqual(len(result.alerts), 2)
+        self.assertEqual(result.bounces, [])
+
+    def test_a_round_gates_at_most_batch_max_candidates_alone(self) -> None:
+        cands = [self.candidate(name, i) for i, name in enumerate("abcde")]
+        env = GateOutcome(NO_VERDICT, "environment", "host trouble")
+        gate = Scripted(*[env] * 10)
+        self.land(gate, cands, batch_max=2)
+        self.assertEqual(len(gate.calls), 3)  # the pair, then two alone
 
     def test_two_timeouts_bounce_as_gate_timeout(self) -> None:
         a = self.candidate("a")

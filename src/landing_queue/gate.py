@@ -33,15 +33,19 @@ The step (:func:`run_step`) does, in the gate checkout:
    only while the branch is still at ``A``. It never skips hooks, so the
    repository's own pre-push gate runs.
 
-The check runs the candidates' code, as the queue's own user. Two
-precautions keep a check from changing what the queue does afterwards:
-the step pushes to the URL the runner resolved before the step started,
-with the hooks directory the checkout had then, and it restores the
-checkout's ``config``, hooks and ``info`` (exclude rules) after the check.
-They protect against a check that edits its own repository, by accident or
-not. They are not a sandbox: code running as the queue's user can do
-whatever that user can, which is why the queue's push credentials must be
-out of the check's reach (an App token minted outside the step).
+The check runs the candidates' code, as the queue's own user. Some
+precautions keep a check from changing, by accident, what the queue does
+afterwards: the step pushes to the URL the runner resolved before the step
+started, with the hooks directory the checkout had then; it restores the
+checkout's ``config``, hooks and ``info`` (exclude rules) after the check,
+and the runner restores them again to the state it found before its first
+gate; whatever the check leaves running is killed. They are **not a
+defence against a hostile check**: code running as the queue's user can do
+whatever that user can, such as rewriting the user's global git
+configuration to redirect the push and the runner's own reads of the
+remote. Running the check as a separate user is what would close that.
+Ignored files (build caches) are kept between gates by design, so a check
+can also leave a poisoned cache for the next one.
 
 The runner
 ----------
@@ -171,6 +175,8 @@ LEASE_VARIABLE = "RUNQUOTA_PARENT_LEASE"
 _SIGNAL_EXITS = range(129, 129 + 64)
 _REF_LINE = re.compile(r"^[!=+* -]\t[^\t]*\t(?P<status>.*)$", re.MULTILINE)
 _GIT_SIGNAL = re.compile(r"died of signal \d+|killed by signal \d+")
+# Whether this process is a child subreaper (see become_subreaper).
+_subreaper = False
 # The parts of the git directory a check must not change for later steps.
 _PROTECTED_GIT_PATHS = ("config", "hooks", "info")
 
@@ -489,6 +495,17 @@ def run_step(
             covering = str(found.path)
             accepted.record(content_id, settings.certificate, found.path)
 
+    try:
+        descends = gitcmd.run(checkout, "merge-base", "--is-ancestor", request.base,
+                              request.tip, timeout=max(1.0, remaining())).returncode == 0
+    except gitcmd.GitError:
+        descends = False
+    if not descends:
+        # The lease below would accept any tip; only a descendant of A is
+        # a fast-forward.
+        return finish(GateOutcome(QUEUE_ERROR, "checkout",
+                                  f"{request.tip[:12]} does not descend from {request.base[:12]}",
+                                  tree=tree))
     status.write("phase", name="push")
     outcome = _push(request, settings, hooks, remaining, sleep)
     return finish(_with(outcome, tree=tree, certificate=covering, reused=reused))
@@ -691,9 +708,11 @@ class _AcceptedCertificates:
     """Certificates the queue accepted after a check it ran.
 
     The certificate store is shared with everything else the queue's user
-    runs, so a certificate found there proves nothing about a check the
+    runs, so a certificate found there says nothing about a check the
     queue ran. Only one recorded here, still in the store and still
-    covering, lets a re-run gate skip the check.
+    covering, lets a re-run gate skip the check. This keeps out
+    certificates from the user's other work; it does not keep out a
+    hostile check, which runs as the same user (see the module notes).
     """
 
     def __init__(self, state_dir: Path) -> None:
@@ -828,13 +847,92 @@ def _run_logged(
         except subprocess.TimeoutExpired:
             stop_group(process.pid, grace=min(10.0, max(0.5, timeout / 8)))
             process.wait()
+            reap_descendants()
             raise gitcmd.CommandTimeout(f"{argv[0]} ran longer than {timeout:g} s") from None
         except BaseException:
             stop_group(process.pid, grace=2.0)
             process.wait()
+            reap_descendants()
             raise
         _kill_group(process.pid)
+        reap_descendants()
         return returncode
+
+
+def become_subreaper() -> bool:
+    """Make this process the reaper of its orphaned descendants.
+
+    A process that leaves its process group (``setsid``) escapes a group
+    kill. With ``PR_SET_CHILD_SUBREAPER`` (prctl(2), Linux 3.4+), when its
+    parent exits it is re-parented to this process instead of init, so
+    :func:`reap_descendants` can still find and kill it. Returns whether
+    it took effect; elsewhere it does nothing.
+    """
+    global _subreaper
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        _subreaper = libc.prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
+    except (OSError, AttributeError):
+        _subreaper = False
+    return _subreaper
+
+
+def reap_descendants(rounds: int = 50) -> None:
+    """Kill and reap every child of this process, and the orphans that
+    come back to it as a subreaper, until none is left (bounded).
+
+    Only in a process that :func:`become_subreaper` made one (the step
+    process): anywhere else its other children are not the gate's.
+    """
+    if not _subreaper:
+        return
+    me = os.getpid()
+    for _ in range(rounds):
+        children = _children_of(me)
+        if not children:
+            break
+        for pid in children:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        end = time.monotonic() + 1.0
+        while time.monotonic() < end:
+            try:
+                pid, _status = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                break
+            if pid == 0:
+                time.sleep(0.01)
+    while True:
+        try:
+            pid, _status = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if pid == 0:
+            return
+
+
+def _children_of(parent: int) -> list[int]:
+    """The live child processes of ``parent``, from /proc (Linux)."""
+    children = []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return children
+    for entry in entries:
+        if entry.isdigit() and processes.parent_pid(int(entry)) == parent:
+            try:
+                state = Path(f"/proc/{entry}/stat").read_text()
+            except OSError:
+                continue
+            if state[state.rfind(")") + 2:].split()[0] != "Z":
+                children.append(int(entry))
+    return children
 
 
 def stop_group(pgid: int, grace: float) -> None:
@@ -924,6 +1022,12 @@ def _with(outcome: GateOutcome, **changes) -> GateOutcome:
 # --------------------------------------------------------------------------
 
 
+def _same_process(identity: processes.ProcessIdentity) -> bool:
+    """Whether the process still runs and is the one recorded (its start
+    time matches; never on a host where start times are unknown)."""
+    return bool(identity.start) and processes.local_identity(identity.pid).start == identity.start
+
+
 class _HoldThread:
     """Takes, renews and releases the hold off the runner's thread.
 
@@ -949,9 +1053,15 @@ class _HoldThread:
     def end(self) -> None:
         self._stop.set()
         self._start.set()
+        if not self.finish():
+            self._log("the hold thread did not finish; the next gate waits for it")
+
+    def finish(self) -> bool:
+        """Wait for the thread; True once it has ended. A thread still in
+        a keeper call would release the next gate's hold, so no gate
+        starts while it lives."""
         self._thread.join(HOLD_RELEASE_WAIT)
-        if self._thread.is_alive():
-            self._log("the hold thread did not finish; the hold lapses at its expiry")
+        return not self._thread.is_alive()
 
     def _run(self) -> None:
         self._start.wait()
@@ -1045,11 +1155,21 @@ class GateRunner:
         #: ``landing_gate_unleased_total`` metric.
         self.unleased_total = 0
         self.steps_total = 0
+        # The checkout's .git config, hooks and exclude rules as the runner
+        # found them before its first gate; restored after every gate.
+        self._baseline: _GitDirSnapshot | None = None
+        self._hold: _HoldThread | None = None
 
     def run(self, tip: str, base: str) -> GateOutcome:
         """Gate ``tip``, built on ``base``, and push it."""
+        if self._hold is not None and not self._hold.finish():
+            return GateOutcome(QUEUE_ERROR, "step",
+                               "the previous gate's hold is still being released")
         try:
             url = self._push_url()
+            if self._baseline is None:
+                git_dir = Path(gitcmd.git(self.checkout, "rev-parse", "--absolute-git-dir"))
+                self._baseline = _GitDirSnapshot(git_dir, _hooks_dir(self.checkout, 60.0))
             self.work_dir.mkdir(parents=True, exist_ok=True)
             self._prune_logs()
             stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
@@ -1063,6 +1183,9 @@ class GateRunner:
         try:
             return self._run(tip, base, url, status_path, ack_path, log_path)
         finally:
+            restored = self._baseline.restore()
+            if restored:
+                self._log(f"restored .git {', '.join(restored)} after the gate of {tip[:12]}")
             for path in (status_path, ack_path):
                 try:
                     path.unlink()
@@ -1085,7 +1208,7 @@ class GateRunner:
             env.update(self.keeper.exemption_env())
 
         launched = self._clock()
-        hold = _HoldThread(self.keeper, base, ack_path, self._log)
+        hold = self._hold = _HoldThread(self.keeper, base, ack_path, self._log)
         try:
             with open(log_path.with_suffix(".wrap.log"), "ab") as wrap_log:
                 process = subprocess.Popen(
@@ -1102,16 +1225,14 @@ class GateRunner:
         offset = 0
         started_at: float | None = None
         step_identity: processes.ProcessIdentity | None = None
-        children: set[int] = set()
+        children: dict[int, processes.ProcessIdentity] = {}
         stopped: str | None = None
         last_report = launched
         try:
             while True:
                 offset = self._read_events(status_path, offset, events)
                 now = self._clock()
-                for event in events:
-                    if event.get("event") == "child" and isinstance(event.get("pgid"), int):
-                        children.add(event["pgid"])
+                self._note_children(events, step_identity, children)
                 if started_at is None:
                     start = next((e for e in events if e.get("event") == "started"), None)
                     if start is not None:
@@ -1149,9 +1270,7 @@ class GateRunner:
         else:
             # The step has exited; anything it left running goes now.
             self._read_events(status_path, offset, events)
-            for event in events:
-                if event.get("event") == "child" and isinstance(event.get("pgid"), int):
-                    children.add(event["pgid"])
+            self._note_children(events, step_identity, children)
             self._stop_all(process, step_identity, children, 0.0)
         hold.end()
         self._read_events(status_path, offset, events)
@@ -1201,9 +1320,9 @@ class GateRunner:
         verdict after its push began may have landed, or lost a race.
         """
         pushed = any(e.get("event") == "phase" and e.get("name") == "push" for e in events)
-        if outcome.kind == LANDED or (
-            pushed and outcome.kind in (NO_VERDICT, TIMEOUT, QUEUE_ERROR)
-        ):
+        # Once the push began, every outcome is checked: anything the check
+        # started can write the status file.
+        if outcome.kind == LANDED or (pushed and outcome.kind != LOST_RACE):
             state = remote_state(self.checkout, url, self.branch, tip, base)
             if state == "landed":
                 return outcome if outcome.kind == LANDED else _with(
@@ -1214,23 +1333,49 @@ class GateRunner:
                 return _with(outcome, kind=QUEUE_ERROR, detail="step",
                              message=f"the step reported landing {tip[:12]}, but {self.branch} "
                                      f"on the remote is {state or 'unreadable'}")
-            if state == "moved":
+            if state == "moved" and outcome.kind != RED:
                 return _with(outcome, kind=LOST_RACE, detail="",
                              message=f"{self.branch} moved during the gate "
                                      f"({outcome.kind} {outcome.detail})")
         return outcome
 
+    @staticmethod
+    def _note_children(events: list[dict], step: processes.ProcessIdentity | None,
+                       children: dict[int, processes.ProcessIdentity]) -> None:
+        """Record the check's process groups the step reported.
+
+        The status file can be written by anything the check runs, so a
+        reported group counts only if its leader is a child of the step,
+        and is remembered with its start time, so a pid reused later is
+        never killed.
+        """
+        if step is None or not step.start:
+            return
+        for event in events:
+            pgid = event.get("pgid") if event.get("event") == "child" else None
+            if type(pgid) is not int or pgid <= 1 or pgid in children or pgid == os.getpgrp():
+                continue
+            if processes.parent_pid(pgid) != step.pid:
+                continue
+            identity = processes.local_identity(pgid)
+            if identity.start:
+                children[pgid] = identity
+
     def _stop_all(self, process: subprocess.Popen, step: processes.ProcessIdentity | None,
-                  children: set[int], grace: float) -> None:
-        """Stop the wrap's group, the step (which a wrap may have put in a
-        session of its own), and the check's groups."""
-        groups = {process.pid, *children}
-        if step is not None and not processes.is_gone(step) and \
-                processes.local_identity(step.pid).start == step.start:
+                  children: dict[int, processes.ProcessIdentity], grace: float) -> None:
+        """Stop the wrap's group, the step's own group (a wrap may have put
+        the step in a session of its own), and the check's groups."""
+        groups = {process.pid}
+        for pgid, identity in children.items():
+            if _same_process(identity):
+                groups.add(pgid)
+        if step is not None and _same_process(step):
             try:
-                groups.add(os.getpgid(step.pid))
+                if os.getpgid(step.pid) == step.pid:
+                    groups.add(step.pid)
             except ProcessLookupError:
                 pass
+        groups.discard(os.getpgrp())
         if grace > 0:
             for pgid in groups:
                 try:

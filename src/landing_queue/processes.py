@@ -67,6 +67,18 @@ def is_gone(identity: ProcessIdentity) -> bool:
     return started is not None and identity.start != 0 and started != identity.start
 
 
+def parent_pid(pid: int) -> int | None:
+    """The parent of a local process (``/proc/<pid>/stat``, field 4), or
+    ``None`` when it cannot be read, as off Linux."""
+    if not _proc_is_ours():
+        return None
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return int(stat[stat.rfind(")") + 2:].split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def process_exists(pid: int) -> bool:
     """Whether a process with this id exists here, under any user (kill(2), signal 0)."""
     if pid <= 0 or pid >= _MAX_PID:
