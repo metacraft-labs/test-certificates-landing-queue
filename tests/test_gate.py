@@ -859,8 +859,14 @@ class RunnerTest(GateFixture):
         # The kernel's memory.events cannot be made to count an OOM kill
         # safely in a test, so the counter is a file the check writes.
         counter.write_text("0")
-        return self.runner((), cgroup_of=lambda pid: str(counter),
-                           oom_kills=lambda path: int(Path(path).read_text()))
+
+        def kills(path: str) -> int | None:
+            try:
+                return int(Path(path).read_text())
+            except (OSError, ValueError):
+                return None  # its parent directories, read as ancestors
+
+        return self.runner((), cgroup_of=lambda pid: str(counter), oom_kills=kills)
 
     def test_an_oom_kill_during_the_gate_is_not_red(self) -> None:
         counter = self.root / "oom_kill"
@@ -870,6 +876,33 @@ class RunnerTest(GateFixture):
         outcome = runner.run(tip, base)
         self.assertEqual((outcome.kind, outcome.detail), (NO_VERDICT, "killed"))
         self.assertIn("for memory", outcome.message)
+
+    def test_an_oom_kill_in_a_step_cgroup_that_is_gone_is_still_seen(self) -> None:
+        # The step's own cgroup (a transient scope) is removed when it
+        # exits; the kill still shows in its parent, as memory.events is
+        # hierarchical. Counters are files here, as above.
+        parent = self.root / "cg"
+        scope = parent / "scope"
+        scope.mkdir(parents=True)
+        for directory in (parent, scope):
+            (directory / "kills").write_text("0")
+        self.wrapped_check(
+            "import shutil\n"
+            f"open({str(parent / 'kills')!r}, 'w').write('1')\n"
+            f"shutil.rmtree({str(scope)!r})\nraise SystemExit(2)\n"
+        )
+
+        def kills(path: str) -> int | None:
+            try:
+                return int(Path(path, "kills").read_text())
+            except OSError:
+                return None
+
+        runner = self.runner((), cgroup_of=lambda pid: str(scope) if pid else None,
+                             oom_kills=kills)
+        tip, base = self.batch_tip()
+        outcome = runner.run(tip, base)
+        self.assertEqual((outcome.kind, outcome.detail), (NO_VERDICT, "killed"))
 
     def test_without_an_oom_kill_red_stays_red(self) -> None:
         counter = self.root / "oom_kill"

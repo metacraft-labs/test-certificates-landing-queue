@@ -1351,7 +1351,8 @@ class GateRunner:
 
         launched = self._clock()
         oom_before: dict[str, int] = {}
-        self._note_oom(None, oom_before)
+        watched: list[str] = []
+        self._note_oom(None, oom_before, watched)
         hold = self._hold = _HoldThread(self.keeper, base, ack_path, self._log)
         try:
             with open(log_path.with_suffix(".wrap.log"), "ab") as wrap_log:
@@ -1384,7 +1385,7 @@ class GateRunner:
                         pid = start.get("pid")
                         if isinstance(pid, int) and processes.process_exists(pid):
                             step_identity = processes.local_identity(pid)
-                            self._note_oom(pid, oom_before)
+                            self._note_oom(pid, oom_before, watched)
                         if not start.get("leased"):
                             self.unleased_total += 1
                             self._log(f"gate step for {tip[:12]} runs without a lease")
@@ -1422,22 +1423,43 @@ class GateRunner:
         waited = (started_at if started_at is not None else self._clock()) - launched
         outcome = self._outcome(process, events, stopped, started_at, log_path, waited)
         outcome = self._confirm(outcome, events, url, tip, base)
-        killed = [path for path, before in oom_before.items()
-                  if (self._oom_kills(path) or 0) > before]
+        killed = [path for path in watched if self._oom_rose(path, oom_before)]
         if killed and outcome.kind in (RED, NO_VERDICT) and outcome.detail != "killed":
             return _with(outcome, kind=NO_VERDICT, detail="killed",
                          message=f"the kernel killed a process for memory during the gate "
                                  f"(was: {outcome.kind} {outcome.detail}: {outcome.message})")
         return outcome
 
-    def _note_oom(self, pid: int | None, counts: dict[str, int]) -> None:
-        """Record the OOM-kill count of a process's cgroup, once per cgroup."""
+    def _note_oom(self, pid: int | None, counts: dict[str, int], watched: list[str]) -> None:
+        """Record the OOM-kill counts of a process's cgroup and of each of
+        its ancestors, once per cgroup.
+
+        A wrap may run the step in a transient cgroup that is removed when
+        the step exits; the counts are hierarchical, so the nearest
+        ancestor that still exists afterwards still shows a kill in it.
+        """
         cgroup = self._cgroup_of(pid)
-        if cgroup is None or cgroup in counts:
+        if cgroup is None:
             return
-        count = self._oom_kills(cgroup)
-        if count is not None:
-            counts[cgroup] = count
+        if cgroup not in watched:
+            watched.append(cgroup)
+        for path in [cgroup, *map(str, Path(cgroup).parents)]:
+            if path in counts or path in ("/", "/sys", "/sys/fs"):
+                continue
+            count = self._oom_kills(path)
+            if count is not None:
+                counts[path] = count
+
+    def _oom_rose(self, cgroup: str, before: dict[str, int]) -> bool:
+        """Whether the OOM-kill count rose in ``cgroup``, or in its nearest
+        ancestor still readable when ``cgroup`` itself no longer is."""
+        for path in [cgroup, *map(str, Path(cgroup).parents)]:
+            if path not in before:
+                continue
+            now = self._oom_kills(path)
+            if now is not None:
+                return now > before[path]
+        return False
 
     def _outcome(self, process: subprocess.Popen, events: list[dict], stopped: str | None,
                  started_at: float | None, log_path: Path, waited: float) -> GateOutcome:
