@@ -14,7 +14,8 @@ together for one round:
   single candidate's no-verdict gate goes to :class:`gate.Strikes`, which
   alerts first and bounces only on a second one with a landing in
   between.
-* **Two timeouts of one snapshot bounce it** as ``gate-timeout``.
+* **Two timeouts of one snapshot gated alone bounce it** as
+  ``gate-timeout``.
 * **A queue error alerts and bounces no one.**
 
 A red batch of one candidate bounces that candidate. A red or timed-out
@@ -180,10 +181,13 @@ def land(
                 )
             return result
         if outcome.kind == TIMEOUT:
-            for m in merged:
-                if strikes.timed_out(m.snapshot):
-                    result.bounces.append(Bounce(m, "gate-timeout", outcome))
-            result.unattributed = len(merged) > 1
+            # Only a gate of one candidate says the candidate is slow; a
+            # batch's timeout goes to attribution, as a red one does.
+            if len(merged) == 1:
+                if strikes.timed_out(merged[0].snapshot):
+                    result.bounces.append(Bounce(merged[0], "gate-timeout", outcome))
+            else:
+                result.unattributed = True
             return result
         if outcome.kind == RED:
             if len(merged) == 1:

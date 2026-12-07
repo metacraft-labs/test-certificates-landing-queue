@@ -166,6 +166,13 @@ cap = "90m"
                            "shorter than gate.timeout")
         parse_plugin(MINIMAL + '[gate]\ntimeout = "90m"\n[hold]\ncap = "90m"\n')
 
+    def test_without_a_timeout_the_gate_follows_the_hold_cap(self) -> None:
+        plugin = parse_plugin(MINIMAL + '[hold]\ncap = "10m"\n')
+        self.assertEqual(plugin.gate.timeout, 600)
+
+    def test_a_certificate_needs_a_step(self) -> None:
+        self.assertRefused(MINIMAL + '[gate]\ncertificate = "pre-commit"\n', "needs gate.step")
+
     def test_gate_values_are_validated(self) -> None:
         for body, fragment in (
             ("step = []", "gate.step"),

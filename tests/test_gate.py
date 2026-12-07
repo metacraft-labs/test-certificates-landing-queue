@@ -155,8 +155,9 @@ class GateFixture(unittest.TestCase):
         return tip, base
 
     def request(self, tip: str, base: str, **more) -> StepRequest:
+        more.setdefault("url", str(self.origin))
         return StepRequest(checkout=self.gate_dir, tip=tip, base=base, branch="main",
-                           remote="origin", log=self.root / "step.log", **more)
+                           log=self.root / "step.log", state_dir=self.root / "work", **more)
 
     def step(self, tip: str, base: str, **more) -> gate.GateOutcome:
         status = StatusWriter(self.root / "step.status")
@@ -209,24 +210,24 @@ class StepTest(GateFixture):
         self.assertIn("SIGKILL", outcome.message)
         self.assertEqual(self.origin_main(), base)
 
-    def test_a_passing_check_without_a_certificate_is_a_queue_error(self) -> None:
+    def test_a_passing_check_without_a_certificate_is_no_verdict(self) -> None:
         self.steer(cert=None)
         tip, base = self.batch_tip()
         outcome = self.step(tip, base)
-        self.assertEqual((outcome.kind, outcome.detail), (QUEUE_ERROR, "certificate"))
+        self.assertEqual((outcome.kind, outcome.detail), (NO_VERDICT, "certificate"))
         self.assertEqual(self.origin_main(), base)
 
     def test_a_certificate_for_another_tree_does_not_count(self) -> None:
         self.steer(cert="wrong")
         tip, base = self.batch_tip()
         outcome = self.step(tip, base)
-        self.assertEqual((outcome.kind, outcome.detail), (QUEUE_ERROR, "certificate"))
+        self.assertEqual((outcome.kind, outcome.detail), (NO_VERDICT, "certificate"))
         self.assertEqual(self.origin_main(), base)
 
     def test_a_certificate_for_another_target_does_not_count(self) -> None:
         self.steer(target="unit-tests")
         tip, base = self.batch_tip()
-        self.assertEqual(self.step(tip, base).kind, QUEUE_ERROR)
+        self.assertEqual(self.step(tip, base).detail, "certificate")
         self.assertEqual(self.origin_main(), base)
 
     def test_a_dirty_tracked_file_lands_nothing(self) -> None:
@@ -257,14 +258,17 @@ class StepTest(GateFixture):
         self.steer(touch="stray.txt")
         tip, base = self.batch_tip()
         outcome = self.step(tip, base)
-        self.assertEqual((outcome.kind, outcome.detail), (QUEUE_ERROR, "checkout"))
+        self.assertEqual((outcome.kind, outcome.detail), (NO_VERDICT, "checkout-changed"))
         self.assertEqual(self.origin_main(), base)
+        # The queue made the checkout clean again, so the next gate can run.
+        self.assertEqual(git(self.gate_dir, "status", "--porcelain"), "")
 
     def test_a_check_that_rewrites_a_tracked_file_lands_nothing(self) -> None:
         self.steer(modify="README")
         tip, base = self.batch_tip()
-        self.assertEqual(self.step(tip, base).kind, QUEUE_ERROR)
+        self.assertEqual(self.step(tip, base).detail, "checkout-changed")
         self.assertEqual(self.origin_main(), base)
+        self.assertEqual(git(self.gate_dir, "status", "--porcelain"), "")
 
     def test_a_check_past_the_ceiling_times_out(self) -> None:
         self.set_plugin(timeout=2)
@@ -288,6 +292,23 @@ class StepTest(GateFixture):
         self.assertTrue(outcome.reused)
         self.assertEqual(self.check_runs(), runs)
 
+    def test_a_certificate_the_queue_did_not_accept_is_not_reused(self) -> None:
+        # Something else the queue's user ran left a certificate for the
+        # tree; the check still runs.
+        tip, base = self.batch_tip()
+        tree = git(self.gate_dir, "rev-parse", f"{tip}^{{tree}}")
+        directory = self.store / "v1" / "git-tree-sha1" / tree
+        directory.mkdir(parents=True)
+        (directory / "other.toml").write_text(
+            (self.store.parent / "check.py").read_text().split('f"""')[1].split('"""')[0]
+            .replace("{control.get('target', 'check-set')}", "check-set")
+            .replace("{content}", f"git-tree-sha1:{tree}")
+        )
+        self.steer(exit=2, cert=None)
+        outcome = self.step(tip, base)
+        self.assertEqual(outcome.kind, RED)
+        self.assertFalse(outcome.reused)
+
     def test_a_push_lost_to_another_writer_is_a_lost_race(self) -> None:
         self.steer(race={"clone": str(self.racer)})
         tip, base = self.batch_tip()
@@ -307,6 +328,63 @@ class StepTest(GateFixture):
         tip = git(self.gate_dir, "rev-parse", "HEAD")
         git(self.gate_dir, "checkout", "--quiet", "--detach", base)
         self.assertEqual(self.step(tip, base).kind, RED)
+
+
+class CheckSideEffectTest(GateFixture):
+    """What a check does to the gate checkout does not outlive it."""
+
+    def wrapped_check(self, prelude: str) -> None:
+        wrapper = self.root / "wrapped.py"
+        wrapper.write_text(
+            "import runpy, subprocess, sys\n" + prelude
+            + f"sys.argv = [{str(self.check)!r}, {str(self.control)!r}]\n"
+            + f"runpy.run_path({str(self.check)!r}, run_name='__main__')\n"
+        )
+        (self.seed / ".landing-queue.toml").write_text(
+            'landing_branch = "main"\n[gate]\ncertificate = "check-set"\n'
+            "red_patterns = ['^(?P<hook>[a-z-]+)\\.{3,}Failed']\nstep = "
+            + json.dumps([sys.executable, str(wrapper)]) + "\n"
+        )
+        git(self.seed, "commit", "--quiet", "-am", "wrapped check")
+        git(self.seed, "push", "--quiet", "origin", "main")
+
+    def test_a_check_cannot_redirect_the_push(self) -> None:
+        elsewhere = self.root / "elsewhere.git"
+        git(self.root, "init", "--quiet", "--bare", str(elsewhere))
+        self.wrapped_check(
+            f"subprocess.run(['git', 'config', 'remote.origin.url', {str(elsewhere)!r}], check=True)\n"
+        )
+        tip, base = self.batch_tip()
+        outcome = self.step(tip, base)
+        self.assertEqual(outcome.kind, LANDED, outcome)
+        self.assertEqual(self.origin_main(), tip)
+        self.assertEqual(git(self.gate_dir, "config", "remote.origin.url"), str(self.origin))
+
+    def test_a_check_cannot_switch_the_pre_push_hooks_off(self) -> None:
+        hook = self.gate_dir / ".git" / "hooks" / "pre-push"
+        hook.write_text("#!/bin/sh\necho 'lint.......Failed'\nexit 1\n")
+        hook.chmod(0o755)
+        empty = self.root / "no-hooks"
+        empty.mkdir()
+        self.wrapped_check(
+            f"subprocess.run(['git', 'config', 'core.hooksPath', {str(empty)!r}], check=True)\n"
+            "import os; os.remove('.git/hooks/pre-push')\n"
+        )
+        tip, base = self.batch_tip()
+        outcome = self.step(tip, base)
+        self.assertEqual((outcome.kind, outcome.hook), (RED, "lint"))
+        self.assertEqual(self.origin_main(), base)
+        self.assertTrue(hook.exists())
+
+    def test_processes_a_check_leaves_behind_are_killed(self) -> None:
+        marker = self.root / "orphan-ran"
+        self.wrapped_check(
+            f"subprocess.Popen(['sh', '-c', 'sleep 2; echo x > {marker}'])\n"
+        )
+        tip, base = self.batch_tip()
+        self.assertEqual(self.step(tip, base).kind, LANDED)
+        time.sleep(3)
+        self.assertFalse(marker.exists())
 
 
 class PushRefusalTest(GateFixture):
@@ -361,10 +439,37 @@ class PushRefusalTest(GateFixture):
 
     def test_an_unreachable_remote_is_no_verdict(self) -> None:
         tip, base = self.batch_tip()
-        git(self.gate_dir, "remote", "set-url", "--push", "origin", str(self.root / "missing.git"))
-        outcome = self.step(tip, base)
-        self.assertEqual(outcome.kind, NO_VERDICT)
+        outcome = self.step(tip, base, url=str(self.root / "missing.git"))
+        self.assertEqual((outcome.kind, outcome.detail), (NO_VERDICT, "remote-unreachable"))
         self.assertEqual(self.origin_main(), base)
+
+    def test_a_push_killed_by_a_signal_is_no_verdict(self) -> None:
+        self.hook("kill -9 $PPID\nsleep 5\n")
+        tip, base = self.batch_tip()
+        outcome = self.step(tip, base)
+        self.assertEqual((outcome.kind, outcome.detail), (NO_VERDICT, "killed"))
+        self.assertEqual(self.origin_main(), base)
+
+    def test_a_push_that_landed_and_then_hung_counts_as_landed(self) -> None:
+        self.set_plugin(timeout=8)
+        hook = self.origin / "hooks" / "post-receive"
+        hook.write_text("#!/bin/sh\nsleep 30\n")
+        hook.chmod(0o755)
+        tip, base = self.batch_tip()
+        outcome = self.step(tip, base)
+        self.assertEqual(outcome.kind, LANDED, outcome)
+        self.assertEqual(self.origin_main(), tip)
+
+    def test_with_no_red_exit_list_every_failure_is_red(self) -> None:
+        (self.seed / ".landing-queue.toml").write_text(
+            'landing_branch = "main"\n[gate]\nstep = '
+            + json.dumps([sys.executable, str(self.check), str(self.control)]) + "\n"
+        )
+        git(self.seed, "commit", "--quiet", "-am", "no red_exit")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        self.steer(exit=1, cert=None)
+        tip, base = self.batch_tip()
+        self.assertEqual(self.step(tip, base).kind, RED)
 
 
 class SiblingAndSubmoduleTest(GateFixture):
@@ -475,20 +580,94 @@ class RunnerTest(GateFixture):
         self.assertIn("before the step started", outcome.message)
         self.assertIn("no room", outcome.lines)
 
-    def test_the_runner_stops_a_step_that_outlives_its_ceiling(self) -> None:
-        # A step that ignores SIGTERM and whose own deadline cannot fire
-        # (the wrap swallows it): the runner's backstop stops the group.
-        self.set_plugin(timeout=1)
-        wrap = ("sh", "-c", 'trap "" TERM; "$@"; sleep 60', "wrap")
-        runner = self.runner(wrap, grace=1.0)
-        self.steer(sleep=0)
+    def test_a_check_ignoring_sigterm_is_gone_when_the_gate_ends(self) -> None:
+        counter = self.root / "counter"
+        stubborn = self.root / "stubborn.py"
+        stubborn.write_text(
+            "import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            f"for i in range(100):\n    open({str(counter)!r}, 'w').write(str(i))\n"
+            "    time.sleep(0.2)\n"
+        )
+        (self.seed / ".landing-queue.toml").write_text(
+            'landing_branch = "main"\n[gate]\ntimeout = 4\nstep = '
+            + json.dumps([sys.executable, str(stubborn)]) + "\n[hold]\ncap = 600\n"
+        )
+        git(self.seed, "commit", "--quiet", "-am", "stubborn")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        runner = self.runner(())
         tip, base = self.batch_tip()
         started = time.monotonic()
         outcome = runner.run(tip, base)
-        self.assertLess(time.monotonic() - started, 40)
-        # The step itself finished (landed) before the wrap hung; its
-        # result still counts.
-        self.assertEqual(outcome.kind, LANDED)
+        self.assertEqual(outcome.kind, TIMEOUT)
+        self.assertLess(time.monotonic() - started, 4 + 15)
+        before = counter.read_text()
+        time.sleep(1)
+        self.assertEqual(counter.read_text(), before)
+        self.assertEqual(self.holds_on_origin(), [])
+
+    def test_a_step_stopped_at_the_ceiling_is_a_timeout(self) -> None:
+        # The step reports "stopped" when the runner stops it; that is the
+        # runner's timeout, not a no-verdict gate.
+        self.set_plugin(timeout=2)
+        fake = self.root / "fake_step.py"
+        fake.write_text(textwrap.dedent("""
+            import json, signal, sys, time
+            status = sys.argv[1]
+            def stopped(signum, frame):
+                with open(status, "a") as f:
+                    f.write(json.dumps({"event": "result", "outcome":
+                                        {"kind": "no-verdict", "detail": "stopped"}}) + "\\n")
+                sys.exit(143)
+            signal.signal(signal.SIGTERM, stopped)
+            with open(status, "a") as f:
+                f.write(json.dumps({"event": "started"}) + "\\n")
+            time.sleep(60)
+        """))
+        runner = self.runner((sys.executable, str(fake)))
+        tip, base = self.batch_tip()
+        with mock.patch.object(runner, "_step_argv", lambda t, b, u, status, log: [str(status)]):
+            outcome = runner.run(tip, base)
+        self.assertEqual((outcome.kind, outcome.detail), (TIMEOUT, "step"))
+
+    def test_a_forged_landing_is_not_believed(self) -> None:
+        wrap = ("sh", "-c",
+                'printf \'{"event": "started"}\\n{"event": "result", "outcome": '
+                '{"kind": "landed"}}\\n\' >> "$1"', "wrap")
+        runner = self.runner(wrap)
+        tip, base = self.batch_tip()
+        with mock.patch.object(runner, "_step_argv", lambda t, b, u, status, log: [str(status)]):
+            outcome = runner.run(tip, base)
+        self.assertEqual((outcome.kind, outcome.detail), (QUEUE_ERROR, "step"))
+        self.assertEqual(self.origin_main(), base)
+
+    def test_admission_is_bounded(self) -> None:
+        runner = self.runner(("sh", "-c", "sleep 60", "wrap"), admission_limit=1.0)
+        tip, base = self.batch_tip()
+        started = time.monotonic()
+        outcome = runner.run(tip, base)
+        self.assertEqual((outcome.kind, outcome.detail), (NO_VERDICT, "admission"))
+        self.assertLess(time.monotonic() - started, 20)
+
+    def test_a_lease_inherited_by_the_queue_does_not_count_for_the_step(self) -> None:
+        with mock.patch.dict(os.environ, {gate.LEASE_VARIABLE: "the-queue's-own"}):
+            runner = self.runner(())
+            tip, base = self.batch_tip()
+            self.assertEqual(runner.run(tip, base).kind, LANDED)
+        self.assertEqual(runner.unleased_total, 1)
+
+    def test_the_hold_is_released_when_the_runner_is_interrupted(self) -> None:
+        self.steer(sleep=30)
+        calls = []
+
+        def tick():
+            calls.append(1)
+            if len(calls) > 40:
+                raise KeyboardInterrupt
+
+        runner = self.runner((), tick=tick)
+        tip, base = self.batch_tip()
+        with self.assertRaises(KeyboardInterrupt):
+            runner.run(tip, base)
         self.assertEqual(self.holds_on_origin(), [])
 
     def test_a_hung_wrap_without_result_times_out(self) -> None:
@@ -496,9 +675,9 @@ class RunnerTest(GateFixture):
         # ceiling plus its grace stops it.
         self.set_plugin(timeout=1)
         wrap = ("sh", "-c", 'printf \'{"event": "started"}\\n\' >> "$1"; sleep 60', "wrap")
-        runner = self.runner(wrap, grace=1.0)
+        runner = self.runner(wrap)
         tip, base = self.batch_tip()
-        with mock.patch.object(runner, "_step_argv", lambda t, b, status, log: [str(status)]):
+        with mock.patch.object(runner, "_step_argv", lambda t, b, u, status, log: [str(status)]):
             started = time.monotonic()
             outcome = runner.run(tip, base)
         self.assertEqual((outcome.kind, outcome.detail), (TIMEOUT, "step"))

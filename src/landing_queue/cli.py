@@ -75,7 +75,8 @@ def _parser() -> argparse.ArgumentParser:
     step.add_argument("--tip", required=True, help="the batch tip T")
     step.add_argument("--base", required=True, help="the landing tip A the batch was built on")
     step.add_argument("--branch", required=True, help="the landing branch")
-    step.add_argument("--remote", default="origin", help="the landing repository's remote")
+    step.add_argument("--url", required=True, help="the landing repository's URL")
+    step.add_argument("--state-dir", type=Path, required=True, help="the queue's gate directory")
     step.add_argument("--status", type=Path, required=True, help="the file events go to")
     step.add_argument("--log", type=Path, required=True, help="the file output goes to")
     step.add_argument("--workspace-root", type=Path, help="where sibling pins are relative to")
@@ -152,7 +153,7 @@ def _step(args: argparse.Namespace) -> None:
     signal.signal(signal.SIGTERM, stop)
     request = StepRequest(
         checkout=args.checkout.resolve(), tip=args.tip, base=args.base, branch=args.branch,
-        remote=args.remote, log=args.log, workspace_root=args.workspace_root,
+        url=args.url, log=args.log, state_dir=args.state_dir, workspace_root=args.workspace_root,
         protected=tuple(args.protect), allow_file_urls=args.allow_file_urls, ack=args.ack,
     )
     status = StatusWriter(args.status)

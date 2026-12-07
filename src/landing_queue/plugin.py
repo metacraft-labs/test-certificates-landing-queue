@@ -213,7 +213,7 @@ def parse_plugin(text: str) -> Plugin:
         raise PluginError("submodules.hosts must be a list of host names, such as \"github.com\"")
 
     hold = _hold_settings(data.get("hold", {}))
-    gate = _gate_settings(data.get("gate", {}))
+    gate = _gate_settings(data.get("gate", {}), hold.cap)
     if hold.cap < gate.timeout:
         raise PluginError(
             f"hold.cap ({hold.cap} s) is shorter than gate.timeout ({gate.timeout} s): "
@@ -231,20 +231,22 @@ def parse_plugin(text: str) -> Plugin:
     )
 
 
-def _gate_settings(table: dict[str, Any]) -> GateSettings:
-    """The ``[gate]`` table, validated."""
-    defaults = GateSettings()
+def _gate_settings(table: dict[str, Any], hold_cap: int) -> GateSettings:
+    """The ``[gate]`` table, validated. Without a timeout, the gate gets
+    the hold's cap: the longest gate the hold covers."""
     step = _command("gate.step", table["step"]) if "step" in table else None
     wrap = _command("gate.wrap", table["wrap"]) if "wrap" in table else ()
     timeout = (
         parse_duration("gate.timeout", table["timeout"]) if "timeout" in table
-        else defaults.timeout
+        else hold_cap
     )
     if timeout <= 0:
         raise PluginError("gate.timeout must be positive")
     certificate = table.get("certificate")
     if certificate is not None and (not isinstance(certificate, str) or not certificate):
         raise PluginError("gate.certificate must be a non-empty target name")
+    if certificate is not None and step is None:
+        raise PluginError("gate.certificate needs gate.step, the check that issues it")
     red_exit = table.get("red_exit", [])
     if not isinstance(red_exit, list) or not all(
         isinstance(code, int) and not isinstance(code, bool) and 1 <= code <= 128
