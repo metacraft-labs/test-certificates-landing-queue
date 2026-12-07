@@ -58,9 +58,15 @@ class LandingFixture(unittest.TestCase):
         snapshot = git(self.gate_dir, "rev-parse", f"origin/{name}")
         return Candidate(branch=name, snapshot=snapshot, arrived_at=T0.replace(minute=minute))
 
-    def land(self, gate, candidates, batch_max: int = 4):
+    def land(self, gate, candidates, batch_max: int = 4, diagnostics=()):
         return land(self.gate_dir, gate, candidates, self.sessions, "main", batch_max,
-                    self.root / "cache", self.strikes)
+                    self.root / "cache", self.strikes, diagnostics=diagnostics)
+
+    def red(self, log_text: str) -> GateOutcome:
+        """A red outcome whose gate log holds ``log_text``."""
+        log = self.root / f"gate-{len(list(self.root.glob('gate-*.log')))}.log"
+        log.write_text(log_text)
+        return GateOutcome(RED, "check", "the check failed", log=str(log))
 
 
 class Scripted:
@@ -225,20 +231,11 @@ class LandTest(LandingFixture):
         self.assertEqual([(b.candidate.branch, b.reason) for b in second.bounces],
                          [("a", "gate-timeout")])
 
-    def test_a_timed_out_batch_of_several_needs_attribution(self) -> None:
-        cands = [self.candidate(name, i) for i, name in enumerate("ab")]
-        result = self.land(Scripted(GateOutcome(TIMEOUT, "check")), cands)
-        self.assertTrue(result.unattributed)
-
-    def test_red_alone_bounces_and_red_of_several_needs_attribution(self) -> None:
+    def test_red_alone_bounces(self) -> None:
         a = self.candidate("a")
         red = GateOutcome(RED, "check", lines=("a.txt: bad",))
         alone = self.land(Scripted(red), [a])
         self.assertEqual([(b.candidate.branch, b.reason) for b in alone.bounces], [("a", RED)])
-        b = self.candidate("b", 1)
-        several = self.land(Scripted(red), [a, b])
-        self.assertEqual(several.bounces, [])
-        self.assertTrue(several.unattributed)
 
     def test_a_queue_error_alerts_and_bounces_no_one(self) -> None:
         a = self.candidate("a")
@@ -250,6 +247,104 @@ class LandTest(LandingFixture):
         gate = Scripted()
         result = self.land(gate, [])
         self.assertEqual((gate.calls, result.outcome), ([], None))
+
+
+NIM = r"^(?P<path>[^\s(]+\.nim)\(\d+, \d+\) Error:"
+
+
+class RedBatchTest(LandingFixture):
+    """T3: a red batch is attributed by diagnostics, else landed in order."""
+
+    def candidate(self, name: str, minute: int = 0, path: str | None = None) -> Candidate:
+        base = git(self.seed, "rev-parse", "main")
+        git(self.seed, "switch", "--quiet", "-C", name, base)
+        target = self.seed / (path or f"src/{name}.nim")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(name + "\n")
+        git(self.seed, "add", str(target.relative_to(self.seed)))
+        git(self.seed, "commit", "--quiet", "-m", name)
+        git(self.seed, "push", "--quiet", "--force", "origin", name)
+        git(self.seed, "switch", "--quiet", "main")
+        git(self.gate_dir, "fetch", "--quiet", "origin",
+            f"+refs/heads/{name}:refs/remotes/origin/{name}")
+        self.sessions[name] = f"host:{name}"
+        snapshot = git(self.gate_dir, "rev-parse", f"origin/{name}")
+        return Candidate(branch=name, snapshot=snapshot, arrived_at=T0.replace(minute=minute))
+
+    def names_in(self, tip: str, base: str) -> list[str]:
+        """The candidates a gated tip merged, by the files they added."""
+        out = git(self.gate_dir, "diff", "--name-only", base, tip)
+        return sorted(Path(line).stem for line in out.splitlines())
+
+    def test_one_candidate_named_by_the_diagnostics_is_bounced_and_the_rest_land(self) -> None:
+        cands = [self.candidate(name, i) for i, name in enumerate("abcd")]
+        gate = Scripted(self.red("src/c.nim(3, 1) Error: undeclared identifier\n"),
+                        GateOutcome(LANDED), push=self.gate_dir)
+        result = self.land(gate, cands, diagnostics=(NIM,))
+        self.assertEqual([(b.candidate.branch, b.reason) for b in result.bounces], [("c", RED)])
+        self.assertEqual(result.bounces[0].paths, ("src/c.nim",))
+        self.assertEqual(len(gate.calls), 2)  # the batch, then one re-gate
+        self.assertEqual(self.names_in(*gate.calls[1]), ["a", "b", "d"])
+        self.assertEqual(sorted(b for b, _ in result.landed), ["a", "b", "d"])
+
+    def test_an_interaction_lands_the_batch_in_order(self) -> None:
+        cands = [self.candidate(name, i) for i, name in enumerate("abcd")]
+        gate = Scripted(self.red("src/z.nim(1, 1) Error: nobody's file\n"),
+                        GateOutcome(LANDED), self.red("src/b.nim(1, 1) Error: x\n"),
+                        GateOutcome(LANDED), GateOutcome(LANDED), push=self.gate_dir)
+        result = self.land(gate, cands, diagnostics=(NIM,))
+        self.assertEqual(len(gate.calls), 5)
+        self.assertEqual([self.names_in(*call) for call in gate.calls[1:]],
+                         [["a"], ["b"], ["c"], ["d"]])
+        self.assertEqual([(b.candidate.branch, b.reason) for b in result.bounces], [("b", RED)])
+        self.assertEqual([b for b, _ in result.landed], ["a", "c", "d"])
+        # Each lands on the one before: c's gate was built on a's landing.
+        self.assertEqual(gate.calls[3][1], gate.calls[1][0])
+
+    def test_a_red_re_gate_falls_back_to_landing_in_order(self) -> None:
+        cands = [self.candidate(name, i) for i, name in enumerate("abc")]
+        gate = Scripted(self.red("src/c.nim(1, 1) Error: x\n"),
+                        self.red("src/a.nim(1, 1) Error: also\n"),
+                        self.red("src/a.nim(1, 1) Error: also\n"), GateOutcome(LANDED),
+                        push=self.gate_dir)
+        result = self.land(gate, cands, diagnostics=(NIM,))
+        self.assertEqual([self.names_in(*call) for call in gate.calls],
+                         [["a", "b", "c"], ["a", "b"], ["a"], ["b"]])
+        self.assertEqual([b.candidate.branch for b in result.bounces], ["c", "a"])
+        self.assertEqual([b for b, _ in result.landed], ["b"])
+
+    def test_a_timed_out_batch_lands_in_order(self) -> None:
+        cands = [self.candidate(name, i) for i, name in enumerate("ab")]
+        gate = Scripted(GateOutcome(TIMEOUT, "check"), GateOutcome(LANDED), GateOutcome(LANDED),
+                        push=self.gate_dir)
+        result = self.land(gate, cands, diagnostics=(NIM,))
+        self.assertEqual([self.names_in(*call) for call in gate.calls], [["a", "b"], ["a"], ["b"]])
+        self.assertEqual([b for b, _ in result.landed], ["a", "b"])
+        self.assertEqual(self.strikes.timeouts, {})
+
+    def test_without_diagnostics_a_red_batch_lands_in_order(self) -> None:
+        cands = [self.candidate(name, i) for i, name in enumerate("ab")]
+        gate = Scripted(self.red("src/a.nim(1, 1) Error: x\n"), self.red("x\n"),
+                        GateOutcome(LANDED), push=self.gate_dir)
+        result = self.land(gate, cands)
+        self.assertEqual(len(gate.calls), 3)
+        self.assertEqual([b.candidate.branch for b in result.bounces], ["a"])
+
+    def test_in_order_a_no_verdict_single_is_struck_and_the_rest_go_on(self) -> None:
+        cands = [self.candidate(name, i) for i, name in enumerate("ab")]
+        gate = Scripted(self.red("x\n"), GateOutcome(NO_VERDICT, "environment", "trouble"),
+                        GateOutcome(LANDED), push=self.gate_dir)
+        result = self.land(gate, cands, diagnostics=(NIM,))
+        self.assertEqual([b for b, _ in result.landed], ["b"])
+        self.assertIn(cands[0].snapshot, self.strikes.no_verdict)
+        self.assertEqual(len(result.alerts), 1)
+
+    def test_in_order_a_queue_error_stops_the_round(self) -> None:
+        cands = [self.candidate(name, i) for i, name in enumerate("ab")]
+        gate = Scripted(self.red("x\n"), GateOutcome(QUEUE_ERROR, "git-dir", "broken"))
+        result = self.land(gate, cands, diagnostics=(NIM,))
+        self.assertEqual(len(gate.calls), 2)
+        self.assertIn("broken", result.alerts[0])
 
 
 class StrikesTest(unittest.TestCase):

@@ -59,6 +59,7 @@ _SCHEMA: dict[str, frozenset[str] | None] = {
     "siblings": frozenset({"pins"}),
     "submodules": frozenset({"hosts"}),
     "hold": frozenset({"cap", "gap", "ttl", "renew", "refuse"}),
+    "diagnostics": frozenset({"patterns"}),
     "gate": frozenset({
         "step", "wrap", "timeout", "certificate", "red_exit",
         "red_patterns", "infra_patterns", "transient_patterns",
@@ -97,6 +98,10 @@ class Plugin:
             "Throughput"); 4 unless the project states its own.
         hold: The hold settings (``[hold]``): the policy's values unless
             the project states its own. See :mod:`landing_queue.hold`.
+        diagnostics: Regular expressions over a red gate's log, each with
+            a ``path`` group naming a failing file (``[diagnostics]
+            patterns``), for attributing a red batch. See
+            :mod:`landing_queue.attribution`.
         gate: The gate settings (``[gate]``). See :mod:`landing_queue.gate`.
             ``hold.cap`` is never shorter than ``gate.timeout``, so a
             hold cannot lapse while the first gate of a streak runs.
@@ -109,6 +114,7 @@ class Plugin:
     batch_max: int = 4
     submodule_hosts: tuple[str, ...] = ()
     gate: GateSettings = field(default_factory=GateSettings)
+    diagnostics: tuple[str, ...] = ()
 
 
 def load_plugin(repo: Path, revision: str) -> Plugin:
@@ -221,6 +227,7 @@ def parse_plugin(text: str) -> Plugin:
         )
 
     return Plugin(
+        diagnostics=_diagnostics(data.get("diagnostics", {})),
         landing_branch=landing_branch,
         batch_max=batch_max,
         submodule_hosts=tuple(hosts),
@@ -229,6 +236,23 @@ def parse_plugin(text: str) -> Plugin:
         hold=hold,
         gate=gate,
     )
+
+
+def _diagnostics(table: dict[str, Any]) -> tuple[str, ...]:
+    """The ``[diagnostics]`` patterns, each a regular expression with a
+    ``path`` group."""
+    patterns = table.get("patterns", [])
+    if not isinstance(patterns, list) or not all(isinstance(p, str) and p for p in patterns):
+        raise PluginError("diagnostics.patterns must be a list of regular expressions")
+    for pattern in patterns:
+        try:
+            compiled = re.compile(pattern, re.MULTILINE)
+        except re.error as error:
+            raise PluginError(f"diagnostics.patterns: {pattern!r} is not a regular expression: "
+                              f"{error}")
+        if "path" not in compiled.groupindex:
+            raise PluginError(f"diagnostics.patterns: {pattern!r} needs a 'path' group")
+    return tuple(patterns)
 
 
 def _gate_settings(table: dict[str, Any], hold_cap: int) -> GateSettings:

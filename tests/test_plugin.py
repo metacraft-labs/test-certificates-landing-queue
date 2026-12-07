@@ -191,6 +191,31 @@ cap = "90m"
                 self.assertRefused(MINIMAL + f"[gate]\n{body}\n", fragment)
 
 
+class DiagnosticsTableTest(unittest.TestCase):
+    def test_no_patterns_by_default(self) -> None:
+        self.assertEqual(parse_plugin(MINIMAL).diagnostics, ())
+
+    def test_patterns(self) -> None:
+        plugin = parse_plugin(MINIMAL + """
+[diagnostics]
+patterns = ['^(?P<path>[^\\s(]+\\.nim)\\(\\d+, \\d+\\) Error:',
+            '^  File "(?P<path>[^"]+\\.py)", line \\d+']
+""")
+        self.assertEqual(len(plugin.diagnostics), 2)
+        self.assertIn("(?P<path>", plugin.diagnostics[0])
+
+    def test_patterns_are_validated(self) -> None:
+        for body, fragment in (
+            ("patterns = 'x'", "diagnostics.patterns"),
+            ("patterns = ['(']", "not a regular expression"),
+            ("patterns = ['no group']", "a 'path' group"),
+            ("colour = 1", "unknown key 'diagnostics.colour'"),
+        ):
+            with self.subTest(body=body), self.assertRaises(PluginError) as caught:
+                parse_plugin(MINIMAL + f"[diagnostics]\n{body}\n")
+            self.assertIn(fragment, str(caught.exception))
+
+
 class DurationTest(unittest.TestCase):
     def test_accepted_forms(self) -> None:
         for value, seconds in ((90, 90), (0, 0), ("45s", 45), ("90m", 5400), ("2h", 7200),
