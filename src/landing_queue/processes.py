@@ -79,6 +79,19 @@ def parent_pid(pid: int) -> int | None:
         return None
 
 
+def environment_holds(pid: int, name: str, value: str) -> bool:
+    """Whether a local process was started with ``name=value`` in its
+    environment (``/proc/<pid>/environ``, readable for one's own
+    processes); ``False`` when it cannot be read, as off Linux."""
+    if not _proc_is_ours():
+        return False
+    try:
+        data = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return False
+    return f"{name}={value}".encode() in data.split(b"\0")
+
+
 def process_exists(pid: int) -> bool:
     """Whether a process with this id exists here, under any user (kill(2), signal 0)."""
     if pid <= 0 or pid >= _MAX_PID:

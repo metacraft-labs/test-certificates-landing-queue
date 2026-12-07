@@ -128,6 +128,7 @@ import json
 import os
 import re
 import shutil
+import secrets
 import signal
 import stat
 import subprocess
@@ -1191,6 +1192,14 @@ def _children_of(parent: int) -> list[int]:
     return children
 
 
+#: The variable carrying each gate's random token to the processes its
+#: step starts, the proof that a reported process group is the gate's.
+GATE_TOKEN_VARIABLE = "LANDING_QUEUE_GATE_TOKEN"
+
+#: How long the runner waits for the process groups it killed to be gone.
+_KILL_WAIT = 5.0
+
+
 def stop_group(pgid: int, grace: float) -> None:
     """SIGTERM a process group, then SIGKILL it after ``grace`` seconds."""
     try:
@@ -1534,6 +1543,9 @@ class GateRunner:
         )
         if self.keeper is not None:
             env.update(self.keeper.exemption_env())
+        # This gate's mark on every process the step starts (_note_children).
+        token = secrets.token_hex(16)
+        env[GATE_TOKEN_VARIABLE] = token
 
         launched = self._clock()
         oom_before: dict[str, int] = {}
@@ -1563,7 +1575,7 @@ class GateRunner:
             while True:
                 offset = self._read_events(status_path, offset, events)
                 now = self._clock()
-                self._note_children(events, step_identity, children)
+                self._note_children(events, step_identity, children, token)
                 if started_at is None:
                     start = next((e for e in events if e.get("event") == "started"), None)
                     if start is not None:
@@ -1602,7 +1614,7 @@ class GateRunner:
         else:
             # The step has exited; anything it left running goes now.
             self._read_events(status_path, offset, events)
-            self._note_children(events, step_identity, children)
+            self._note_children(events, step_identity, children, token)
             self._stop_all(process, step_identity, children, 0.0)
         hold.end()
         self._read_events(status_path, offset, events)
@@ -1727,13 +1739,19 @@ class GateRunner:
 
     @staticmethod
     def _note_children(events: list[dict], step: processes.ProcessIdentity | None,
-                       children: dict[int, processes.ProcessIdentity]) -> None:
+                       children: dict[int, processes.ProcessIdentity],
+                       token: str | None = None) -> None:
         """Record the check's process groups the step reported.
 
         The status file can be written by anything the check runs, so a
-        reported group counts only if its leader is a child of the step,
-        and is remembered with its start time, so a pid reused later is
-        never killed.
+        reported group counts only with proof that it is this gate's: its
+        leader is a child of the step, or, since a step its check killed
+        hands its children to another parent before the report is read,
+        the leader was started with this gate's random token in its
+        environment (:data:`GATE_TOKEN_VARIABLE`), which only processes
+        the step started can carry, and no earlier than the step. It is
+        remembered with its start time, so a pid reused later is never
+        killed.
         """
         if step is None or not step.start:
             return
@@ -1741,11 +1759,14 @@ class GateRunner:
             pgid = event.get("pgid") if event.get("event") == "child" else None
             if type(pgid) is not int or pgid <= 1 or pgid in children or pgid == os.getpgrp():
                 continue
-            if processes.parent_pid(pgid) != step.pid:
-                continue
             identity = processes.local_identity(pgid)
-            if identity.start:
-                children[pgid] = identity
+            if not identity.start:
+                continue
+            if processes.parent_pid(pgid) != step.pid and not (
+                    token and identity.start >= step.start
+                    and processes.environment_holds(pgid, GATE_TOKEN_VARIABLE, token)):
+                continue
+            children[pgid] = identity
 
     def _stop_all(self, process: subprocess.Popen, step: processes.ProcessIdentity | None,
                   children: dict[int, processes.ProcessIdentity], grace: float) -> None:
@@ -1786,6 +1807,12 @@ class GateRunner:
             process.wait(timeout=10)
         except subprocess.TimeoutExpired:
             pass
+        # SIGKILL is delivered, not awaited: wait (bounded) until the killed
+        # groups are gone, so nothing of the gate still runs, or writes into
+        # its directories, once run() has returned.
+        end = time.monotonic() + _KILL_WAIT
+        while time.monotonic() < end and any(_group_exists(g) for g in groups):
+            time.sleep(0.02)
 
     def _push_url(self) -> str:
         url = gitcmd.git(self.checkout, "remote", "get-url", "--push", self.remote)

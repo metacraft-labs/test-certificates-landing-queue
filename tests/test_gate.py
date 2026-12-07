@@ -30,7 +30,7 @@ from unittest import mock
 
 from gitfixture import Scratch, git, pin_git_environment
 
-from landing_queue import gate
+from landing_queue import gate, processes
 from landing_queue.gate import (
     LANDED, LOST_RACE, NO_VERDICT, QUEUE_ERROR, RED, TIMEOUT,
     GateRunner, StatusWriter, StepRequest, run_step,
@@ -738,7 +738,8 @@ class RunnerTest(GateFixture):
         keeper = HoldKeeper(self.gate_dir, "origin", "test-queue", HoldSettings(),
                             self.events.append)
         return GateRunner(self.gate_dir, "origin", "main", settings, keeper,
-                          self.root / "work", self.events.append, poll=0.05, **more)
+                          self.root / "work", self.events.append,
+                          poll=more.pop("poll", 0.05), **more)
 
     def holds_on_origin(self) -> list[str]:
         out = git(self.origin, "for-each-ref", "--format=%(refname)", "refs/landing/hold/")
@@ -914,6 +915,27 @@ class RunnerTest(GateFixture):
         tip, base = self.batch_tip()
         outcome = runner.run(tip, base)
         self.assertEqual((outcome.kind, outcome.detail), (NO_VERDICT, "killed"))
+
+    def test_a_check_that_kills_its_step_does_not_outlive_the_gate(self) -> None:
+        # Once its step is dead, the check is no longer the step's child; it
+        # is still the gate's, and run() returns only once it is gone.
+        pid_file = self.root / "check.pid"
+        self.wrapped_check(textwrap.dedent(f"""
+            import os, signal, time
+            open({str(pid_file)!r}, "w").write(str(os.getpid()))
+            # At once: the gate reads the step's report of this group only
+            # after the step is dead, when this is no longer its child.
+            os.kill(os.getppid(), signal.SIGKILL)
+            time.sleep(60)
+        """))
+        # A slow poll, so the runner always reads the report after the step
+        # died, when the check's parent is no longer the step.
+        runner = self.runner((), poll=2.0)
+        tip, base = self.batch_tip()
+        outcome = runner.run(tip, base)
+        self.assertEqual((outcome.kind, outcome.detail), (NO_VERDICT, "killed"))
+        pid = int(pid_file.read_text())
+        self.assertFalse(processes.process_exists(pid), "the check outlived run()")
 
     def test_a_forged_queue_error_does_not_stop_the_queue(self) -> None:
         # Written by the check, which then kills the step.

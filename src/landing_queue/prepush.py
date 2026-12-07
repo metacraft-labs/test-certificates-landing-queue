@@ -33,10 +33,7 @@ the registry describes the branches on the project's remote.
 **The plug-in** is read from the landing branch as last fetched from that
 remote (``refs/remotes/<remote>/<landing_branch>``), never from a pushed
 commit while that ref exists, so a candidate cannot weaken the checks it
-is judged by. The branch's name comes from the remote's default branch, or,
-in a clone that recorded none (a single-branch clone), from a pushed
-commit; only a clone without the landing branch's ref uses a pushed
-commit's own plug-in.
+is judged by (see :func:`_plugin` for how the branch is found).
 A repository with no valid plug-in is not managed, and the hook says
 nothing.
 
@@ -85,41 +82,65 @@ def _store_timeout(environ: Mapping[str, str]) -> float:
 Ref = tuple[str, str, str, str]
 
 
-def _plugin(checkout: Path, remote: str, refs: Sequence[Ref]) -> Plugin | None:
-    """The plug-in from the landing branch as last fetched from ``remote``.
+def _plugin(checkout: Path, remote: str, refs: Sequence[Ref]) -> tuple[Plugin | None, str]:
+    """The plug-in from the landing branch as last fetched from ``remote``,
+    and, when there is none, one line saying where it was looked for.
 
-    The landing branch's name comes from the remote's default branch as
-    last fetched, or, in a clone that recorded none (a single-branch
-    clone), from a pushed commit's plug-in; the plug-in itself is then read
-    from that branch's remote-tracking ref. Only when the clone has no such
-    ref is a pushed commit's own plug-in used. ``None`` when no valid
-    plug-in is found.
+    A branch name is taken from the remote's default branch as last fetched
+    (``refs/remotes/<remote>/HEAD``), from the pushed branches, then from
+    each pushed commit's plug-in, and
+    accepted only when ``refs/remotes/<remote>/<name>`` exists and the
+    plug-in there names that same branch: the plug-in then comes from that
+    ref, never from a pushed commit, so a candidate cannot weaken its own
+    checks. The default branch need not be the landing branch, nor hold a
+    plug-in (a product repository defaults to ``stable`` and lands on
+    ``dev``). Only when no named branch has a remote-tracking ref at all is
+    a pushed commit's own plug-in used.
     """
-    tracking = f"refs/remotes/{remote}/HEAD"
-    if gitcmd.try_git(checkout, "rev-parse", "--verify", "--quiet", tracking):
+    def load(revision: str) -> Plugin | None:
         try:
-            first = load_plugin(checkout, tracking)
+            return load_plugin(checkout, revision)
         except PluginError:
             return None
-    else:
-        first = None
-        for _, local, _, _ in refs:
-            if hookenv.is_zero(local):
-                continue
-            try:
-                first = load_plugin(checkout, local)
-                break
-            except PluginError:
-                continue
-        if first is None:
-            return None
-    landing = f"refs/remotes/{remote}/{first.landing_branch}"
-    if not gitcmd.try_git(checkout, "rev-parse", "--verify", "--quiet", landing):
-        return first
-    try:
-        return load_plugin(checkout, landing)
-    except PluginError:
-        return first
+
+    def tracked(name: str) -> bool:
+        return bool(gitcmd.try_git(checkout, "rev-parse", "--verify", "--quiet",
+                                   f"refs/remotes/{remote}/{name}"))
+
+    names: list[str] = []
+    default = load(f"refs/remotes/{remote}/HEAD")
+    if default is not None:
+        names.append(default.landing_branch)
+    # The pushed branches themselves: a push to the landing branch finds
+    # its plug-in there even when the default branch has none and a pushed
+    # commit names another branch.
+    names += [ref[len("refs/heads/"):] for _, _, ref, _ in refs if ref.startswith("refs/heads/")]
+    own: Plugin | None = None
+    named: list[str] = [default.landing_branch] if default is not None else []
+    for _, local, _, _ in refs:
+        if hookenv.is_zero(local):
+            continue
+        found = load(local)
+        if found is not None:
+            own = own or found
+            names.append(found.landing_branch)
+            named.append(found.landing_branch)
+    for name in dict.fromkeys(names):
+        if not tracked(name):
+            continue
+        at_tip = load(f"refs/remotes/{remote}/{name}")
+        if at_tip is not None and at_tip.landing_branch == name:
+            return at_tip, ""
+    if own is not None and not any(tracked(name) for name in named):
+        return own, ""
+    if default is None and own is None:
+        return None, ""  # no plug-in anywhere: a repository the queue does not manage
+    head = gitcmd.try_git(checkout, "symbolic-ref", "--quiet", "--short",
+                          f"refs/remotes/{remote}/HEAD")
+    return None, (f"cannot confirm the landing branch's plug-in: the branch named by "
+                  f"{remote}'s default branch{' (' + head + ')' if head else ''} or the pushed "
+                  f"commits ({', '.join(dict.fromkeys(named))}) has no plug-in naming it as "
+                  "last fetched, so the landing queue's checks were skipped; fetch it")
 
 
 def _contains(checkout: Path, descendant: str, ancestor: str) -> bool:
@@ -164,7 +185,14 @@ class _StoreView:
 def _read_store(store_dir: str, branch: str, repo: str, branches: Sequence[str],
                 timeout: float) -> _StoreView:
     """Raises: StoreError, QueueConfigError, RegistryError, UnicodeDecodeError."""
-    store = RecordStore(Path(store_dir), branch=branch, timeout=timeout)
+    # A failed fetch is followed by an ls-remote, so each gets half: the
+    # whole read stays within ``timeout``.
+    store = RecordStore(Path(store_dir), branch=branch, timeout=timeout / 2)
+    try:
+        # Private refs a hook interrupted mid-read left behind (best effort).
+        store.prune_private_refs()
+    except (StoreError, gitcmd.GitError):
+        pass
     with store.snapshot() as snap:
         mode = parse_mode(snap.read(config_path(repo)), config_path(repo))
         entries: dict[str, BranchEntry | None] = {}
@@ -193,8 +221,12 @@ def check_push(
     branches = [ref[len("refs/heads/"):] for _, _, ref, _ in refs if ref.startswith("refs/heads/")]
     if not branches:
         return 0
-    plugin = _plugin(checkout, project, refs)
+    plugin, missing = _plugin(checkout, project, refs)
     if plugin is None:
+        # Said only when a plug-in was seen but none could be trusted; a
+        # repository with none anywhere is simply not managed.
+        if missing:
+            say(missing)
         return 0
     status = 0
     repo = hookenv.repo_name(url, environ)

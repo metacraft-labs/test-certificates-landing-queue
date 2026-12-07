@@ -20,7 +20,8 @@ whatever was pushed.
 
 **The record store** is the clone named by ``LANDING_STORE``, or else a
 ``.repro/records`` in the checkout or a directory above it. Its branch is
-``LANDING_STORE_BRANCH``, or else the clone's default (``origin/HEAD``).
+``LANDING_STORE_BRANCH``, or else the branch the clone's checkout tracks,
+or else the clone's default (``origin/HEAD``).
 
 **The repository's name** in the store is ``LANDING_REPO``, or else the
 last component of the remote's url, without ``.git``. Only a push to the
@@ -138,14 +139,14 @@ def store_branch(store, environ):
     named = environ.get("LANDING_STORE_BRANCH", "")
     if named:
         return named
-    status, ref = run_git(store, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
-    if status == 0 and ref.startswith("refs/remotes/origin/"):
-        return ref[len("refs/remotes/origin/"):]
-    # A clone made without a default branch recorded (git init and fetch):
-    # the branch its checkout tracks.
+    # The branch the clone's checkout tracks: a deliberate choice (a clone
+    # made with -b), which may differ from the store's default branch.
     status, upstream = run_git(store, "rev-parse", "--symbolic-full-name", "@{upstream}")
     if status == 0 and upstream.startswith("refs/remotes/origin/"):
         return upstream[len("refs/remotes/origin/"):]
+    status, ref = run_git(store, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
+    if status == 0 and ref.startswith("refs/remotes/origin/"):
+        return ref[len("refs/remotes/origin/"):]
     return None
 
 

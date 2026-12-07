@@ -168,6 +168,27 @@ class HoldTest(HookFixture):
         self.assertLess(done.stderr.index("held by gate-1"),
                         done.stderr.index("cannot read the record store"))
 
+    def test_the_hold_warning_comes_before_the_store_answers(self) -> None:
+        now = int(time.time())
+        self.hold("gate-1", now - 60, now + 120)
+        git(self.records, "remote", "set-url", "origin", "ssh://store.invalid/records.git")
+        env = {**git_env(), **self.env, "GIT_SSH_COMMAND": "sleep 60 #",
+               "LANDING_STORE_TIMEOUT": "12"}
+        local = self.commit("a.txt")
+        started = time.monotonic()
+        hook = subprocess.Popen(
+            [sys.executable, str(LAUNCHER), "origin", str(self.origin)], cwd=self.work,
+            stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        hook.stdin.write(f"refs/heads/main {local} refs/heads/main {'0' * 40}\n")
+        hook.stdin.close()
+        first = hook.stderr.readline()
+        took = time.monotonic() - started
+        hook.stderr.read()
+        hook.stderr.close()
+        hook.wait(timeout=60)
+        self.assertIn("held by gate-1", first)
+        self.assertLess(took, 6)
+
     def test_a_push_to_another_remote_is_not_judged(self) -> None:
         now = int(time.time())
         self.hold("gate-1", now - 60, now + 120)
@@ -374,6 +395,96 @@ class R1Test(HookFixture):
         done = self.push(":feat")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("landing-queue close", done.stderr)
+
+
+class DefaultBranchWithoutPluginTest(HookFixture):
+    """A remote whose default branch is not the landing branch and has no
+    plug-in (a product repository defaults to stable and lands on dev):
+    land-queue3's repro."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        first = git(self.work, "rev-parse", "origin/main~1")
+        git(self.work, "push", "--quiet", "--no-verify", "origin",
+            f"{first}:refs/heads/stable")
+        git(self.origin, "symbolic-ref", "HEAD", "refs/heads/stable")
+        git(self.work, "fetch", "--quiet", "origin")
+        git(self.work, "remote", "set-head", "origin", "stable")
+        self.register("feat")
+        git(self.work, "switch", "--quiet", "-c", "feat", "origin/main")
+        self.first = self.commit("f.txt")
+        self.assertEqual(self.push("feat").returncode, 0)
+
+    def test_a_rewrite_of_a_registered_branch_is_still_refused(self) -> None:
+        git(self.work, "commit", "--quiet", "--amend", "-m", "rewritten")
+        done = self.push("+feat")
+        self.assertNotEqual(done.returncode, 0, done.stderr)
+        self.assertIn("merge, do not rebase", done.stderr)
+
+    def test_a_hold_on_the_landing_branch_still_warns(self) -> None:
+        now = int(time.time())
+        self.hold("gate-1", now - 60, now + 120)
+        done = self.push("HEAD:main")
+        self.assertIn("held by gate-1", done.stderr)
+
+
+class NoDefaultBranchTest(HookFixture):
+    refuse = "true"
+
+    def test_a_candidate_cannot_switch_the_checks_off_without_origin_head(self) -> None:
+        # No origin/HEAD: the pushed branch (main) is tracked and its own
+        # plug-in names it, so that one counts, not the candidate's.
+        git(self.work, "remote", "set-head", "origin", "--delete")
+        now = int(time.time())
+        self.hold("gate-1", now - 60, now + 120)
+        before = self.remote_tip("main")
+        self.commit(".landing-queue.toml",
+                    'landing_branch = "zzz"\n[hold]\nrefuse = false\n')
+        done = self.push("HEAD:main")
+        self.assertNotEqual(done.returncode, 0, done.stderr)
+        self.assertIn("landing on main (held by gate-1", done.stderr)
+        self.assertEqual(self.remote_tip("main"), before)
+
+
+class ProjectRemoteTest(HookFixture):
+    def setUp(self) -> None:
+        super().setUp()
+        self.register("feat")
+        git(self.work, "switch", "--quiet", "-c", "feat")
+        self.commit("f.txt")
+        self.assertEqual(self.push("feat").returncode, 0)
+        git(self.work, "commit", "--quiet", "--amend", "-m", "rewritten")
+
+    def test_a_push_by_the_project_s_url_is_judged(self) -> None:
+        done = subprocess.run(["git", "push", str(self.origin), "+feat"], cwd=self.work,
+                              text=True, capture_output=True, env={**git_env(), **self.env})
+        self.assertNotEqual(done.returncode, 0, done.stderr)
+        self.assertIn("merge, do not rebase", done.stderr)
+
+    def test_landing_remote_names_the_project_s_remote(self) -> None:
+        git(self.work, "remote", "rename", "origin", "upstream")
+        fork = self.root / "fork.git"
+        git(self.root, "clone", "--quiet", "--bare", str(self.origin), str(fork))
+        git(self.work, "remote", "add", "origin", str(fork))
+        env = {**git_env(), **self.env, "LANDING_REMOTE": "upstream"}
+        to_fork = subprocess.run(["git", "push", "origin", "+feat"], cwd=self.work, text=True,
+                                 capture_output=True, env=env)
+        self.assertEqual(to_fork.returncode, 0, to_fork.stderr)
+        to_project = subprocess.run(["git", "push", "upstream", "+feat"], cwd=self.work,
+                                    text=True, capture_output=True, env=env)
+        self.assertNotEqual(to_project.returncode, 0, to_project.stderr)
+        self.assertIn("merge, do not rebase", to_project.stderr)
+
+    def test_the_second_of_two_registered_branches_is_checked(self) -> None:
+        git(self.work, "switch", "--quiet", "-c", "good", "origin/main")
+        self.register("good")
+        self.commit("g.txt")
+        self.assertEqual(self.push("good").returncode, 0)
+        self.commit("g2.txt")
+        done = self.push("good", "+feat")
+        self.assertNotEqual(done.returncode, 0, done.stderr)
+        self.assertIn("refused: feat is registered", done.stderr)
+        self.assertNotIn("refused: good", done.stderr)
 
 
 class PrekChannelTest(HookFixture):
