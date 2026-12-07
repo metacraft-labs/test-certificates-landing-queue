@@ -39,6 +39,29 @@ class DiagnosticPathsTest(unittest.TestCase):
         self.assertTrue(found.foreign)
         self.assertTrue(diagnostic_paths("../up.nim(1, 1) Error: x\n", (NIM,), "/gate").foreign)
 
+    def test_symlinks_relative_checkouts_and_backslashes(self) -> None:
+        import os, tempfile
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+            real = os.path.join(tmp, "real")
+            os.makedirs(os.path.join(real, "src"))
+            link = os.path.join(tmp, "link")
+            os.symlink(real, link)
+            log = f"{real}/src/a.nim(1, 1) Error: x\n"
+            self.assertEqual(diagnostic_paths(log, (NIM,), link).paths, frozenset({"src/a.nim"}))
+            climb = "../real/src/a.nim(1, 1) Error: x\n"
+            self.assertEqual(diagnostic_paths(climb, (NIM,), real).paths,
+                             frozenset({"src/a.nim"}))
+            cwd = os.getcwd()
+            os.chdir(real)
+            try:
+                found = diagnostic_paths(log, (NIM,), ".")
+            finally:
+                os.chdir(cwd)
+            self.assertEqual(found.paths, frozenset({"src/a.nim"}))
+        windows = "src\\win.nim(1, 1) Error: x\n"
+        self.assertEqual(diagnostic_paths(windows, (NIM,), "/gate").paths,
+                         frozenset({"src/win.nim"}))
+
     def test_no_match_is_no_diagnostics(self) -> None:
         found = diagnostic_paths("all broken\n", (NIM,), "/gate")
         self.assertEqual(found.paths, frozenset())

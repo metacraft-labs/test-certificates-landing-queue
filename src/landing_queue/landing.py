@@ -28,8 +28,16 @@ together for one round:
   others are gated again, once, without it. Otherwise, and when that
   re-gate is red too, or the batch timed out, the batch lands one
   candidate at a time in arrival order: merged on the tip, gated, pushed;
-  a red one is bounced and the rest go on. That costs at most as many
-  gates as the batch has candidates, with no subset search.
+  a red one is bounced and the rest go on. A red batch therefore costs
+  at most the batch's gate, one re-gate and one gate per candidate, plus
+  the round's lost races, with no subset search. A candidate carried by
+  another's merge goes with it, and one whose snapshot contains the
+  blamed candidate's is not re-gated: it waits for the next round.
+* **One verdict per candidate.** A round may build several batches, and
+  what a later batch says about a candidate replaces what an earlier one
+  said. When the round ends, a candidate the landing branch now contains
+  counts as landed, whatever an earlier batch or gate said about it: a
+  bounced or left-out candidate whose commits landed inside another's.
 
 A red gate of one candidate bounces that candidate.
 """
@@ -100,6 +108,7 @@ class LandingResult:
         alerts: Lines for the owner.
         lost_races: Lost races in this attempt.
         gates: Gates run.
+        landed_tip: The tip of the last batch that landed, or ``None``.
     """
 
     batch: Batch | None = None
@@ -113,16 +122,57 @@ class LandingResult:
     alerts: list[str] = field(default_factory=list)
     lost_races: int = 0
     gates: int = 0
+    landed_tip: str | None = None
 
     def take(self, batch: Batch) -> None:
-        """Gather what a newly built batch says about its candidates."""
+        """Gather what a newly built batch says about its candidates.
+
+        Its verdict on a candidate replaces any earlier batch's: a
+        candidate left out on one tip may merge on the next.
+        """
         self.batch = batch
-        seen = {item.snapshot for item in self.left_out}
-        self.left_out += [item for item in batch.left_out if item.snapshot not in seen]
-        seen = {item.snapshot for item in self.postponed} | seen
-        self.postponed += [item for item in batch.postponed if item.snapshot not in seen]
-        seen = {item.snapshot for item in self.already_landed}
-        self.already_landed += [c for c in batch.already_landed if c.snapshot not in seen]
+        considered = {(item.branch, item.snapshot) for item in (
+            *batch.merged, *batch.carried, *batch.left_out, *batch.postponed,
+            *batch.already_landed)}
+
+        def kept(items):
+            return [item for item in items if (item.branch, item.snapshot) not in considered]
+
+        self.left_out = kept(self.left_out) + list(batch.left_out)
+        self.postponed = kept(self.postponed) + list(batch.postponed)
+        self.already_landed = kept(self.already_landed) + list(batch.already_landed)
+
+    def settle(self, checkout: Path, strikes: Strikes, candidates: Iterable[Candidate]) -> None:
+        """At the end of the round: a candidate the last landed tip
+        contains has landed, whatever was said about it before, and also
+        when no batch said anything (one carried by a merge that landed
+        alone). One already on the landing branch before is not counted
+        again."""
+        if self.landed_tip is None:
+            return
+
+        def contained(snapshot: str) -> bool:
+            try:
+                return gitcmd.run(checkout, "merge-base", "--is-ancestor", snapshot,
+                                  self.landed_tip, timeout=60).returncode == 0
+            except gitcmd.GitError:
+                return False
+
+        landed = set(self.landed)
+        before = {(c.branch, c.snapshot) for c in self.already_landed}
+        for item in [*(b.candidate for b in self.bounces), *self.left_out, *self.postponed,
+                     *candidates]:
+            if (item.branch, item.snapshot) in before:
+                continue
+            key = (item.branch, item.snapshot)
+            if key not in landed and contained(item.snapshot):
+                self.landed.append(key)
+                landed.add(key)
+                strikes.forget(item.snapshot)
+        self.bounces = [b for b in self.bounces
+                        if (b.candidate.branch, b.candidate.snapshot) not in landed]
+        self.left_out = [i for i in self.left_out if (i.branch, i.snapshot) not in landed]
+        self.postponed = [i for i in self.postponed if (i.branch, i.snapshot) not in landed]
 
 
 def fetch_landing_tip(checkout: Path, remote: str, branch: str) -> str:
@@ -174,9 +224,34 @@ def land(
         LandingError: the landing tip cannot be fetched.
         batch.BatchError: the batch cannot be built (a queue error).
     """
-    candidates = list(candidates)
-    limit = batch_max
     result = LandingResult()
+    candidates = list(candidates)
+    try:
+        _land(result, checkout, gate, list(candidates), sessions, landing_branch, batch_max,
+              cache_dir, strikes, remote, submodule_hosts, allow_file_urls, deadline,
+              diagnostics)
+    finally:
+        result.settle(checkout, strikes, candidates)
+    return result
+
+
+def _land(
+    result: LandingResult,
+    checkout: Path,
+    gate: Callable[[str, str], GateOutcome],
+    candidates: list[Candidate],
+    sessions: Mapping[str, str],
+    landing_branch: str,
+    batch_max: int,
+    cache_dir: Path,
+    strikes: Strikes,
+    remote: str,
+    submodule_hosts: Iterable[str],
+    allow_file_urls: bool,
+    deadline: float | None,
+    diagnostics: Sequence[str],
+) -> None:
+    limit = batch_max
     # A candidate that got no verdict alone is never batched with others
     # again: it would cost them a gate each round. Once another landing
     # has happened since its strike, it is gated alone first, so it either
@@ -207,18 +282,31 @@ def land(
         return sorted((c for c in candidates), key=key)
 
     by_snapshot = {(c.branch, c.snapshot): c for c in candidates}
-    # Set while a red batch lands one candidate at a time: those still to go.
-    in_order: list[Candidate] | None = None
+    # Set while a red batch lands one candidate at a time: those still to
+    # go, each with the candidates its merge carried.
+    in_order: list[list[Candidate]] | None = None
     regated = False
 
-    def candidates_of(merged: Sequence[Merged]) -> list[Candidate]:
-        return [by_snapshot[(m.branch, m.snapshot)] for m in merged]
+    def groups_of(batch: Batch) -> list[list[Candidate]]:
+        """Each merged candidate with the candidates its merge carried."""
+        return [
+            [by_snapshot[(m.branch, m.snapshot)]]
+            + [by_snapshot[(c.branch, c.snapshot)] for c in batch.carried if c.merge == m.merge]
+            for m in batch.merged
+        ]
+
+    def contains(snapshot: str, ancestor: str) -> bool:
+        try:
+            return gitcmd.run(checkout, "merge-base", "--is-ancestor", ancestor, snapshot,
+                              timeout=60).returncode == 0
+        except gitcmd.GitError:
+            return True  # unknown: keep it out of the re-gate, for the next round
 
     while True:
         if in_order is not None:
             if not in_order:
-                return result
-            candidates, limit = in_order[:1], 1
+                return
+            candidates, limit = in_order[0], 1
         base = fetch_landing_tip(checkout, remote, landing_branch)
         batch = build_batch(
             checkout, base, candidates, sessions, landing_branch, limit, cache_dir,
@@ -234,7 +322,7 @@ def land(
         if not batch.merged or (in_order is None and batch.merged[0].snapshot in tried):
             # Nothing to merge, or every candidate still mergeable has had
             # its turn this round.
-            return result
+            return
         outcome = gate(batch.tip, base)
         result.gated = batch
         result.outcome = outcome
@@ -244,18 +332,19 @@ def land(
         if outcome.kind == LANDED:
             snapshots = [m.snapshot for m in merged] + [c.snapshot for c in batch.carried]
             strikes.landed(snapshots)
+            result.landed_tip = batch.tip
             result.landed += [(m.branch, m.snapshot) for m in merged] + [
                 (c.branch, c.snapshot) for c in batch.carried
             ]
             if in_order is None:
-                return result
+                return
             in_order.pop(0)
             continue
         if outcome.kind == LOST_RACE:
             result.lost_races += 1
             if result.lost_races <= MAX_LOST_RACES:
                 continue
-            return result
+            return
         if outcome.kind == NO_VERDICT and len(merged) > 1:
             # Memory pressure grows with the batch, so a kill halves it;
             # anything else may be one candidate's doing, so go one by one.
@@ -268,7 +357,7 @@ def land(
             if strikes.strike(single.snapshot):
                 result.bounces.append(Bounce(single, RED, outcome))
                 if in_order is None:
-                    return result
+                    return
             else:
                 result.alerts.append(
                     f"no verdict for {single.branch} at {single.snapshot[:12]} "
@@ -282,7 +371,7 @@ def land(
             if len(tried) >= singles_cap:
                 # A round gates at most batch_max candidates alone: as many
                 # gates as landing a batch in order costs.
-                return result
+                return
             # Give the others their turn, one by one.
             limit = 1
             candidates = singles_order()
@@ -295,7 +384,7 @@ def land(
                 # Only a gate of one candidate says the candidate is slow.
                 result.bounces.append(Bounce(single, "gate-timeout", outcome))
             if in_order is None:
-                return result
+                return
             in_order.pop(0)
             continue
         if outcome.kind in (RED, TIMEOUT):
@@ -308,16 +397,22 @@ def land(
                 if culprit is not None:
                     result.bounces.append(Bounce(culprit, RED, outcome,
                                                  paths=tuple(sorted(found.paths))))
-                    candidates = [c for c in candidates_of(merged)
-                                  if c.snapshot != culprit.snapshot]
-                    limit = len(candidates)
+                    # The others, with what they carried; not one that
+                    # contains the culprit's commits, which would bring
+                    # them back. Those wait for the next round.
+                    candidates = [c for group in groups_of(batch) for c in group
+                                  if c.snapshot != culprit.snapshot
+                                  and not contains(c.snapshot, culprit.snapshot)]
+                    if not candidates:
+                        return
+                    limit = len([m for m in merged if m.snapshot != culprit.snapshot])
                     regated = True
                     continue
-            in_order = candidates_of(merged)
+            in_order = groups_of(batch)
             continue
         # A queue error, or anything unknown: alert, bounce no one.
         result.alerts.append(f"gate {outcome.kind} ({outcome.detail}): {outcome.message}")
-        return result
+        return
 
 
 __all__ = ["Bounce", "LandingError", "LandingResult", "MAX_LOST_RACES", "QUEUE_ERROR",

@@ -25,7 +25,6 @@ changed belongs to both, and attributes to neither.
 from __future__ import annotations
 
 import os
-import posixpath
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -65,7 +64,9 @@ def read_log(path: str | None, fallback: Iterable[str] = ()) -> str:
                 stream.seek(0, os.SEEK_END)
                 size = stream.tell()
                 stream.seek(max(0, size - LOG_LIMIT))
-                return stream.read().decode("utf-8", errors="replace")
+                # As file names are decoded below, so a name that is not
+                # UTF-8 still compares equal.
+                return stream.read().decode("utf-8", errors="surrogateescape")
         except OSError:
             pass
     return "\n".join(fallback)
@@ -75,11 +76,16 @@ def diagnostic_paths(log: str, patterns: Sequence[str], checkout: str | Path) ->
     """The paths the ``patterns`` find in ``log``, relative to ``checkout``.
 
     A relative path is taken as relative to the checkout, where the gate
-    runs. An absolute path inside the checkout is made relative; one
-    outside it, or a relative one that climbs out, makes the result
-    foreign.
+    runs; backslashes are read as separators, as tools on Windows print
+    them. Both the checkout and each path are resolved through symbolic
+    links (a tool may print the real path of a checkout reached through
+    one). A path outside the checkout makes the result foreign. Paths a
+    tool prints relative to a subdirectory are not recognised as such:
+    they match nothing, or, rarely, a file of the same name at the top,
+    which can blame the wrong candidate; attribution is a heuristic, and
+    the rest of the batch is gated again either way.
     """
-    root = os.path.normpath(str(checkout))
+    root = os.path.realpath(str(checkout))
     paths: set[str] = set()
     foreign = False
     for pattern in patterns:
@@ -87,18 +93,12 @@ def diagnostic_paths(log: str, patterns: Sequence[str], checkout: str | Path) ->
             raw = match.group("path")
             if not raw:
                 continue
-            if os.path.isabs(raw):
-                normal = os.path.normpath(raw)
-                if normal != root and not normal.startswith(root + os.sep):
-                    foreign = True
-                    continue
-                relative = os.path.relpath(normal, root)
-            else:
-                relative = posixpath.normpath(raw.replace(os.sep, "/"))
-            if relative == "." or relative.startswith("../") or relative == "..":
+            raw = raw.replace("\\", "/")
+            resolved = os.path.realpath(os.path.join(root, raw))
+            if resolved == root or not resolved.startswith(root + os.sep):
                 foreign = True
                 continue
-            paths.add(relative)
+            paths.add(os.path.relpath(resolved, root).replace(os.sep, "/"))
     return Diagnostics(frozenset(paths), foreign)
 
 
@@ -112,8 +112,10 @@ def changed_paths(checkout: Path, merge: str) -> frozenset[str]:
         AttributionError: git could not compare them.
     """
     try:
-        done = gitcmd.run(checkout, "diff", "--name-only", "--no-renames", "-z",
-                          f"{merge}^1", merge, timeout=120)
+        # Plumbing, so no user configuration (diff.ignoreSubmodules, say)
+        # hides a change.
+        done = gitcmd.run(checkout, "diff-tree", "-r", "--no-commit-id", "--name-only",
+                          "--no-renames", "-z", f"{merge}^1", merge, timeout=120)
     except gitcmd.GitError as error:
         raise AttributionError(str(error)) from error
     if done.returncode != 0:

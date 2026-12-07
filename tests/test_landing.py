@@ -347,6 +347,125 @@ class RedBatchTest(LandingFixture):
         self.assertIn("broken", result.alerts[0])
 
 
+class OneVerdictTest(LandingFixture):
+    """A round may build several batches; each candidate gets one verdict."""
+
+    def commit_on(self, branch: str, start: str, files: dict[str, str]) -> str:
+        git(self.seed, "switch", "--quiet", "-C", branch, start)
+        for path, text in files.items():
+            (self.seed / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.seed / path).write_text(text)
+            git(self.seed, "add", path)
+        git(self.seed, "commit", "--quiet", "-m", branch)
+        sha = git(self.seed, "rev-parse", "HEAD")
+        git(self.seed, "push", "--quiet", "--force", "origin", branch)
+        git(self.seed, "switch", "--quiet", "main")
+        git(self.gate_dir, "fetch", "--quiet", "origin",
+            f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
+        self.sessions[branch] = f"host:{branch}"
+        return sha
+
+    def red(self, text: str) -> GateOutcome:
+        log = self.root / f"gate-{len(list(self.root.glob('gate-*.log')))}.log"
+        log.write_text(text)
+        return GateOutcome(RED, "check", "red", log=str(log))
+
+    def test_left_out_on_one_tip_and_landed_on_the_next_is_landed(self) -> None:
+        base = self.commit_on("main", git(self.seed, "rev-parse", "main"), {"conf.txt": "v1\n"})
+        git(self.seed, "reset", "--quiet", "--hard", base)
+        x = self.commit_on("x", base, {"conf.txt": "x\n"})
+        a = self.commit_on("a", base, {"a.txt": "a\n"})
+        v2 = self.commit_on("main", base, {"conf.txt": "v2\n"})
+        git(self.seed, "reset", "--quiet", "--hard", v2)
+        cands = [Candidate("a", a, T0), Candidate("x", x, T0.replace(minute=1))]
+        inner = Scripted(GateOutcome(LOST_RACE), GateOutcome(LANDED), push=self.gate_dir)
+
+        def gate(tip: str, base_: str) -> GateOutcome:
+            outcome = inner(tip, base_)
+            if outcome.kind == LOST_RACE:
+                self.commit_on("main", v2, {"conf.txt": "v1\n"})  # someone reverts it
+            return outcome
+
+        result = self.land(gate, cands)
+        self.assertEqual(sorted(b for b, _ in result.landed), ["a", "x"])
+        self.assertEqual(result.left_out, [])
+
+    def test_left_out_on_one_tip_and_red_on_the_next_is_bounced_once(self) -> None:
+        base = self.commit_on("main", git(self.seed, "rev-parse", "main"), {"conf.txt": "v1\n"})
+        git(self.seed, "reset", "--quiet", "--hard", base)
+        x = self.commit_on("x", base, {"conf.txt": "x\n"})
+        a = self.commit_on("a", base, {"a.txt": "a\n"})
+        v2 = self.commit_on("main", base, {"conf.txt": "v2\n"})
+        git(self.seed, "reset", "--quiet", "--hard", v2)
+        cands = [Candidate("a", a, T0), Candidate("x", x, T0.replace(minute=1))]
+        inner = Scripted(GateOutcome(LOST_RACE), self.red("?\n"), GateOutcome(LANDED),
+                         self.red("?\n"), push=self.gate_dir)
+
+        def gate(tip: str, base_: str) -> GateOutcome:
+            outcome = inner(tip, base_)
+            if outcome.kind == LOST_RACE:
+                self.commit_on("main", v2, {"conf.txt": "v1\n"})
+            return outcome
+
+        result = self.land(gate, cands, diagnostics=(NIM,))
+        self.assertEqual([x.candidate.branch for x in result.bounces], ["x"])
+        self.assertEqual(result.left_out, [])
+
+    def test_a_carried_candidate_lands_with_its_carrier_in_order(self) -> None:
+        base = git(self.seed, "rev-parse", "main")
+        small = self.commit_on("small", base, {"src/small.nim": "s\n"})
+        big = self.commit_on("big", small, {"src/big.nim": "b\n"})
+        c = self.commit_on("c", base, {"src/c.nim": "c\n"})
+        cands = [Candidate("big", big, T0), Candidate("small", small, T0.replace(minute=1)),
+                 Candidate("c", c, T0.replace(minute=2))]
+        gate = Scripted(self.red("x\n"), GateOutcome(LANDED), GateOutcome(LANDED),
+                        push=self.gate_dir)
+        result = self.land(gate, cands, diagnostics=(NIM,))
+        self.assertIn(("small", small), result.landed)
+        self.assertEqual(sorted(b for b, _ in result.landed), ["big", "c", "small"])
+
+    def test_a_bounced_candidate_whose_commits_landed_inside_another_counts_as_landed(self) -> None:
+        base = git(self.seed, "rev-parse", "main")
+        a = self.commit_on("a", base, {"src/a.nim": "a\n"})
+        b = self.commit_on("b", a, {"src/b.nim": "b\n"})
+        c = self.commit_on("c", base, {"src/c.nim": "c\n"})
+        cands = [Candidate("a", a, T0), Candidate("b", b, T0.replace(minute=1)),
+                 Candidate("c", c, T0.replace(minute=2))]
+        gate = Scripted(self.red("x\n"), self.red("x\n"), GateOutcome(LANDED),
+                        GateOutcome(LANDED), push=self.gate_dir)
+        result = self.land(gate, cands, diagnostics=(NIM,))
+        self.assertEqual(result.bounces, [])
+        self.assertIn(("a", a), result.landed)
+
+    def test_a_candidate_containing_the_culprit_waits_for_the_next_round(self) -> None:
+        base = git(self.seed, "rev-parse", "main")
+        a = self.commit_on("a", base, {"src/a.nim": "a\n"})
+        b = self.commit_on("b", a, {"src/b.nim": "b\n"})
+        c = self.commit_on("c", base, {"src/c.nim": "c\n"})
+        cands = [Candidate("a", a, T0), Candidate("b", b, T0.replace(minute=1)),
+                 Candidate("c", c, T0.replace(minute=2))]
+        gate = Scripted(self.red("src/a.nim(1, 1) Error: x\n"), GateOutcome(LANDED),
+                        push=self.gate_dir)
+        result = self.land(gate, cands, diagnostics=(NIM,))
+        self.assertEqual([x.candidate.branch for x in result.bounces], ["a"])
+        self.assertEqual([x for x, _ in result.landed], ["c"])
+        self.assertEqual(len(gate.calls), 2)
+
+    def test_a_lost_race_in_order_retries_the_same_candidate(self) -> None:
+        base = git(self.seed, "rev-parse", "main")
+        a = self.commit_on("a", base, {"src/a.nim": "a\n"})
+        b = self.commit_on("b", base, {"src/b.nim": "b\n"})
+        cands = [Candidate("a", a, T0), Candidate("b", b, T0.replace(minute=1))]
+        gate = Scripted(self.red("x\n"), GateOutcome(LOST_RACE), GateOutcome(LANDED),
+                        GateOutcome(LANDED), push=self.gate_dir)
+        result = self.land(gate, cands, diagnostics=(NIM,))
+        self.assertEqual([x for x, _ in result.landed], ["a", "b"])
+        self.assertEqual(result.lost_races, 1)
+        # The race is retried with the same candidate, a, rebuilt on the new tip.
+        self.assertEqual(gate.calls[1][0] == gate.calls[2][0], True)
+        self.assertEqual(len(gate.calls), 4)
+
+
 class StrikesTest(unittest.TestCase):
     def test_round_trip(self) -> None:
         strikes = Strikes()
