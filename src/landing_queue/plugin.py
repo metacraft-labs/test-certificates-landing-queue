@@ -35,12 +35,14 @@ standard library's :mod:`tomllib`.
 
 from __future__ import annotations
 
+import re
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from landing_queue import gitcmd
+from landing_queue.hold import HoldError, HoldSettings
 from landing_queue.refnames import is_branch_name
 
 #: The plug-in's path, relative to the root of the landing branch's tree.
@@ -53,7 +55,12 @@ _SCHEMA: dict[str, frozenset[str] | None] = {
     "landing_branch": None,
     "store": frozenset({"hint"}),
     "siblings": frozenset({"pins"}),
+    "hold": frozenset({"cap", "gap", "ttl", "renew", "refuse"}),
 }
+
+# A duration written as a string: hours, minutes and seconds, in that order,
+# each optional but at least one present ("90m", "1h30m", "45s").
+_DURATION = re.compile(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?")
 
 
 class PluginError(Exception):
@@ -74,11 +81,14 @@ class Plugin:
             checkouts the gate needs and the commits they are pinned at, or
             ``None`` when the project has no siblings. See
             :mod:`landing_queue.siblings` for its contract.
+        hold: The hold settings (``[hold]``): the policy's values unless
+            the project states its own. See :mod:`landing_queue.hold`.
     """
 
     landing_branch: str
     store_hint: str | None
     sibling_pins: tuple[str, ...] | None
+    hold: HoldSettings = field(default_factory=HoldSettings)
 
 
 def load_plugin(repo: Path, revision: str) -> Plugin:
@@ -171,7 +181,56 @@ def parse_plugin(text: str) -> Plugin:
     if pins is not None:
         pins = _command("siblings.pins", pins)
 
-    return Plugin(landing_branch=landing_branch, store_hint=hint, sibling_pins=pins)
+    return Plugin(
+        landing_branch=landing_branch,
+        store_hint=hint,
+        sibling_pins=pins,
+        hold=_hold_settings(data.get("hold", {})),
+    )
+
+
+def _hold_settings(table: dict[str, Any]) -> HoldSettings:
+    """The ``[hold]`` table over the policy's defaults, validated."""
+    defaults = HoldSettings()
+    refuse = table.get("refuse", defaults.refuse)
+    if not isinstance(refuse, bool):
+        raise PluginError("hold.refuse must be true or false")
+    settings = HoldSettings(
+        **{
+            name: parse_duration(f"hold.{name}", table[name]) if name in table else getattr(defaults, name)
+            for name in ("cap", "gap", "ttl", "renew")
+        },
+        refuse=refuse,
+    )
+    try:
+        settings.validate()
+    except HoldError as error:
+        raise PluginError(str(error)) from error
+    return settings
+
+
+def parse_duration(name: str, value: Any) -> int:
+    """A duration setting in whole seconds.
+
+    It is either a non-negative integer number of seconds, or a string of
+    hours, minutes and seconds in that order, such as ``"90m"`` or
+    ``"1h30m"``.
+
+    Raises:
+        PluginError: naming the setting, for anything else.
+    """
+    # bool is a subclass of int; true is not a duration.
+    if isinstance(value, int) and not isinstance(value, bool):
+        if value >= 0:
+            return value
+    elif isinstance(value, str) and value:
+        match = _DURATION.fullmatch(value)
+        if match is not None:
+            hours, minutes, seconds = (int(part or 0) for part in match.groups())
+            return hours * 3600 + minutes * 60 + seconds
+    raise PluginError(
+        f"{name} must be a duration: whole seconds, or a string such as \"90m\" or \"1h30m\""
+    )
 
 
 def _reject_unknown_keys(data: dict[str, Any]) -> None:

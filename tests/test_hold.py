@@ -1,0 +1,340 @@
+"""The hold: refs that tell direct pushers a gate is running.
+
+Uses a real bare remote and real clones (see ``gitfixture``); nothing is
+mocked. Time is passed in explicitly, so expiry, the cap and the gap are
+tested without sleeping. The one unreachable remote is a path that does not
+exist, which git itself fails to read.
+"""
+
+from __future__ import annotations
+
+import unittest
+
+from gitfixture import Scratch, git, pin_git_environment
+
+from landing_queue.hold import (
+    HOLD_PREFIX, INSTANCE_VARIABLES, Hold, HoldError, HoldKeeper, HoldSettings, check_holds,
+    exempt_instances, hold_message, instance_component, list_holds, parse_hold_ref,
+)
+
+SETTINGS = HoldSettings(cap=1800, gap=600, ttl=180, renew=60, refuse=True)
+
+
+class SettingsTest(unittest.TestCase):
+    def test_defaults_are_the_policy_values(self) -> None:
+        self.assertEqual(HoldSettings(), SETTINGS)
+
+    def test_validation(self) -> None:
+        HoldSettings(cap=5400, gap=1800, ttl=180, renew=60, refuse=False).validate()
+        for bad, fragment in (
+            (dict(ttl=0), "ttl"),
+            (dict(renew=0), "renew"),
+            (dict(ttl=100, renew=60), "renew"),
+            (dict(cap=60), "cap"),
+            (dict(gap=-1), "gap"),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(HoldError) as caught:
+                HoldSettings(**{**SETTINGS.__dict__, **bad}).validate()
+            self.assertIn(fragment, str(caught.exception))
+
+
+class NamesTest(unittest.TestCase):
+    def test_instance_component_keeps_the_safe_characters(self) -> None:
+        self.assertEqual(instance_component("gate-1.example_x"), "gate-1.example_x")
+        self.assertEqual(instance_component("gate@bare:004/x y"), "gate-bare-004-x-y")
+
+    def test_instance_component_is_always_a_valid_ref_component(self) -> None:
+        scratch = Scratch()
+        self.addCleanup(scratch.close)
+        for name in (".hidden", "a..b", "trailing.", "x.lock"):
+            with self.subTest(name=name):
+                component = instance_component(name)
+                git(scratch.root, "check-ref-format", f"{HOLD_PREFIX}{component}/1-2")
+
+    def test_instance_component_refuses_an_empty_name(self) -> None:
+        with self.assertRaises(HoldError):
+            instance_component("")
+
+    def test_parse(self) -> None:
+        self.assertEqual(
+            parse_hold_ref(f"{HOLD_PREFIX}gate-1/1000-1180"),
+            Hold(instance="gate-1", started=1000, expires=1180),
+        )
+        self.assertEqual(Hold("gate-1", 1000, 1180).ref, f"{HOLD_PREFIX}gate-1/1000-1180")
+
+    def test_parse_ignores_a_stamp_that_does_not_parse(self) -> None:
+        for ref in (
+            f"{HOLD_PREFIX}gate-1/1000",
+            f"{HOLD_PREFIX}gate-1/1000-x",
+            f"{HOLD_PREFIX}gate-1/1234567890123-1",
+            f"{HOLD_PREFIX}1000-1180",
+            "refs/heads/1000-1180",
+            f"refs/other/{HOLD_PREFIX}gate-1/1000-1180",
+        ):
+            with self.subTest(ref=ref):
+                self.assertIsNone(parse_hold_ref(ref))
+
+    def test_exempt_instances_reads_both_variables(self) -> None:
+        self.assertEqual(exempt_instances({}), frozenset())
+        new, old = INSTANCE_VARIABLES
+        self.assertEqual(exempt_instances({new: "a", old: "b"}), frozenset({"a", "b"}))
+        self.assertEqual(exempt_instances({new: ""}), frozenset())
+
+
+class RemoteTest(unittest.TestCase):
+    def setUp(self) -> None:
+        pin_git_environment()
+        self.scratch = Scratch()
+        self.addCleanup(self.scratch.close)
+        self.scratch.origin("proj")
+        self.gate = self.scratch.clone("proj", self.scratch.root / "gate")
+        self.pusher = self.scratch.clone("proj", self.scratch.root / "pusher")
+        self.base = git(self.gate, "rev-parse", "HEAD")
+        self.log: list[str] = []
+
+    def keeper(self, instance: str = "gate-1", settings: HoldSettings = SETTINGS) -> HoldKeeper:
+        return HoldKeeper(self.gate, "origin", instance, settings, log=self.log.append)
+
+    def remote_holds(self) -> list[Hold]:
+        return list_holds(self.pusher, "origin")
+
+    def put_ref(self, ref: str) -> None:
+        git(self.pusher, "push", "--quiet", "origin", f"{self.base}:{ref}")
+
+
+class KeeperTest(RemoteTest):
+    def test_take_publishes_a_ref_at_the_base(self) -> None:
+        keeper = self.keeper()
+        hold = keeper.take(self.base, now=1000)
+        self.assertEqual(hold, Hold("gate-1", 1000, 1180))
+        self.assertEqual(self.remote_holds(), [hold])
+        self.assertEqual(git(self.pusher, "ls-remote", "origin", hold.ref).split()[0], self.base)
+        self.assertTrue(keeper.active)
+        self.assertEqual(keeper.holds_total, 1)
+
+    def test_take_while_holding_keeps_the_hold(self) -> None:
+        keeper = self.keeper()
+        first = keeper.take(self.base, now=1000)
+        self.assertEqual(keeper.take(self.base, now=1010), first)
+        self.assertEqual(self.remote_holds(), [first])
+        self.assertEqual(keeper.holds_total, 1)
+
+    def test_renew_replaces_the_ref_atomically(self) -> None:
+        keeper = self.keeper()
+        keeper.take(self.base, now=1000)
+        self.assertFalse(keeper.renew_due(1059))
+        self.assertTrue(keeper.renew_due(1060))
+        renewed = keeper.renew(now=1060)
+        self.assertEqual(renewed, Hold("gate-1", 1000, 1240))
+        self.assertEqual(self.remote_holds(), [renewed])
+
+    def test_expires_never_passes_the_cap(self) -> None:
+        keeper = self.keeper()
+        keeper.take(self.base, now=1000)
+        self.assertEqual(keeper.renew(now=2700).expires, 2800)
+        self.assertEqual(self.remote_holds(), [Hold("gate-1", 1000, 2800)])
+
+    def test_reaching_the_cap_releases_and_opens_the_gap(self) -> None:
+        keeper = self.keeper()
+        keeper.take(self.base, now=1000)
+        self.assertIsNone(keeper.renew(now=2800))
+        self.assertEqual(self.remote_holds(), [])
+        self.assertFalse(keeper.active)
+        self.assertEqual(keeper.capped_total, 1)
+        # No hold during the gap, however busy the queue is.
+        self.assertIsNone(keeper.take(self.base, now=2800))
+        self.assertIsNone(keeper.take(self.base, now=3399))
+        self.assertEqual(self.remote_holds(), [])
+        # After it, a new streak with a new start.
+        self.assertEqual(keeper.take(self.base, now=3400), Hold("gate-1", 3400, 3580))
+        self.assertEqual(keeper.capped_total, 1)
+
+    def test_a_hold_soon_after_a_release_continues_the_streak(self) -> None:
+        keeper = self.keeper()
+        keeper.take(self.base, now=1000)
+        keeper.release(now=1500)
+        self.assertEqual(self.remote_holds(), [])
+        self.assertEqual(keeper.take(self.base, now=2099), Hold("gate-1", 1000, 2279))
+
+    def test_a_hold_after_the_gap_starts_a_new_streak(self) -> None:
+        keeper = self.keeper()
+        keeper.take(self.base, now=1000)
+        keeper.release(now=1500)
+        self.assertEqual(keeper.take(self.base, now=2100), Hold("gate-1", 2100, 2280))
+
+    def test_a_streak_capped_while_released_gets_its_gap(self) -> None:
+        keeper = self.keeper()
+        keeper.take(self.base, now=1000)
+        keeper.release(now=2700)
+        # The streak would continue, but it reached its cap at 2800: the
+        # direct pushers' gap runs from there.
+        self.assertIsNone(keeper.take(self.base, now=2900))
+        self.assertEqual(keeper.capped_total, 1)
+        self.assertIsNone(keeper.take(self.base, now=3399))
+        self.assertEqual(keeper.capped_total, 1)
+        self.assertEqual(keeper.take(self.base, now=3400), Hold("gate-1", 3400, 3580))
+
+    def test_a_streak_capped_exactly_at_take(self) -> None:
+        keeper = self.keeper()
+        keeper.take(self.base, now=1000)
+        keeper.release(now=2750)
+        self.assertIsNone(keeper.take(self.base, now=2800))
+        self.assertEqual(keeper.take(self.base, now=3400).started, 3400)
+
+    def test_a_failed_renewal_replaces_what_it_finds(self) -> None:
+        keeper = self.keeper()
+        keeper.take(self.base, now=1000)
+        # The remote moved under us: our ref is there under another stamp
+        # (say, a renewal whose reply was lost).
+        git(self.pusher, "push", "--quiet", "origin", f":{HOLD_PREFIX}gate-1/1000-1180")
+        self.put_ref(f"{HOLD_PREFIX}gate-1/1000-1200")
+        renewed = keeper.renew(now=1060)
+        self.assertEqual(renewed, Hold("gate-1", 1000, 1240))
+        self.assertEqual(self.remote_holds(), [renewed])
+
+    def test_a_hold_deleted_by_the_operator_is_not_recreated(self) -> None:
+        keeper = self.keeper()
+        keeper.take(self.base, now=1000)
+        git(self.pusher, "push", "--quiet", "origin", f":{HOLD_PREFIX}gate-1/1000-1180")
+        self.assertIsNone(keeper.renew(now=1060))
+        self.assertEqual(self.remote_holds(), [])
+        self.assertFalse(keeper.active)
+        self.assertTrue(any("deleted" in line for line in self.log), self.log)
+
+    def test_renewal_leaves_other_instances_alone(self) -> None:
+        other = Hold("gate-2", 1000, 1180)
+        self.put_ref(other.ref)
+        keeper = self.keeper()
+        keeper.take(self.base, now=1000)
+        keeper.renew(now=1060)
+        self.assertEqual(sorted(self.remote_holds()), [Hold("gate-1", 1000, 1240), other])
+
+    def test_release_deletes_the_ref(self) -> None:
+        keeper = self.keeper()
+        keeper.take(self.base, now=1000)
+        keeper.release(now=1100)
+        self.assertEqual(self.remote_holds(), [])
+        self.assertFalse(keeper.active)
+        keeper.release(now=1101)  # nothing held: nothing to do
+
+    def test_release_finds_a_hold_renamed_under_it(self) -> None:
+        keeper = self.keeper()
+        keeper.take(self.base, now=1000)
+        git(self.pusher, "push", "--quiet", "origin", f":{HOLD_PREFIX}gate-1/1000-1180")
+        self.put_ref(f"{HOLD_PREFIX}gate-1/1000-1200")
+        keeper.release(now=1100)
+        self.assertEqual(self.remote_holds(), [])
+
+    def test_leftovers_of_this_instance_are_deleted(self) -> None:
+        for ref in ("gate-1/500-680", "gate-1/600-780", "gate-2/600-780"):
+            self.put_ref(HOLD_PREFIX + ref)
+        keeper = self.keeper()
+        self.assertEqual(keeper.release_leftovers(), 2)
+        self.assertEqual(self.remote_holds(), [Hold("gate-2", 600, 780)])
+
+    def test_leftovers_spare_the_current_hold(self) -> None:
+        self.put_ref(HOLD_PREFIX + "gate-1/500-680")
+        keeper = self.keeper()
+        current = keeper.take(self.base, now=1000)
+        self.assertEqual(keeper.release_leftovers(), 1)
+        self.assertEqual(self.remote_holds(), [current])
+
+    def test_the_hold_is_best_effort(self) -> None:
+        keeper = HoldKeeper(self.gate, str(self.scratch.root / "nowhere.git"), "gate-1", SETTINGS,
+                            log=self.log.append)
+        self.assertIsNone(keeper.take(self.base, now=1000))
+        self.assertFalse(keeper.active)
+        self.assertIsNone(keeper.renew(now=1060))
+        keeper.release(now=1100)
+        self.assertEqual(keeper.release_leftovers(), 0)
+        self.assertTrue(self.log)
+
+    def test_a_base_the_gate_lacks_takes_no_hold(self) -> None:
+        keeper = self.keeper()
+        self.assertIsNone(keeper.take("0" * 40, now=1000))
+        self.assertEqual(self.remote_holds(), [])
+
+    def test_hold_pushes_run_no_hooks(self) -> None:
+        hook = self.gate / ".git" / "hooks" / "pre-push"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        keeper = self.keeper()
+        self.assertIsNotNone(keeper.take(self.base, now=1000))
+        self.assertIsNotNone(keeper.renew(now=1060))
+        keeper.release(now=1100)
+        self.assertEqual(self.remote_holds(), [])
+
+    def test_exemption_environment(self) -> None:
+        keeper = self.keeper("gate@bare:004")
+        self.assertEqual(keeper.instance, "gate-bare-004")
+        self.assertEqual(keeper.exemption_env(), {name: "gate-bare-004" for name in INSTANCE_VARIABLES})
+
+
+class CheckTest(RemoteTest):
+    def test_no_holds(self) -> None:
+        check = check_holds(self.pusher, "origin", now=1000)
+        self.assertEqual((check.in_force, check.unreadable, check.ignored), ((), None, ()))
+
+    def test_a_live_hold_is_in_force(self) -> None:
+        hold = self.keeper().take(self.base, now=1000)
+        self.assertEqual(check_holds(self.pusher, "origin", now=1100).in_force, (hold,))
+
+    def test_an_expired_hold_is_not(self) -> None:
+        self.keeper().take(self.base, now=1000)
+        self.assertEqual(check_holds(self.pusher, "origin", now=1180).in_force, ())
+
+    def test_a_hook_cap_is_a_second_bound(self) -> None:
+        # A writer that ignored its cap: expires far beyond started + cap.
+        self.put_ref(f"{HOLD_PREFIX}rogue/1000-99999")
+        self.assertEqual(len(check_holds(self.pusher, "origin", now=3000).in_force), 1)
+        self.assertEqual(check_holds(self.pusher, "origin", now=3000, cap=1800).in_force, ())
+
+    def test_the_pushers_own_instance_is_exempt(self) -> None:
+        mine = self.keeper("gate-1").take(self.base, now=1000)
+        theirs = self.keeper("gate-2").take(self.base, now=1000)
+        check = check_holds(self.pusher, "origin", now=1100, exempt=frozenset({"gate-1"}))
+        self.assertEqual(check.in_force, (theirs,))
+        self.assertNotIn(mine, check.in_force)
+
+    def test_a_bad_stamp_is_ignored_and_others_still_count(self) -> None:
+        self.put_ref(f"{HOLD_PREFIX}gate-3/soon")
+        hold = self.keeper().take(self.base, now=1000)
+        check = check_holds(self.pusher, "origin", now=1100)
+        self.assertEqual(check.in_force, (hold,))
+        self.assertEqual(check.ignored, (f"{HOLD_PREFIX}gate-3/soon",))
+
+    def test_an_unreadable_remote_means_not_held(self) -> None:
+        check = check_holds(self.pusher, str(self.scratch.root / "nowhere.git"), now=1000)
+        self.assertEqual(check.in_force, ())
+        self.assertIsNotNone(check.unreadable)
+
+    def test_a_slow_remote_means_not_held(self) -> None:
+        check = check_holds(self.pusher, "origin", now=1000, timeout=0)
+        self.assertEqual(check.in_force, ())
+        self.assertIsNotNone(check.unreadable)
+
+
+class MessageTest(unittest.TestCase):
+    def test_refusal_names_the_holder_and_the_latest_cap(self) -> None:
+        holds = (Hold("gate-1", 1000, 1180), Hold("gate-2", 1100, 1280))
+        message = hold_message(holds, now=1060, branch="agents", refuse=True, cap=1800)
+        self.assertIn("gate-1", message)
+        self.assertIn("gate-2", message)
+        self.assertIn("retry in 31 min", message)  # until 2900, rounded up
+        self.assertIn("registered branch", message)
+
+    def test_warning_says_the_push_goes_through(self) -> None:
+        message = hold_message((Hold("gate-1", 1000, 1180),), now=1060, branch="agents",
+                               refuse=False, cap=5400)
+        self.assertIn("gate-1", message)
+        self.assertIn("89 min", message)
+        self.assertIn("gate again", message)
+
+    def test_without_a_cap_the_expiry_bounds_it(self) -> None:
+        message = hold_message((Hold("gate-1", 1000, 1180),), now=1060, branch="agents",
+                               refuse=True, cap=None)
+        self.assertIn("retry in 2 min", message)
+
+
+if __name__ == "__main__":
+    unittest.main()

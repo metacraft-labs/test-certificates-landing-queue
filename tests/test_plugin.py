@@ -10,7 +10,10 @@ import unittest
 
 from gitfixture import Scratch, git, pin_git_environment
 
-from landing_queue.plugin import PLUGIN_FILE, Plugin, PluginError, load_plugin, parse_plugin
+from landing_queue.hold import HoldSettings
+from landing_queue.plugin import (
+    PLUGIN_FILE, Plugin, PluginError, load_plugin, parse_duration, parse_plugin,
+)
 
 MINIMAL = 'landing_branch = "agents"\n'
 
@@ -76,6 +79,45 @@ class ParsePluginTest(unittest.TestCase):
         for bad in ("[]", '"scripts/pins.sh"', '["ok", ""]', '["ok", 3]'):
             with self.subTest(bad=bad):
                 self.assertRefused(MINIMAL + f"[siblings]\npins = {bad}\n", "siblings.pins")
+
+
+    def test_hold_defaults_to_the_policy_values(self) -> None:
+        self.assertEqual(parse_plugin(MINIMAL).hold, HoldSettings())
+
+    def test_hold_settings(self) -> None:
+        plugin = parse_plugin(
+            MINIMAL + '[hold]\ncap = "90m"\ngap = "30m"\nttl = "3m"\nrenew = 60\nrefuse = false\n'
+        )
+        self.assertEqual(plugin.hold, HoldSettings(cap=5400, gap=1800, ttl=180, renew=60, refuse=False))
+
+    def test_a_partial_hold_table_keeps_the_other_defaults(self) -> None:
+        plugin = parse_plugin(MINIMAL + '[hold]\ncap = "90m"\n')
+        self.assertEqual(plugin.hold, HoldSettings(cap=5400))
+
+    def test_hold_settings_are_validated(self) -> None:
+        for body, fragment in (
+            ('refuse = "no"', "hold.refuse"),
+            ('cap = "soon"', "hold.cap"),
+            ("gap = true", "hold.gap"),
+            ('renew = "2m"', "renew"),
+            ("color = 1", "unknown key 'hold.color'"),
+        ):
+            with self.subTest(body=body):
+                self.assertRefused(MINIMAL + f"[hold]\n{body}\n", fragment)
+
+
+class DurationTest(unittest.TestCase):
+    def test_accepted_forms(self) -> None:
+        for value, seconds in ((90, 90), (0, 0), ("45s", 45), ("90m", 5400), ("2h", 7200),
+                               ("1h30m", 5400), ("1m30s", 90)):
+            with self.subTest(value=value):
+                self.assertEqual(parse_duration("x", value), seconds)
+
+    def test_refused_forms(self) -> None:
+        for value in (-1, True, 1.5, "", "90", "m", "1x", "-5m", "1m1h", " 5m", "5m "):
+            with self.subTest(value=value), self.assertRaises(PluginError) as caught:
+                parse_duration("hold.cap", value)
+            self.assertIn("hold.cap", str(caught.exception))
 
 
 class LoadPluginTest(unittest.TestCase):

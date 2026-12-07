@@ -1,0 +1,585 @@
+"""The hold: refs that tell direct pushers a gate is running.
+
+While the queue gates a batch, a contributor who pushes the landing branch
+directly races the gate: if the push lands first, the gate's landing push
+loses its compare-and-swap and the gate runs again. So while it gates, the
+queue publishes a **hold** on the target's remote, and the repository's
+pre-push hook reads it with one ``ls-remote`` and either refuses the direct
+push or warns about it, as the project's ``hold.refuse`` setting says.
+
+A hold is cooperative and best effort. It is not a safety property: the
+landing push's compare-and-swap is. So nothing here ever fails a gate. A
+hold that cannot be pushed, renewed or released is logged and the queue
+gates without it, and an unreleased hold lapses at its ``expires``.
+
+The ref
+-------
+
+``refs/landing/hold/<instance>/<started>-<expires>``, both times in whole
+Unix seconds, pointing at the batch's base (a commit the remote already
+has). ``<instance>`` is the queue instance's name with every character
+outside ``[A-Za-z0-9._-]`` replaced by ``-`` (:func:`instance_component`).
+The name carries everything a reader needs, so the hook needs no fetch.
+
+The queue's side (:class:`HoldKeeper`)
+--------------------------------------
+
+* ``expires`` is at most ``ttl`` ahead, and the queue renews it every
+  ``renew`` seconds with one atomic push that creates the renewed ref and
+  deletes the old one. A queue that dies releases the branch within
+  ``ttl``.
+* **Cap.** A hold counts for at most ``cap`` seconds after ``started``,
+  however often it is renewed, and the queue never writes an ``expires``
+  later than ``started + cap``. So a reader may rely on ``expires`` alone.
+* **Streak.** A hold taken less than ``gap`` seconds after the previous one
+  was released keeps that one's ``started``, so back-to-back gates share
+  one cap.
+* **Gap.** When a streak reaches its cap, the queue releases its hold and
+  takes none for ``gap`` seconds: the direct pushers' window, which they
+  get however busy the queue is. The streak lives in memory; a restarted
+  queue starts a new one.
+* **Leftovers.** :meth:`HoldKeeper.release_leftovers` deletes every hold
+  of this instance that a previous run left behind. Only the holder of the
+  queue lease may call it, because another process under the same instance
+  name would be gating under the same name.
+* **The operator's override** is deleting the ref. A renewal that finds
+  its hold gone does not recreate it: the queue gates on without a hold.
+
+The hook's side (:func:`check_holds`)
+-------------------------------------
+
+A hold is in force while ``now < expires`` (and, when the reader keeps its
+own cap constant, ``now < started + cap``; such a constant must be at least
+the project's ``hold.cap``, or it cuts every hold short). Holds of the
+pusher's own instance (:data:`INSTANCE_VARIABLES`) are skipped, so the
+queue's own landing push is never held off by its own hold. **An
+unreadable hold means not held**: an ``ls-remote`` that fails or takes
+longer than :data:`LS_REMOTE_TIMEOUT`, or any other error, gives no hold,
+and a ref whose stamp does not parse is ignored while the others still
+count.
+
+Times are passed in by the caller, so every rule here is testable without
+waiting. The format is the one the landing-queue policy calls "the hold",
+so hooks written for either implementation read the other's holds.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+import time
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+from landing_queue import gitcmd
+from landing_queue.refnames import is_commit_id
+
+#: Where hold refs live on the target's remote.
+HOLD_PREFIX = "refs/landing/hold/"
+
+#: How long the hook waits for ``ls-remote`` before it treats the holds as
+#: unreadable, and so as not held.
+LS_REMOTE_TIMEOUT = 60.0
+
+#: How long the queue waits for one hold push. A hold is advice, so a slow
+#: remote costs the hold, never the gate's time.
+PUSH_TIMEOUT = 30.0
+
+#: The environment variables naming the pusher's own instance, whose holds
+#: the hook skips. The first is this project's; the second is the name
+#: hooks already deployed for the landing-queue policy read, kept so a
+#: repository can move between implementations without changing its hook.
+INSTANCE_VARIABLES = ("LANDING_QUEUE_HOLD_INSTANCE", "AH_LANDING_HOLD_INSTANCE")
+
+# The last component of a hold ref: "<started>-<expires>", 1 to 12 digits
+# each, as the policy fixes it. Anything else is not a hold.
+_STAMP = re.compile(r"(\d{1,12})-(\d{1,12})")
+_UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
+
+
+class HoldError(Exception):
+    """A hold setting or an instance name is invalid."""
+
+
+@dataclass(frozen=True)
+class HoldSettings:
+    """A project's hold settings, in seconds.
+
+    The defaults are the landing-queue policy's values. A project states
+    its own in its plug-in's ``[hold]`` table.
+
+    Attributes:
+        cap: The longest a streak of holds counts, from its ``started``.
+        gap: How long after a streak reaches its cap no hold is taken, and
+            how soon after a release a new hold still continues the streak.
+        ttl: How far ahead a hold's ``expires`` is set.
+        renew: How often a held hold is renewed. At most ``ttl / 2``, so
+            one failed renewal does not let the hold lapse mid-gate.
+        refuse: Whether the hook refuses a direct push while a hold is in
+            force (``True``), or only warns and lets it through.
+    """
+
+    cap: int = 1800
+    gap: int = 600
+    ttl: int = 180
+    renew: int = 60
+    refuse: bool = True
+
+    def validate(self) -> None:
+        """Raise :class:`HoldError` naming the first setting that is wrong."""
+        if self.ttl <= 0:
+            raise HoldError("hold.ttl must be positive")
+        if self.renew <= 0 or 2 * self.renew > self.ttl:
+            raise HoldError(
+                f"hold.renew ({self.renew} s) must be positive and at most half of "
+                f"hold.ttl ({self.ttl} s)"
+            )
+        if self.cap < self.ttl:
+            raise HoldError(f"hold.cap ({self.cap} s) must be at least hold.ttl ({self.ttl} s)")
+        if self.gap < 0:
+            raise HoldError("hold.gap must not be negative")
+
+
+@dataclass(frozen=True, order=True)
+class Hold:
+    """One hold ref, as its name gives it."""
+
+    instance: str
+    started: int
+    expires: int
+
+    @property
+    def ref(self) -> str:
+        return f"{HOLD_PREFIX}{self.instance}/{self.started}-{self.expires}"
+
+    def in_force(self, now: int, cap: int | None = None) -> bool:
+        """Whether this hold still counts at ``now``, under an optional cap."""
+        if now >= self.expires:
+            return False
+        return cap is None or now < self.started + cap
+
+
+def instance_component(name: str) -> str:
+    """The ``<instance>`` component of a hold ref, for an instance name.
+
+    Every character outside ``[A-Za-z0-9._-]`` becomes ``-``. A result that
+    git would still refuse as a ref component (one starting or ending with
+    ``.``, holding ``..`` or ending in ``.lock``; git-check-ref-format(1))
+    has its dots replaced too.
+
+    Raises:
+        HoldError: the name is empty.
+    """
+    if not name:
+        raise HoldError("a hold needs a non-empty instance name")
+    component = _UNSAFE.sub("-", name)
+    if (
+        component.startswith(".")
+        or component.endswith(".")
+        or ".." in component
+        or component.endswith(".lock")
+    ):
+        component = component.replace(".", "-")
+    return component
+
+
+def parse_hold_ref(ref: str) -> Hold | None:
+    """The hold a full ref name describes, or ``None`` if it is not one."""
+    if not ref.startswith(HOLD_PREFIX):
+        return None
+    instance, _, stamp = ref[len(HOLD_PREFIX):].rpartition("/")
+    match = _STAMP.fullmatch(stamp)
+    if not instance or match is None:
+        return None
+    return Hold(instance=instance, started=int(match.group(1)), expires=int(match.group(2)))
+
+
+def _list_hold_refs(
+    checkout: Path, remote: str, timeout: float
+) -> list[tuple[str, str]]:
+    """``(ref, object id)`` for every ref under :data:`HOLD_PREFIX` on ``remote``.
+
+    Raises:
+        gitcmd.GitError: ls-remote failed or ran longer than ``timeout``.
+    """
+    done = gitcmd.run(
+        checkout, "ls-remote", "--end-of-options", remote, f"{HOLD_PREFIX}*", timeout=timeout
+    )
+    if done.returncode != 0:
+        raise gitcmd.GitError(f"git ls-remote {remote} failed: {gitcmd.text(done.stderr)}")
+    refs = []
+    for line in gitcmd.text(done.stdout).splitlines():
+        oid, _, ref = line.partition("\t")
+        # ls-remote patterns match the tail of a ref name, so a ref that
+        # merely ends like a hold (refs/x/refs/landing/hold/...) is dropped.
+        if ref.startswith(HOLD_PREFIX):
+            refs.append((ref, oid))
+    return refs
+
+
+def list_holds(checkout: Path, remote: str, timeout: float = LS_REMOTE_TIMEOUT) -> list[Hold]:
+    """Every parseable hold on ``remote``, sorted.
+
+    Raises:
+        gitcmd.GitError: the remote could not be read.
+    """
+    holds = (parse_hold_ref(ref) for ref, _ in _list_hold_refs(checkout, remote, timeout))
+    return sorted(hold for hold in holds if hold is not None)
+
+
+# --- The hook's side ---------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class HoldCheck:
+    """What the hook found.
+
+    Attributes:
+        in_force: The holds that count against this push, sorted.
+        unreadable: Why the holds could not be read, or ``None``. When set,
+            ``in_force`` is empty: an unreadable hold means not held.
+        ignored: Refs under the hold prefix whose names do not parse.
+    """
+
+    in_force: tuple[Hold, ...]
+    unreadable: str | None
+    ignored: tuple[str, ...]
+
+
+def exempt_instances(environ: Mapping[str, str]) -> frozenset[str]:
+    """The instances whose holds a pusher with this environment skips."""
+    return frozenset(environ[name] for name in INSTANCE_VARIABLES if environ.get(name))
+
+
+def check_holds(
+    checkout: Path,
+    remote: str,
+    now: int,
+    exempt: frozenset[str] = frozenset(),
+    cap: int | None = None,
+    timeout: float = LS_REMOTE_TIMEOUT,
+) -> HoldCheck:
+    """The holds in force on ``remote`` against a push at ``now``.
+
+    Never raises: any error reads as "not held", with the reason in
+    ``unreadable``, because a hold is advice and a broken check must never
+    stop a push that the full gate would accept.
+
+    Args:
+        checkout: Any local repository; ``remote`` is resolved from it.
+        remote: A remote name or URL.
+        now: The current time, in Unix seconds.
+        exempt: Instances whose holds are skipped (:func:`exempt_instances`).
+        cap: The reader's own cap constant, if it keeps one.
+        timeout: How long to wait for the remote.
+    """
+    try:
+        refs = _list_hold_refs(checkout, remote, timeout)
+        in_force = []
+        ignored = []
+        for ref, _ in refs:
+            hold = parse_hold_ref(ref)
+            if hold is None:
+                ignored.append(ref)
+            elif hold.instance not in exempt and hold.in_force(now, cap):
+                in_force.append(hold)
+        return HoldCheck(in_force=tuple(sorted(in_force)), unreadable=None, ignored=tuple(ignored))
+    except Exception as error:  # noqa: BLE001 - every failure means "not held"
+        return HoldCheck(in_force=(), unreadable=str(error) or type(error).__name__, ignored=())
+
+
+def hold_message(
+    holds: Iterable[Hold], now: int, branch: str, refuse: bool, cap: int | None
+) -> str:
+    """The hook's message for the holds in force.
+
+    It names the holding instances and the time until the latest cap among
+    them, which bounds the wait; the hold usually ends sooner, when the
+    gate's push finishes. Without a ``cap`` the latest ``expires`` is used.
+    """
+    holds = list(holds)
+    names = ", ".join(sorted({hold.instance for hold in holds}))
+    ends = [hold.started + cap if cap is not None else hold.expires for hold in holds]
+    latest = max(ends, default=now)
+    minutes = max(1, math.ceil((latest - now) / 60))
+    clock = time.strftime("%H:%M", time.localtime(latest))
+    if refuse:
+        return (
+            f"the landing queue is landing on {branch} (held by {names}); "
+            f"retry in {minutes} min (by {clock} at the latest). "
+            "Push your registered branch instead, and the queue lands it."
+        )
+    return (
+        f"the landing queue is gating on {branch} (held by {names}, at most {minutes} min "
+        f"left, until {clock}). This push goes through, but if it lands first the queue "
+        "must gate again. Pushing your registered branch instead lands it through the queue."
+    )
+
+
+# --- The queue's side --------------------------------------------------------
+
+
+class HoldKeeper:
+    """Takes, renews and releases one queue instance's holds.
+
+    Every method is best effort: a failure is passed to ``log`` and the
+    keeper carries on as if no hold were held, so the gate never waits on,
+    or fails because of, a hold.
+
+    Attributes:
+        instance: The ``<instance>`` component of this keeper's refs.
+        holds_total: Holds taken, for the ``landing_holds_total`` metric.
+        capped_total: Streaks that reached their cap, for
+            ``landing_hold_capped_total``.
+    """
+
+    def __init__(
+        self,
+        checkout: Path,
+        remote: str,
+        instance: str,
+        settings: HoldSettings,
+        log: Callable[[str], None],
+    ) -> None:
+        """
+        Args:
+            checkout: A local repository holding the bases the holds point
+                at (the gate checkout).
+            remote: The target's remote, as a name or URL.
+            instance: The queue instance's name; see :func:`instance_component`.
+            settings: The project's hold settings; validated here.
+            log: Receives one line per failure or notable event.
+        """
+        settings.validate()
+        self.checkout = checkout
+        self.remote = remote
+        self.instance = instance_component(instance)
+        self.settings = settings
+        self._log = log
+        self._current: Hold | None = None
+        self._target: str | None = None
+        self._pushed_at = 0
+        self._streak_started: int | None = None
+        self._released_at: int | None = None
+        self._gap_until: int | None = None
+        self.holds_total = 0
+        self.capped_total = 0
+
+    @property
+    def active(self) -> bool:
+        """Whether a hold is held, for the ``landing_hold_active`` metric."""
+        return self._current is not None
+
+    def exemption_env(self) -> dict[str, str]:
+        """The environment for the queue's own landing push, so its hook
+        skips this instance's holds."""
+        return {name: self.instance for name in INSTANCE_VARIABLES}
+
+    def take(self, target: str, now: int) -> Hold | None:
+        """Take a hold pointing at ``target``, the batch's base.
+
+        Returns the hold, or ``None`` when none was taken: the gap is open,
+        or the push failed. A hold already held is returned unchanged.
+        """
+        if self._current is not None:
+            return self._current
+        if not self._is_local_commit(target):
+            self._log(f"cannot take a hold at {target!r}: not a commit in {self.checkout}")
+            return None
+        if self._gap_until is not None and now < self._gap_until:
+            return None
+        started = now
+        settings = self.settings
+        if (
+            self._streak_started is not None
+            and self._released_at is not None
+            and now - self._released_at < settings.gap
+        ):
+            started = self._streak_started
+            capped_at = started + settings.cap
+            if now >= capped_at:
+                # The streak reached its cap while no hold was held: the
+                # direct pushers' gap runs from that moment.
+                self._end_streak(gap_from=max(capped_at, self._released_at))
+                if now < self._gap_until:
+                    return None
+                started = now
+        hold = Hold(self.instance, started, self._expires(started, now))
+        if not self._push(f"take hold {hold.ref}", [f"{target}:{hold.ref}"], {}):
+            return None
+        self._current, self._target, self._pushed_at = hold, target, now
+        self._streak_started = started
+        self.holds_total += 1
+        return hold
+
+    def renew_due(self, now: int) -> bool:
+        """Whether :meth:`renew` should run now."""
+        return self._current is not None and now - self._pushed_at >= self.settings.renew
+
+    def renew(self, now: int) -> Hold | None:
+        """Push the held hold's ``expires`` forward.
+
+        At the cap, the hold is released and the gap opens instead. If the
+        atomic replacement fails, the keeper lists its own holds on the
+        remote and replaces whatever it finds; if it finds none, someone
+        deleted the hold (the operator's override), and it is not recreated.
+
+        Returns the hold now held, or ``None`` when none is.
+        """
+        current, target = self._current, self._target
+        if current is None or target is None:
+            return None
+        if now >= current.started + self.settings.cap:
+            self.release(now)
+            self._end_streak(gap_from=now)
+            return None
+        renewed = Hold(self.instance, current.started, self._expires(current.started, now))
+        if renewed == current:
+            return current
+        if self._push(
+            f"renew hold {current.ref}",
+            [f"{target}:{renewed.ref}", f":{current.ref}"],
+            {current.ref: target},
+            quiet=True,
+        ):
+            self._current, self._pushed_at = renewed, now
+            return renewed
+        found = self._own_holds()
+        if found is None:
+            # The remote cannot be read; keep the old hold, which lapses at
+            # its expires unless a later renewal gets through.
+            return current
+        if not found:
+            self._log(
+                f"hold {current.ref} was deleted from {self.remote}; "
+                "gating on without a hold"
+            )
+            self._current = None
+            self._released_at = now
+            return None
+        others = {hold.ref: oid for hold, oid in found.items() if hold != renewed}
+        if self._push(
+            f"replace holds {', '.join(others)}",
+            [f"{target}:{renewed.ref}", *(f":{ref}" for ref in others)],
+            others,
+        ):
+            self._current, self._pushed_at = renewed, now
+            return renewed
+        return current
+
+    def release(self, now: int) -> None:
+        """Delete the held hold. Without one, nothing happens."""
+        current = self._current
+        if current is None:
+            return
+        self._current = None
+        self._released_at = now
+        if self._push(
+            f"release hold {current.ref}",
+            [f":{current.ref}"],
+            {current.ref: self._target or ""},
+            quiet=True,
+        ):
+            return
+        # The ref may have been renamed under us (a renewal whose reply was
+        # lost); delete whatever of ours is there. Failing that, it lapses.
+        found = self._own_holds()
+        if found:
+            self._delete("release holds", found)
+
+    def release_leftovers(self) -> int:
+        """Delete this instance's holds left by a previous run.
+
+        Only the queue lease's holder may call this (see the module
+        docstring). The hold this keeper holds is spared. Returns how many
+        were deleted.
+        """
+        found = self._own_holds()
+        if not found:
+            return 0
+        leftovers = {hold: oid for hold, oid in found.items() if hold != self._current}
+        if leftovers and self._delete("delete leftover holds", leftovers):
+            return len(leftovers)
+        return 0
+
+    def _expires(self, started: int, now: int) -> int:
+        return min(now + self.settings.ttl, started + self.settings.cap)
+
+    def _end_streak(self, gap_from: int) -> None:
+        self.capped_total += 1
+        self._gap_until = gap_from + self.settings.gap
+        self._streak_started = None
+        self._released_at = None
+
+    def _is_local_commit(self, target: str) -> bool:
+        # An all-zero id would be pushed as a deletion, so only a commit the
+        # checkout really has may be a hold's target.
+        if not is_commit_id(target):
+            return False
+        try:
+            done = gitcmd.run(
+                self.checkout, "cat-file", "-e", f"{target}^{{commit}}", timeout=PUSH_TIMEOUT
+            )
+        except gitcmd.GitError:
+            return False
+        return done.returncode == 0
+
+    def _own_holds(self) -> dict[Hold, str] | None:
+        """This instance's holds on the remote, each with the object it
+        points at, or ``None`` if the remote is unreadable."""
+        try:
+            refs = _list_hold_refs(self.checkout, self.remote, PUSH_TIMEOUT)
+        except gitcmd.GitError as error:
+            self._log(f"cannot list holds on {self.remote}: {error}")
+            return None
+        holds = {}
+        for ref, oid in refs:
+            hold = parse_hold_ref(ref)
+            if hold is not None and hold.instance == self.instance:
+                holds[hold] = oid
+        return holds
+
+    def _delete(self, what: str, holds: dict[Hold, str]) -> bool:
+        refs = {hold.ref: oid for hold, oid in holds.items()}
+        return self._push(f"{what} {', '.join(refs)}", [f":{ref}" for ref in refs], refs)
+
+    def _push(
+        self, what: str, refspecs: list[str], expect: dict[str, str], quiet: bool = False
+    ) -> bool:
+        """Push ``refspecs`` atomically, without hooks; ``True`` on success.
+
+        Hold refs carry no code, and the repository's pre-push hook is the
+        very hook that reads holds, so it is skipped (``--no-verify``).
+
+        ``expect`` maps each ref the push deletes to the object it must
+        still point at. git reports deleting a ref the remote lacks as a
+        success, so without this lease a hold renamed or deleted under the
+        keeper would go unnoticed, and an atomic renewal would recreate a
+        hold the operator had deleted.
+
+        ``quiet`` leaves an expected failure (one the caller recovers from)
+        out of the log.
+        """
+        leases = [f"--force-with-lease={ref}:{oid}" for ref, oid in expect.items()]
+        try:
+            done = gitcmd.run(
+                self.checkout,
+                "push",
+                "--quiet",
+                "--atomic",
+                "--no-verify",
+                *leases,
+                "--end-of-options",
+                self.remote,
+                *refspecs,
+                timeout=PUSH_TIMEOUT,
+            )
+        except gitcmd.GitError as error:
+            self._log(f"cannot {what}: {error}")
+            return False
+        if done.returncode != 0:
+            if not quiet:
+                self._log(f"cannot {what}: {gitcmd.text(done.stderr)}")
+            return False
+        return True
