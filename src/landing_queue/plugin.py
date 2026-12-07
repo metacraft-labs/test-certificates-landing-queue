@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Any
 
 from landing_queue import gitcmd
+from landing_queue.gate import GateSettings
 from landing_queue.hold import HoldError, HoldSettings
 from landing_queue.refnames import is_branch_name
 
@@ -58,6 +59,10 @@ _SCHEMA: dict[str, frozenset[str] | None] = {
     "siblings": frozenset({"pins"}),
     "submodules": frozenset({"hosts"}),
     "hold": frozenset({"cap", "gap", "ttl", "renew", "refuse"}),
+    "gate": frozenset({
+        "step", "wrap", "timeout", "certificate", "red_exit",
+        "red_patterns", "infra_patterns", "transient_patterns",
+    }),
 }
 
 # A duration written as a string: hours, minutes and seconds, in that order,
@@ -92,6 +97,9 @@ class Plugin:
             "Throughput"); 4 unless the project states its own.
         hold: The hold settings (``[hold]``): the policy's values unless
             the project states its own. See :mod:`landing_queue.hold`.
+        gate: The gate settings (``[gate]``). See :mod:`landing_queue.gate`.
+            ``hold.cap`` is never shorter than ``gate.timeout``, so a
+            hold cannot lapse while the first gate of a streak runs.
     """
 
     landing_branch: str
@@ -100,6 +108,7 @@ class Plugin:
     hold: HoldSettings = field(default_factory=HoldSettings)
     batch_max: int = 4
     submodule_hosts: tuple[str, ...] = ()
+    gate: GateSettings = field(default_factory=GateSettings)
 
 
 def load_plugin(repo: Path, revision: str) -> Plugin:
@@ -203,13 +212,59 @@ def parse_plugin(text: str) -> Plugin:
     ):
         raise PluginError("submodules.hosts must be a list of host names, such as \"github.com\"")
 
+    hold = _hold_settings(data.get("hold", {}))
+    gate = _gate_settings(data.get("gate", {}))
+    if hold.cap < gate.timeout:
+        raise PluginError(
+            f"hold.cap ({hold.cap} s) is shorter than gate.timeout ({gate.timeout} s): "
+            "the hold would lapse while a gate runs"
+        )
+
     return Plugin(
         landing_branch=landing_branch,
         batch_max=batch_max,
         submodule_hosts=tuple(hosts),
         store_hint=hint,
         sibling_pins=pins,
-        hold=_hold_settings(data.get("hold", {})),
+        hold=hold,
+        gate=gate,
+    )
+
+
+def _gate_settings(table: dict[str, Any]) -> GateSettings:
+    """The ``[gate]`` table, validated."""
+    defaults = GateSettings()
+    step = _command("gate.step", table["step"]) if "step" in table else None
+    wrap = _command("gate.wrap", table["wrap"]) if "wrap" in table else ()
+    timeout = (
+        parse_duration("gate.timeout", table["timeout"]) if "timeout" in table
+        else defaults.timeout
+    )
+    if timeout <= 0:
+        raise PluginError("gate.timeout must be positive")
+    certificate = table.get("certificate")
+    if certificate is not None and (not isinstance(certificate, str) or not certificate):
+        raise PluginError("gate.certificate must be a non-empty target name")
+    red_exit = table.get("red_exit", [])
+    if not isinstance(red_exit, list) or not all(
+        isinstance(code, int) and not isinstance(code, bool) and 1 <= code <= 128
+        for code in red_exit
+    ):
+        raise PluginError("gate.red_exit must be a list of exit statuses from 1 to 128")
+    patterns = {}
+    for name in ("red_patterns", "infra_patterns", "transient_patterns"):
+        value = table.get(name, [])
+        if not isinstance(value, list) or not all(isinstance(p, str) and p for p in value):
+            raise PluginError(f"gate.{name} must be a list of regular expressions")
+        for pattern in value:
+            try:
+                re.compile(pattern, re.MULTILINE)
+            except re.error as error:
+                raise PluginError(f"gate.{name}: {pattern!r} is not a regular expression: {error}")
+        patterns[name] = tuple(value)
+    return GateSettings(
+        step=step, wrap=wrap, timeout=timeout, certificate=certificate,
+        red_exit=frozenset(red_exit), **patterns,
     )
 
 

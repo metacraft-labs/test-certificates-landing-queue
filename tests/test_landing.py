@@ -1,0 +1,259 @@
+"""One landing attempt: lost races retried, no-verdict gates shrunk, strikes.
+
+The batches are built for real, by :func:`build_batch` in a real gate
+checkout of a real bare origin. Most tests replace the gate with a
+scripted function returning the outcome the test needs. That stand-in is
+justified: these tests are about what :func:`land` does with each
+outcome, and :mod:`test_gate` already drives every outcome through the
+real step. One end-to-end test runs the real :class:`GateRunner` and a
+real concurrent push, to show a lost race lands the re-gated tree and no
+tree the gate did not pass.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest import mock
+
+from gitfixture import Scratch, git, pin_git_environment
+
+from landing_queue.collect import Candidate
+from landing_queue.gate import (
+    LANDED, LOST_RACE, NO_VERDICT, QUEUE_ERROR, RED, TIMEOUT, GateOutcome, GateRunner, Strikes,
+)
+from landing_queue.landing import MAX_LOST_RACES, land
+from landing_queue.plugin import load_plugin
+
+T0 = datetime(2026, 12, 1, tzinfo=timezone.utc)
+
+
+class LandingFixture(unittest.TestCase):
+    def setUp(self) -> None:
+        pin_git_environment()
+        self.scratch = Scratch()
+        self.addCleanup(self.scratch.close)
+        self.root = self.scratch.root
+        self.origin = self.scratch.origin("proj")
+        self.seed = self.scratch.seed("proj")
+        self.gate_dir = self.scratch.clone("proj", self.root / "gate")
+        self.sessions: dict[str, str] = {}
+        self.strikes = Strikes()
+
+    def candidate(self, name: str, minute: int = 0) -> Candidate:
+        base = git(self.seed, "rev-parse", "main")
+        git(self.seed, "switch", "--quiet", "-C", name, base)
+        (self.seed / f"{name}.txt").write_text(name + "\n")
+        git(self.seed, "add", f"{name}.txt")
+        git(self.seed, "commit", "--quiet", "-m", name)
+        git(self.seed, "push", "--quiet", "--force", "origin", name)
+        git(self.seed, "switch", "--quiet", "main")
+        git(self.gate_dir, "fetch", "--quiet", "origin",
+            f"+refs/heads/{name}:refs/remotes/origin/{name}")
+        self.sessions[name] = f"host:{name}"
+        snapshot = git(self.gate_dir, "rev-parse", f"origin/{name}")
+        return Candidate(branch=name, snapshot=snapshot, arrived_at=T0.replace(minute=minute))
+
+    def land(self, gate, candidates, batch_max: int = 4):
+        return land(self.gate_dir, gate, candidates, self.sessions, "main", batch_max,
+                    self.root / "cache", self.strikes)
+
+
+class Scripted:
+    """A gate that returns scripted outcomes and records what it saw."""
+
+    def __init__(self, *outcomes: GateOutcome, push: Path | None = None) -> None:
+        self.outcomes = list(outcomes)
+        self.calls: list[tuple[str, str]] = []
+        self.push = push
+
+    def __call__(self, tip: str, base: str) -> GateOutcome:
+        self.calls.append((tip, base))
+        outcome = self.outcomes.pop(0)
+        if outcome.kind == LANDED and self.push is not None:
+            git(self.push, "push", "--quiet", "origin", f"{tip}:refs/heads/main")
+        return outcome
+
+
+class LandTest(LandingFixture):
+    def merged_count(self, gate: Scripted, index: int) -> int:
+        """How many candidates the index-th gated tip merged (its first-parent depth)."""
+        tip, base = gate.calls[index]
+        return int(git(self.gate_dir, "rev-list", "--count", "--first-parent", f"{base}..{tip}"))
+
+    def test_a_landed_batch_reports_its_candidates(self) -> None:
+        a, b = self.candidate("a"), self.candidate("b", 1)
+        gate = Scripted(GateOutcome(LANDED), push=self.gate_dir)
+        result = self.land(gate, [a, b])
+        self.assertEqual(result.landed, [("a", a.snapshot), ("b", b.snapshot)])
+        self.assertEqual(self.strikes.landings, 1)
+
+    def test_a_carried_candidate_lands_with_its_merge(self) -> None:
+        a = self.candidate("a")
+        same = Candidate("a-copy", a.snapshot, T0.replace(minute=5))
+        self.sessions["a-copy"] = "host:a-copy"
+        result = self.land(Scripted(GateOutcome(LANDED)), [a, same])
+        self.assertIn(("a-copy", a.snapshot), result.landed)
+
+    def test_a_lost_race_is_rebuilt_on_the_new_tip_and_gated_again(self) -> None:
+        a = self.candidate("a")
+        interloper = self.scratch.commit_on_origin("proj", "other.txt", "x\n")
+        gate = Scripted(GateOutcome(LOST_RACE), GateOutcome(LANDED))
+        # The first gate saw the old base; the interloper lands meanwhile.
+        old_base = git(self.gate_dir, "rev-parse", "origin/main")
+        git(self.seed, "push", "--quiet", "--force", "origin", f"{old_base}:main")
+        real = gate.__call__
+
+        def racing(tip: str, base: str) -> GateOutcome:
+            outcome = real(tip, base)
+            if outcome.kind == LOST_RACE:
+                git(self.seed, "push", "--quiet", "--force", "origin", f"{interloper}:main")
+            return outcome
+
+        result = self.land(racing, [a])
+        self.assertEqual(result.outcome.kind, LANDED)
+        self.assertEqual(result.lost_races, 1)
+        self.assertEqual(gate.calls[1][1], interloper)
+        self.assertNotEqual(gate.calls[0][0], gate.calls[1][0])
+
+    def test_lost_races_are_bounded_per_round(self) -> None:
+        a = self.candidate("a")
+        gate = Scripted(*[GateOutcome(LOST_RACE)] * (MAX_LOST_RACES + 1))
+        result = self.land(gate, [a])
+        self.assertEqual(result.outcome.kind, LOST_RACE)
+        self.assertEqual(len(gate.calls), MAX_LOST_RACES + 1)
+        self.assertEqual(result.landed, [])
+
+    def test_a_killed_gate_halves_the_batch(self) -> None:
+        # Q6: shrink, then alert for the last one.
+        cands = [self.candidate(name, i) for i, name in enumerate("abcd")]
+        killed = GateOutcome(NO_VERDICT, "killed", "killed (SIGKILL)")
+        gate = Scripted(killed, killed, killed)
+        result = self.land(gate, cands)
+        self.assertEqual([self.merged_count(gate, i) for i in range(3)], [4, 2, 1])
+        self.assertEqual(result.bounces, [])
+        self.assertEqual(len(result.alerts), 1)
+        self.assertIn("a at", result.alerts[0])
+
+    def test_other_no_verdict_goes_one_candidate_at_a_time(self) -> None:
+        cands = [self.candidate(name, i) for i, name in enumerate("abc")]
+        env = GateOutcome(NO_VERDICT, "environment", "dev shell failed")
+        gate = Scripted(env, env)
+        self.land(gate, cands)
+        self.assertEqual([self.merged_count(gate, i) for i in range(2)], [3, 1])
+
+    def test_a_single_no_verdict_bounces_only_after_a_landing_in_between(self) -> None:
+        a = self.candidate("a")
+        env = GateOutcome(NO_VERDICT, "environment", "lock pins a stale sibling")
+        first = self.land(Scripted(env), [a])
+        self.assertEqual((first.bounces, len(first.alerts)), ([], 1))
+        again = self.land(Scripted(env), [a])
+        self.assertEqual(again.bounces, [], "no landing in between: still the host's word")
+        self.strikes.landed(["someone-else"])
+        third = self.land(Scripted(env), [a])
+        self.assertEqual([(b.candidate.branch, b.reason) for b in third.bounces], [("a", RED)])
+        self.assertIs(third.bounces[0].outcome, third.outcome)
+
+    def test_two_timeouts_bounce_as_gate_timeout(self) -> None:
+        a = self.candidate("a")
+        timeout = GateOutcome(TIMEOUT, "check")
+        self.assertEqual(self.land(Scripted(timeout), [a]).bounces, [])
+        second = self.land(Scripted(timeout), [a])
+        self.assertEqual([(b.candidate.branch, b.reason) for b in second.bounces],
+                         [("a", "gate-timeout")])
+
+    def test_a_timed_out_batch_of_several_needs_attribution(self) -> None:
+        cands = [self.candidate(name, i) for i, name in enumerate("ab")]
+        result = self.land(Scripted(GateOutcome(TIMEOUT, "check")), cands)
+        self.assertTrue(result.unattributed)
+
+    def test_red_alone_bounces_and_red_of_several_needs_attribution(self) -> None:
+        a = self.candidate("a")
+        red = GateOutcome(RED, "check", lines=("a.txt: bad",))
+        alone = self.land(Scripted(red), [a])
+        self.assertEqual([(b.candidate.branch, b.reason) for b in alone.bounces], [("a", RED)])
+        b = self.candidate("b", 1)
+        several = self.land(Scripted(red), [a, b])
+        self.assertEqual(several.bounces, [])
+        self.assertTrue(several.unattributed)
+
+    def test_a_queue_error_alerts_and_bounces_no_one(self) -> None:
+        a = self.candidate("a")
+        result = self.land(Scripted(GateOutcome(QUEUE_ERROR, "certificate", "no cert")), [a])
+        self.assertEqual(result.bounces, [])
+        self.assertIn("no cert", result.alerts[0])
+
+    def test_nothing_to_merge_runs_no_gate(self) -> None:
+        gate = Scripted()
+        result = self.land(gate, [])
+        self.assertEqual((gate.calls, result.outcome), ([], None))
+
+
+class StrikesTest(unittest.TestCase):
+    def test_round_trip(self) -> None:
+        strikes = Strikes()
+        strikes.strike("s1")
+        strikes.timed_out("s2")
+        strikes.landed([])
+        again = Strikes.from_json(json.loads(json.dumps(strikes.to_json())))
+        self.assertEqual(again, strikes)
+        self.assertTrue(again.strike("s1"))
+        self.assertTrue(again.timed_out("s2"))
+
+    def test_landing_forgets_the_landed_snapshots(self) -> None:
+        strikes = Strikes()
+        strikes.strike("s1")
+        strikes.timed_out("s1")
+        strikes.landed(["s1"])
+        self.assertEqual((strikes.no_verdict, strikes.timeouts), ({}, {}))
+
+
+class EndToEndTest(LandingFixture):
+    """The real gate step, and a real push racing it (policy "Land")."""
+
+    def test_a_lost_race_lands_the_regated_tree(self) -> None:
+        check = self.root / "check.py"
+        flag = self.root / "raced"
+        racer = self.scratch.clone("proj", self.root / "racer")
+        seen = self.root / "gated.txt"
+        check.write_text(f"""
+import os, subprocess
+tip = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout
+open({str(seen)!r}, "a").write(tip)
+if not os.path.exists({str(flag)!r}):
+    open({str(flag)!r}, "w").close()
+    r = {str(racer)!r}
+    open(os.path.join(r, "race.txt"), "w").write("x")
+    for args in (["add", "race.txt"], ["commit", "-q", "-m", "race"], ["push", "-q", "origin", "HEAD:main"]):
+        subprocess.run(["git", *args], cwd=r, check=True)
+""")
+        (self.seed / ".landing-queue.toml").write_text(
+            f'landing_branch = "main"\n[gate]\nstep = {json.dumps([sys.executable, str(check)])}\n'
+        )
+        git(self.seed, "add", ".landing-queue.toml")
+        git(self.seed, "commit", "--quiet", "-m", "plug-in")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        git(racer, "pull", "--quiet", "origin", "main")
+        git(self.gate_dir, "fetch", "--quiet", "origin")
+        a = self.candidate("a")
+        settings = load_plugin(self.gate_dir, "origin/main").gate
+        runner = GateRunner(self.gate_dir, "origin", "main", settings, None, self.root / "work",
+                            lambda line: None, poll=0.05)
+        result = self.land(runner.run, [a])
+        self.assertEqual(result.outcome.kind, LANDED, result.outcome)
+        self.assertEqual(result.lost_races, 1)
+        landed = git(self.origin, "rev-parse", "main")
+        gated = seen.read_text().split()
+        self.assertEqual(landed, gated[-1], "the landed tip is the last tree the gate passed")
+        self.assertIn("race.txt", git(self.origin, "ls-tree", "--name-only", "main"))
+        self.assertIn("a.txt", git(self.origin, "ls-tree", "--name-only", "main"))
+        # agents only fast-forwarded: the racer's commit is an ancestor.
+        git(self.origin, "merge-base", "--is-ancestor", "main~1", "main")
+
+
+if __name__ == "__main__":
+    unittest.main()

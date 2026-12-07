@@ -8,6 +8,11 @@ Subcommands so far:
     Close a registered branch: its tip on the project's remote at this
     moment is still landed or bounced, and later pushes are not landing
     requests.
+``step``
+    One gate step: check a batch tip and push it. The queue runs it under
+    the project's ``gate.wrap``; see :mod:`landing_queue.gate`. Its events
+    and outcome go to the ``--status`` file; it exits 0 when the tip
+    landed, 3 when it did not, and 1 on an error before it started.
 
 All behaviour lives in the library modules; this module only parses
 arguments and reports errors.
@@ -17,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import signal
 import socket
 import sys
 from datetime import datetime, timezone
@@ -63,6 +69,21 @@ def _parser() -> argparse.ArgumentParser:
         help="a checkout of the project, whose origin holds the branch (default: here)",
     )
     cls.set_defaults(run=_close)
+
+    step = commands.add_parser("step", help="gate a batch tip and push it (run by the queue)")
+    step.add_argument("--checkout", type=Path, required=True, help="the gate checkout")
+    step.add_argument("--tip", required=True, help="the batch tip T")
+    step.add_argument("--base", required=True, help="the landing tip A the batch was built on")
+    step.add_argument("--branch", required=True, help="the landing branch")
+    step.add_argument("--remote", default="origin", help="the landing repository's remote")
+    step.add_argument("--status", type=Path, required=True, help="the file events go to")
+    step.add_argument("--log", type=Path, required=True, help="the file output goes to")
+    step.add_argument("--workspace-root", type=Path, help="where sibling pins are relative to")
+    step.add_argument("--protect", type=Path, action="append", default=[],
+                      help="a path no sibling pin may name (repeatable)")
+    step.add_argument("--allow-file-urls", action="store_true", help=argparse.SUPPRESS)
+    step.add_argument("--ack", type=Path, help="wait for this file before checking (the hold)")
+    step.set_defaults(run=_step)
     return parser
 
 
@@ -117,6 +138,37 @@ def _close(args: argparse.Namespace) -> None:
     tip = tips[0]
     close(_store(args), args.repo, args.branch, tip=tip)
     print(f"closed {args.repo} {args.branch} at {tip[:12]}: that tip still lands or bounces")
+
+
+def _step(args: argparse.Namespace) -> None:
+    # Imported here: the other subcommands need none of it.
+    from landing_queue.gate import LANDED, StatusWriter, StepRequest, StepStopped, run_step
+
+    def stop(signum, frame):
+        raise StepStopped()
+
+    # The runner stops a step with SIGTERM; unwinding stops its children,
+    # which run in process groups of their own.
+    signal.signal(signal.SIGTERM, stop)
+    request = StepRequest(
+        checkout=args.checkout.resolve(), tip=args.tip, base=args.base, branch=args.branch,
+        remote=args.remote, log=args.log, workspace_root=args.workspace_root,
+        protected=tuple(args.protect), allow_file_urls=args.allow_file_urls, ack=args.ack,
+    )
+    status = StatusWriter(args.status)
+    try:
+        outcome = run_step(request, status)
+    except StepStopped:
+        status.write("result", outcome={"kind": "no-verdict", "detail": "stopped",
+                                        "message": "the gate step was stopped"})
+        raise SystemExit(3)
+    except Exception as error:  # the runner must always get an outcome
+        status.write("result", outcome={"kind": "queue-error", "detail": "step",
+                                        "message": f"the gate step failed: {error!r}"})
+        raise SystemExit(3)
+    print(f"landing-queue step: {outcome.kind} {outcome.detail}: {outcome.message}".rstrip())
+    if outcome.kind != LANDED:
+        raise SystemExit(3)
 
 
 if __name__ == "__main__":

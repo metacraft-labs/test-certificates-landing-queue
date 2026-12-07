@@ -10,6 +10,7 @@ import unittest
 
 from gitfixture import Scratch, git, pin_git_environment
 
+from landing_queue.gate import GateSettings
 from landing_queue.hold import HoldSettings
 from landing_queue.plugin import (
     PLUGIN_FILE, Plugin, PluginError, load_plugin, parse_duration, parse_plugin,
@@ -121,6 +122,66 @@ class ParsePluginTest(unittest.TestCase):
         ):
             with self.subTest(body=body):
                 self.assertRefused(MINIMAL + f"[hold]\n{body}\n", fragment)
+
+
+class GateTableTest(unittest.TestCase):
+    def assertRefused(self, text: str, fragment: str) -> None:
+        with self.assertRaises(PluginError) as caught:
+            parse_plugin(text)
+        self.assertIn(fragment, str(caught.exception))
+
+    def test_no_gate_table_is_the_push_alone_within_the_hold_cap(self) -> None:
+        gate = parse_plugin(MINIMAL).gate
+        self.assertEqual(gate, GateSettings())
+        self.assertIsNone(gate.step)
+        self.assertEqual(gate.timeout, HoldSettings().cap)
+
+    def test_full_gate_table(self) -> None:
+        plugin = parse_plugin(MINIMAL + """
+[gate]
+step = ["repro", "certify", "--check-set"]
+wrap = ["heavy-slot", "--mem", "16", "--", "runquota", "run", "--"]
+timeout = "90m"
+certificate = "pre-commit"
+red_exit = [2]
+red_patterns = ['^(?P<hook>\\S+)\\.+Failed$']
+infra_patterns = ['unsupported interface envelope version']
+transient_patterns = ['HTTP 5\\d\\d']
+[hold]
+cap = "90m"
+""")
+        self.assertEqual(plugin.gate, GateSettings(
+            step=("repro", "certify", "--check-set"),
+            wrap=("heavy-slot", "--mem", "16", "--", "runquota", "run", "--"),
+            timeout=5400, certificate="pre-commit", red_exit=frozenset({2}),
+            red_patterns=(r"^(?P<hook>\S+)\.+Failed$",),
+            infra_patterns=("unsupported interface envelope version",),
+            transient_patterns=(r"HTTP 5\d\d",),
+        ))
+
+    def test_a_hold_cap_shorter_than_the_gate_is_refused(self) -> None:
+        # Q3: the hold would lapse while the first gate of a streak runs.
+        self.assertRefused(MINIMAL + '[gate]\ntimeout = "45m"\n', "hold.cap")
+        self.assertRefused(MINIMAL + '[gate]\ntimeout = "90m"\n[hold]\ncap = "60m"\n',
+                           "shorter than gate.timeout")
+        parse_plugin(MINIMAL + '[gate]\ntimeout = "90m"\n[hold]\ncap = "90m"\n')
+
+    def test_gate_values_are_validated(self) -> None:
+        for body, fragment in (
+            ("step = []", "gate.step"),
+            ('wrap = "heavy-slot"', "gate.wrap"),
+            ("timeout = 0", "gate.timeout"),
+            ('timeout = "soon"', "gate.timeout"),
+            ('certificate = ""', "gate.certificate"),
+            ("red_exit = [0]", "gate.red_exit"),
+            ("red_exit = [true]", "gate.red_exit"),
+            ("red_exit = 2", "gate.red_exit"),
+            ("red_patterns = ['(']", "not a regular expression"),
+            ("infra_patterns = 'x'", "gate.infra_patterns"),
+            ("verify = ['x']", "unknown key 'gate.verify'"),
+        ):
+            with self.subTest(body=body):
+                self.assertRefused(MINIMAL + f"[gate]\n{body}\n", fragment)
 
 
 class DurationTest(unittest.TestCase):
