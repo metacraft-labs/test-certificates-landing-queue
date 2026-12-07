@@ -640,6 +640,28 @@ class ThrowawayGlobalConfigTest(unittest.TestCase):
         self.assertEqual(self.ask("core.abbrev", with_copy), "9")
         self.assertEqual(copy.stat().st_mode & 0o777, 0o600)
 
+    def test_a_global_query_sees_the_users_values(self) -> None:
+        # git config --global reads only the file GIT_CONFIG_GLOBAL names,
+        # so the copy must hold the values, not only include them.
+        copy = gate.throwaway_global_config(self.tmp / "scratch", self.env)
+
+        def global_query(key: str, env: dict) -> str:
+            return subprocess.run(["git", "config", "--global", key], env=env, cwd=self.tmp,
+                                  capture_output=True, text=True).stdout.strip()
+
+        with_copy = {**self.env, "GIT_CONFIG_GLOBAL": str(copy)}
+        for key in ("user.name", "user.email", "core.abbrev"):
+            with self.subTest(key=key):
+                self.assertEqual(global_query(key, with_copy), global_query(key, self.env))
+        self.assertEqual(global_query("user.name", with_copy), "Home")
+
+    def test_relative_include_conditions_are_made_absolute(self) -> None:
+        text = '[includeIf "gitdir:./work/"]\n\tpath = work.inc\n[include]\n\tpath = "/abs.inc"\n'
+        out = gate._absolute_includes(text, "/base dir")
+        self.assertIn('[includeIf "gitdir:/base dir/work/"]', out)
+        self.assertIn('path = "/base dir/work.inc"', out)
+        self.assertIn('path = "/abs.inc"', out)
+
     def test_writes_go_to_the_copy(self) -> None:
         copy = gate.throwaway_global_config(self.tmp / "scratch", self.env)
         before = (self.home / ".gitconfig").read_bytes()
@@ -1040,6 +1062,15 @@ class RunnerTest(GateFixture):
             self.assertEqual(outcome.kind, LANDED, outcome)
         self.assertEqual(self.origin_main(), tip)
         self.assertEqual(global_config.read_bytes(), before)
+
+    def test_a_scratch_directory_left_by_a_crashed_gate_is_pruned(self) -> None:
+        stale = self.root / "work" / "gate-old.scratch"
+        stale.mkdir(parents=True)
+        (stale / "gitconfig-x").write_text("")
+        runner = self.runner(())
+        tip, base = self.batch_tip()
+        self.assertEqual(runner.run(tip, base).kind, LANDED)
+        self.assertFalse(stale.exists())
 
     def test_the_scratch_is_removed_after_a_timeout(self) -> None:
         self.set_plugin(timeout=4)

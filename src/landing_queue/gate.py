@@ -475,7 +475,11 @@ def _run_step(
 
     # Candidate code (the pins command, the check) gets a throwaway global
     # git configuration of its own.
-    candidate_env = {"GIT_CONFIG_GLOBAL": str(throwaway_global_config(request.scratch, env))}
+    try:
+        candidate_env = {"GIT_CONFIG_GLOBAL": str(throwaway_global_config(request.scratch, env))}
+    except OSError as error:
+        return finish(GateOutcome(NO_VERDICT, "environment",
+                                  f"cannot make the gate's git configuration: {error}", tree=tree))
 
     if plugin.sibling_pins and request.workspace_root is not None:
         status.write("phase", name="siblings")
@@ -580,7 +584,12 @@ def _run_step(
     status.write("phase", name="push")
     # The push's hooks may run candidate code too; they get a fresh copy,
     # which still names the user's credential helpers.
-    push_env = {"GIT_CONFIG_GLOBAL": str(throwaway_global_config(request.scratch, env))}
+    try:
+        push_env = {"GIT_CONFIG_GLOBAL": str(throwaway_global_config(request.scratch, env))}
+    except OSError as error:
+        return finish(GateOutcome(NO_VERDICT, "environment",
+                                  f"cannot make the push's git configuration: {error}",
+                                  tree=tree, certificate=covering, reused=reused))
     outcome = _push(request, settings, hooks, remaining, sleep, push_env)
     return finish(_with(outcome, tree=tree, certificate=covering, reused=reused))
 
@@ -891,26 +900,77 @@ def throwaway_global_config(directory: Path, env: Mapping[str, str]) -> Path:
     """A new file to point ``GIT_CONFIG_GLOBAL`` at, for code the queue
     does not trust.
 
-    It includes the user's global files by absolute path, in git's order,
-    so the code sees the settings it would have seen, relative includes
-    in them included. What an inherited ``git config --global`` writes
-    goes to this file, never to the user's. Like any include, the user's
-    settings are seen by every git command, and by ``git config --global``
-    only with ``--includes``. A process that clears its
-    environment, or writes the files directly, is not covered.
-    ``XDG_CONFIG_HOME`` itself is left alone: other tools (Nix, for one)
-    read their user configuration from it.
+    It gives the code the settings it would have seen: every git command
+    reads the user's global files in git's order, and
+    ``git config --global`` reads and writes the copy of the one file it
+    would have used (``~/.gitconfig`` when it exists). A relative ``include.path`` or ``includeIf "gitdir:./..."`` in them is
+    made absolute, against the directory of the file it is in, so it
+    still names the same file (git-config(1), "Includes"). What an
+    inherited ``git config --global`` writes goes to this file, never to
+    the user's. A process that clears its environment, or writes the
+    files directly, is not covered. ``XDG_CONFIG_HOME`` itself is left
+    alone: other tools (Nix, for one) read their user configuration
+    from it.
+
+    Raises:
+        OSError: the file could not be made.
     """
     directory.mkdir(parents=True, exist_ok=True)
+    # git reads every existing global file for a lookup, but
+    # git config --global reads and writes only one: ~/.gitconfig when it
+    # exists, else the XDG file. So that one is copied in, and an XDG file
+    # read before it is included by path, ahead of it, as git orders them.
+    existing = [Path(os.path.abspath(f)) for f in global_config_files(env) if Path(f).is_file()]
+    parts = []
+    for source in existing[:-1]:
+        parts.append(f'[include]\n\tpath = "{_quote(str(source))}"\n')
+    for source in existing[-1:]:
+        try:
+            text = source.read_text(encoding="utf-8", errors="surrogateescape")
+        except OSError:
+            text = ""  # unreadable: git would fail on it; the copy is empty instead
+        parts.append(_absolute_includes(text, str(source.parent)) + "\n")
     fd, name = tempfile.mkstemp(prefix="gitconfig-", dir=directory)  # 0600, O_EXCL
-    lines = []
-    for source in global_config_files(env):
-        absolute = os.path.abspath(source)
-        quoted = absolute.replace("\\", "\\\\").replace('"', '\\"')
-        lines.append(f'[include]\n\tpath = "{quoted}"\n')
-    with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        stream.write("".join(lines))
+    with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as stream:
+        stream.write("".join(parts))
     return Path(name)
+
+
+_SECTION = re.compile(r'^\s*\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\]')
+_PATH_KEY = re.compile(r"^(\s*path\s*=\s*)(.*?)\s*$", re.IGNORECASE)
+
+
+def _quote(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _absolute_includes(text: str, base: str) -> str:
+    """``text`` with its relative include paths made absolute against
+    ``base``. Lines are otherwise copied as they are."""
+    out = []
+    section = None
+    for line in text.splitlines(keepends=True):
+        header = _SECTION.match(line)
+        if header:
+            section = header.group(1).lower()
+            condition = header.group(2)
+            if section == "includeif" and condition is not None:
+                for prefix in ("gitdir:", "gitdir/i:"):
+                    if condition.startswith(prefix + "./"):
+                        absolute = prefix + _quote(base) + "/" + condition[len(prefix) + 2:]
+                        line = line[:header.start(2)] + absolute + line[header.end(2):]
+            out.append(line)
+            continue
+        if section in ("include", "includeif"):
+            key = _PATH_KEY.match(line)
+            if key:
+                value = key.group(2)
+                if len(value) >= 2 and value[0] == value[-1] == '"':
+                    value = value[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+                if value and not value.startswith(("/", "~")):
+                    line = f'{key.group(1)}"{_quote(os.path.join(base, value))}"\n'
+        out.append(line)
+    return "".join(out)
 
 
 def _git(checkout: Path, timeout: float, *args: str) -> str:
@@ -1704,10 +1764,18 @@ class GateRunner:
         return url
 
     def _prune_logs(self) -> None:
+        """Remove old logs, and scratch directories gates left behind.
+
+        One runner owns a work directory, so a ``.scratch`` directory
+        found before a gate starts was left by one that crashed.
+        """
         cutoff = time.time() - LOG_RETENTION
         for path in self.work_dir.glob("gate-*"):
             try:
-                if path.is_file() and path.stat().st_mtime < cutoff:
+                if path.is_dir() and not path.is_symlink():
+                    if path.suffix == ".scratch" or path.stat().st_mtime < cutoff:
+                        shutil.rmtree(path, ignore_errors=True)
+                elif path.stat().st_mtime < cutoff:
                     path.unlink()
             except OSError:
                 pass
