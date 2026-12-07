@@ -122,6 +122,7 @@ See git-push(1), ``--porcelain`` and ``--force-with-lease``.
 
 from __future__ import annotations
 
+import fcntl
 import itertools
 import json
 import os
@@ -926,51 +927,58 @@ def throwaway_global_config(directory: Path, env: Mapping[str, str]) -> Path:
         parts.append(f'[include]\n\tpath = "{_quote(str(source))}"\n')
     for source in existing[-1:]:
         try:
-            text = source.read_text(encoding="utf-8", errors="surrogateescape")
+            parts.append(source.read_bytes().decode("utf-8", errors="surrogateescape") + "\n")
         except OSError:
-            text = ""  # unreadable: git would fail on it; the copy is empty instead
-        parts.append(_absolute_includes(text, str(source.parent)) + "\n")
+            pass  # unreadable: git would fail on it; the copy goes without it
     fd, name = tempfile.mkstemp(prefix="gitconfig-", dir=directory)  # 0600, O_EXCL
     with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as stream:
         stream.write("".join(parts))
+    if existing:
+        _absolute_includes(Path(name), existing[-1].parent)
     return Path(name)
-
-
-_SECTION = re.compile(r'^\s*\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\]')
-_PATH_KEY = re.compile(r"^(\s*path\s*=\s*)(.*?)\s*$", re.IGNORECASE)
 
 
 def _quote(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def _absolute_includes(text: str, base: str) -> str:
-    """``text`` with its relative include paths made absolute against
-    ``base``. Lines are otherwise copied as they are."""
-    out = []
-    section = None
-    for line in text.splitlines(keepends=True):
-        header = _SECTION.match(line)
-        if header:
-            section = header.group(1).lower()
-            condition = header.group(2)
-            if section == "includeif" and condition is not None:
-                for prefix in ("gitdir:", "gitdir/i:"):
-                    if condition.startswith(prefix + "./"):
-                        absolute = prefix + _quote(base) + "/" + condition[len(prefix) + 2:]
-                        line = line[:header.start(2)] + absolute + line[header.end(2):]
-            out.append(line)
-            continue
-        if section in ("include", "includeif"):
-            key = _PATH_KEY.match(line)
-            if key:
-                value = key.group(2)
-                if len(value) >= 2 and value[0] == value[-1] == '"':
-                    value = value[1:-1].replace('\\"', '"').replace("\\\\", "\\")
-                if value and not value.startswith(("/", "~")):
-                    line = f'{key.group(1)}"{_quote(os.path.join(base, value))}"\n'
-        out.append(line)
-    return "".join(out)
+def _absolute_includes(copy: Path, base: Path) -> None:
+    """Make the relative include paths in ``copy`` absolute against
+    ``base``, the directory of the file it was copied from.
+
+    git itself reads and edits the file, so every form git accepts (a key
+    on its section's line, comments, continued lines, quoting) is handled
+    as git handles it. ``~/`` and ``%(prefix)/`` paths are left alone.
+
+    Raises:
+        OSError: git could not be run, or refused the file.
+    """
+
+    def git_config(*args: str) -> str:
+        try:
+            done = gitcmd.run(copy.parent, "config", "--file", str(copy), *args, timeout=30)
+        except gitcmd.GitError as error:
+            raise OSError(str(error)) from error
+        # Exit 1 from --get-regexp means no match.
+        if done.returncode not in (0, 1):
+            raise OSError(f"git config {' '.join(args)}: {gitcmd.text(done.stderr)}")
+        return done.stdout.decode("utf-8", errors="surrogateescape")
+
+    listing = git_config("--no-includes", "-z", "--get-regexp", r"^include(if\..*)?\.path$")
+    entries = []
+    for record in listing.split("\0"):
+        if record:
+            key, _, value = record.partition("\n")
+            entries.append((key, value))
+    for key, value in entries:
+        if value and not value.startswith(("/", "~", "%(prefix)/")):
+            git_config("--fixed-value", "--replace-all", key, os.path.join(base, value), value)
+    for condition in {key[len("includeif."):-len(".path")] for key, _ in entries
+                      if key.startswith("includeif.")}:
+        for prefix in ("gitdir:", "gitdir/i:"):
+            if condition.startswith(prefix + "./"):
+                absolute = prefix + str(base) + "/" + condition[len(prefix) + 2:]
+                git_config("--rename-section", f"includeIf.{condition}", f"includeIf.{absolute}")
 
 
 def _git(checkout: Path, timeout: float, *args: str) -> str:
@@ -1449,6 +1457,24 @@ class GateRunner:
         """Gate ``tip``, built on ``base``, and push it."""
         if self.broken:
             return GateOutcome(QUEUE_ERROR, "git-dir", self.broken)
+        # One gate at a time in a work directory: the runner removes the
+        # scratch directories it finds there as a crashed gate's.
+        try:
+            self.work_dir.mkdir(parents=True, exist_ok=True)
+            lock = open(self.work_dir / ".gate.lock", "a")
+        except OSError as error:
+            return GateOutcome(QUEUE_ERROR, "checkout", f"cannot prepare the gate: {error}")
+        try:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return GateOutcome(QUEUE_ERROR, "step",
+                                   f"another gate is running in {self.work_dir}")
+            return self._run_locked(tip, base)
+        finally:
+            lock.close()
+
+    def _run_locked(self, tip: str, base: str) -> GateOutcome:
         if self._hold is not None and not self._hold.finish():
             return GateOutcome(QUEUE_ERROR, "step",
                                "the previous gate's hold is still being released")
@@ -1766,8 +1792,8 @@ class GateRunner:
     def _prune_logs(self) -> None:
         """Remove old logs, and scratch directories gates left behind.
 
-        One runner owns a work directory, so a ``.scratch`` directory
-        found before a gate starts was left by one that crashed.
+        Gates in a work directory hold its lock, so a ``.scratch``
+        directory found while holding it was left by one that crashed.
         """
         cutoff = time.time() - LOG_RETENTION
         for path in self.work_dir.glob("gate-*"):

@@ -655,12 +655,47 @@ class ThrowawayGlobalConfigTest(unittest.TestCase):
                 self.assertEqual(global_query(key, with_copy), global_query(key, self.env))
         self.assertEqual(global_query("user.name", with_copy), "Home")
 
-    def test_relative_include_conditions_are_made_absolute(self) -> None:
-        text = '[includeIf "gitdir:./work/"]\n\tpath = work.inc\n[include]\n\tpath = "/abs.inc"\n'
-        out = gate._absolute_includes(text, "/base dir")
-        self.assertIn('[includeIf "gitdir:/base dir/work/"]', out)
-        self.assertIn('path = "/base dir/work.inc"', out)
-        self.assertIn('path = "/abs.inc"', out)
+    def test_every_form_of_relative_include_still_names_its_file(self) -> None:
+        # Forms git accepts that a line-by-line reading gets wrong: a key on
+        # its section's line, a trailing comment, a continued value, a
+        # quoted value, and a gitdir condition relative to the file.
+        work = self.tmp / "work"
+        work.mkdir()
+        subprocess.run(["git", "init", "--quiet", str(work)], check=True)
+        incs = {"a.inc": "[x]\n\ta = 1\n", "b.inc": "[x]\n\tb = 2\n",
+                "c.inc": "[x]\n\tc = 3\n", "d e.inc": "[x]\n\td = 4\n",
+                "w.inc": "[x]\n\tw = 5\n"}
+        for name, text in incs.items():
+            (self.home / name).write_text(text)
+        (self.home / ".gitconfig").write_text(
+            "[user]\n\tname = Home\n"
+            "[include] path = a.inc\n"
+            "[include]\n\tpath = b.inc ; a note\n"
+            "[include]\n\tpath = c\\\n.inc\n"
+            '[include]\n\tpath = "d e.inc"\n'
+            f'[includeIf "gitdir:../work/"]\n\tpath = w.inc\n'
+            '[includeIf "gitdir:./nowhere/"]\n\tpath = w.inc\n'
+        )
+        copy = gate.throwaway_global_config(self.tmp / "scratch", self.env)
+        with_copy = {**self.env, "GIT_CONFIG_GLOBAL": str(copy)}
+        for key in ("x.a", "x.b", "x.c", "x.d"):
+            with self.subTest(key=key):
+                self.assertEqual(self.ask(key, with_copy), self.ask(key, self.env))
+                self.assertNotEqual(self.ask(key, with_copy), "")
+
+        def in_work(env: dict) -> str:
+            return subprocess.run(["git", "config", "x.w"], cwd=work,
+                                  env={**env, "GIT_CONFIG_NOSYSTEM": "1"},
+                                  capture_output=True, text=True).stdout.strip()
+
+        self.assertEqual(in_work(with_copy), in_work(self.env))
+
+    def test_a_relative_gitdir_condition_is_made_absolute(self) -> None:
+        (self.home / ".gitconfig").write_text('[includeIf "gitdir:./proj/"]\n\tpath = p.inc\n')
+        copy = gate.throwaway_global_config(self.tmp / "scratch", self.env)
+        text = copy.read_text()
+        self.assertIn(f"gitdir:{self.home}/proj/", text)
+        self.assertIn(str(self.home / "p.inc"), text)
 
     def test_writes_go_to_the_copy(self) -> None:
         copy = gate.throwaway_global_config(self.tmp / "scratch", self.env)
@@ -1071,6 +1106,19 @@ class RunnerTest(GateFixture):
         tip, base = self.batch_tip()
         self.assertEqual(runner.run(tip, base).kind, LANDED)
         self.assertFalse(stale.exists())
+
+    def test_only_one_gate_runs_in_a_work_directory(self) -> None:
+        import fcntl
+        work = self.root / "work"
+        work.mkdir(parents=True, exist_ok=True)
+        with open(work / ".gate.lock", "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            runner = self.runner(())
+            tip, base = self.batch_tip()
+            outcome = runner.run(tip, base)
+        self.assertEqual((outcome.kind, outcome.detail), (QUEUE_ERROR, "step"))
+        self.assertIn("another gate", outcome.message)
+        self.assertEqual(self.origin_main(), base)
 
     def test_the_scratch_is_removed_after_a_timeout(self) -> None:
         self.set_plugin(timeout=4)
