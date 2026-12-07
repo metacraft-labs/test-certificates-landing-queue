@@ -6,16 +6,16 @@ declares (``[diagnostics] patterns``) is a regular expression with a
 ``path`` group, matched line by line against the gate's log: a compiler
 error location, a failing test's file. When every path so named was
 changed, in this batch, by exactly one candidate, and the same one, that
-candidate is the culprit: it is bounced and the others are gated again,
-once, without it.
+candidate is blamed: the others are gated again, once, without it, and it
+is bounced only if they land, since it is then red against what landed.
 
 This is only a heuristic for whom to bounce. It never lets anything land
 unchecked, because the rest of the batch is gated again in its final
-form; a wrongly blamed candidate goes back to its author with the
-diagnostics, which is right even for an interaction, since its change no
-longer builds with the others. When the paths name no candidate, more
-than one, or a file outside the checkout, there is no culprit, and the
-batch lands one candidate at a time instead.
+form. A blame the re-gate does not confirm bounces no one: a compiler
+that stops at its first error names the first file that imports what
+another candidate broke. When the paths name no candidate, more than
+one, or a file outside the checkout, there is no culprit, and the batch
+lands one candidate at a time instead.
 
 A candidate's changes are those of its own merge commit against the one
 before it in the batch (its first parent), so a file two candidates both

@@ -12,17 +12,28 @@ The environment is pinned so that the developer's own git configuration
 
 from __future__ import annotations
 
+import atexit
 import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
 from landing_queue.gitcmd import git_env
 
+# The tests' own global git configuration. Automatic gc and maintenance
+# are off: git runs them detached after a commit or a fetch, and one still
+# writing objects when a test removes its directory makes the cleanup fail
+# (rmtree: "Directory not empty").
+_GLOBAL_CONFIG = Path(tempfile.mkdtemp(prefix="landing-queue-gitconfig-")) / "gitconfig"
+_GLOBAL_CONFIG.write_text("[gc]\n\tauto = 0\n\tautoDetach = false\n"
+                          "[maintenance]\n\tauto = false\n")
+atexit.register(shutil.rmtree, _GLOBAL_CONFIG.parent, True)
+
 # Applied to every git process the tests start, and to the code under test,
 # which inherits the process environment.
 GIT_ENV = {
-    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_GLOBAL": str(_GLOBAL_CONFIG),
     "GIT_CONFIG_NOSYSTEM": "1",
     "GIT_AUTHOR_NAME": "Test",
     "GIT_AUTHOR_EMAIL": "test@example.invalid",
@@ -33,7 +44,8 @@ GIT_ENV = {
 
 
 def pin_git_environment() -> None:
-    """Make every git process in this test run ignore the user's config."""
+    """Make every git process in this test run ignore the user's config,
+    and run no automatic gc."""
     os.environ.update(GIT_ENV)
 
 

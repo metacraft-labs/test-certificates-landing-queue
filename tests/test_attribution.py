@@ -62,6 +62,20 @@ class DiagnosticPathsTest(unittest.TestCase):
         self.assertEqual(diagnostic_paths(windows, (NIM,), "/gate").paths,
                          frozenset({"src/win.nim"}))
 
+    def test_only_the_end_of_a_long_log_is_read(self) -> None:
+        import os, tempfile
+        from unittest import mock
+        from landing_queue import attribution
+        with tempfile.NamedTemporaryFile("w", dir=os.environ.get("TMPDIR"), suffix=".log",
+                                         delete=False) as stream:
+            stream.write("src/early.nim(1, 1) Error: long ago\n" + "x" * 200 + "\n"
+                         + "src/late.nim(1, 1) Error: the failure\n")
+        self.addCleanup(os.unlink, stream.name)
+        with mock.patch.object(attribution, "LOG_LIMIT", 60):
+            text = attribution.read_log(stream.name)
+        self.assertEqual(diagnostic_paths(text, (NIM,), "/gate").paths,
+                         frozenset({"src/late.nim"}))
+
     def test_no_match_is_no_diagnostics(self) -> None:
         found = diagnostic_paths("all broken\n", (NIM,), "/gate")
         self.assertEqual(found.paths, frozenset())

@@ -24,9 +24,11 @@ together for one round:
 * **A queue error alerts and bounces no one.**
 * **A red batch is attributed, or lands in order** (policy "Red";
   :mod:`landing_queue.attribution`). When the failure's diagnostics name
-  files exactly one candidate changed, that candidate is bounced and the
-  others are gated again, once, without it. Otherwise, and when that
-  re-gate is red too, or the batch timed out, the batch lands one
+  files exactly one candidate changed, the others are gated again, once,
+  without it, and it is bounced only if that re-gate lands: then it is
+  red against what landed. A blame the round does not confirm bounces no
+  one. Otherwise, and when that re-gate fails too, or the batch timed
+  out, the batch lands one
   candidate at a time in arrival order: merged on the tip, gated, pushed;
   a red one is bounced and the rest go on. A red batch therefore costs
   at most the batch's gate, one re-gate and one gate per candidate, plus
@@ -288,6 +290,10 @@ def _land(
     # go, each with the candidates its merge carried.
     in_order: list[list[Candidate]] | None = None
     regated = False
+    # The blamed candidate's bounce, held until the re-gate without it
+    # lands, and the red batch it was blamed in.
+    provisional: Bounce | None = None
+    blamed_in: Batch | None = None
 
     def groups_of(batch: Batch) -> list[list[Candidate]]:
         """Each merged candidate with the candidates its merge carried."""
@@ -331,6 +337,20 @@ def _land(
         result.gates += 1
         merged = batch.merged
 
+        if provisional is not None and outcome.kind not in (LANDED, LOST_RACE, QUEUE_ERROR):
+            # The re-gate without the blamed candidate failed too, so the
+            # diagnostics did not show who broke the batch (a compiler that
+            # stops at its first error names the first importer it meets).
+            # Nobody is bounced on that blame; the whole batch lands in
+            # order, the blamed candidate in its arrival place.
+            provisional = None
+            in_order = groups_of(blamed_in)
+            continue
+        if outcome.kind == LANDED and provisional is not None:
+            # The others are green together and landed: the blamed
+            # candidate is red against what landed.
+            result.bounces.append(provisional)
+            provisional = None
         if outcome.kind == LANDED:
             snapshots = [m.snapshot for m in merged] + [c.snapshot for c in batch.carried]
             strikes.landed(snapshots)
@@ -397,8 +417,8 @@ def _land(
                                          checkout)
                 culprit = find_culprit(found, merged, checkout)
                 if culprit is not None:
-                    result.bounces.append(Bounce(culprit, RED, outcome,
-                                                 paths=tuple(sorted(found.paths))))
+                    provisional = Bounce(culprit, RED, outcome, paths=tuple(sorted(found.paths)))
+                    blamed_in = batch
                     # The others, with what they carried; not one that
                     # contains the culprit's commits, which would bring
                     # them back. Those wait for the next round.
@@ -406,7 +426,11 @@ def _land(
                                   if c.snapshot != culprit.snapshot
                                   and not contains(c.snapshot, culprit.snapshot)]
                     if not candidates:
-                        return
+                        # Nothing to re-gate it against: everyone else
+                        # contains its commits. The batch lands in order.
+                        provisional = None
+                        in_order = groups_of(batch)
+                        continue
                     # Room for each, since one the culprit carried merges on
                     # its own now and needs a slot; but never more than
                     # batch_max, which sizes the gate's memory. One left

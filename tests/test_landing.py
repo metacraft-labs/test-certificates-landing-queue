@@ -301,17 +301,38 @@ class RedBatchTest(LandingFixture):
         # Each lands on the one before: c's gate was built on a's landing.
         self.assertEqual(gate.calls[3][1], gate.calls[1][0])
 
-    def test_a_red_re_gate_falls_back_to_landing_in_order(self) -> None:
+    def test_a_red_re_gate_puts_the_blamed_candidate_back_and_lands_in_order(self) -> None:
+        # c is blamed (a compiler stopped at c's file, which imports what a
+        # broke), but the re-gate without c is red too: the blame is not
+        # confirmed, so c is not bounced, and goes in order with the rest.
         cands = [self.candidate(name, i) for i, name in enumerate("abc")]
         gate = Scripted(self.red("src/c.nim(1, 1) Error: x\n"),
-                        self.red("src/a.nim(1, 1) Error: also\n"),
+                        self.red("src/other.nim(1, 1) Error: also\n"),
                         self.red("src/a.nim(1, 1) Error: also\n"), GateOutcome(LANDED),
-                        push=self.gate_dir)
+                        GateOutcome(LANDED), push=self.gate_dir)
         result = self.land(gate, cands, diagnostics=(NIM,))
         self.assertEqual([self.names_in(*call) for call in gate.calls],
-                         [["a", "b", "c"], ["a", "b"], ["a"], ["b"]])
-        self.assertEqual([b.candidate.branch for b in result.bounces], ["c", "a"])
-        self.assertEqual([b for b, _ in result.landed], ["b"])
+                         [["a", "b", "c"], ["a", "b"], ["a"], ["b"], ["c"]])
+        self.assertEqual([b.candidate.branch for b in result.bounces], ["a"])
+        self.assertEqual([b for b, _ in result.landed], ["b", "c"])
+
+    def test_a_blame_the_round_never_confirmed_bounces_no_one(self) -> None:
+        cands = [self.candidate(name, i) for i, name in enumerate("ab")]
+        gate = Scripted(self.red("src/b.nim(1, 1) Error: x\n"),
+                        *[GateOutcome(LOST_RACE)] * (MAX_LOST_RACES + 1))
+        result = self.land(gate, cands, diagnostics=(NIM,))
+        self.assertEqual(result.bounces, [])
+        self.assertEqual(result.landed, [])
+
+    def test_a_timed_out_batch_is_not_attributed_by_its_log(self) -> None:
+        cands = [self.candidate(name, i) for i, name in enumerate("ab")]
+        log = self.root / "timeout.log"
+        log.write_text("src/b.nim(1, 1) Error: looks like an error\n")
+        gate = Scripted(GateOutcome(TIMEOUT, "check", log=str(log)), GateOutcome(LANDED),
+                        GateOutcome(LANDED), push=self.gate_dir)
+        result = self.land(gate, cands, diagnostics=(NIM,))
+        self.assertEqual(result.bounces, [])
+        self.assertEqual([b for b, _ in result.landed], ["a", "b"])
 
     def test_a_timed_out_batch_lands_in_order(self) -> None:
         cands = [self.candidate(name, i) for i, name in enumerate("ab")]
