@@ -41,9 +41,13 @@ checkout's ``config``, hooks and ``info`` (exclude rules) after the check,
 and the runner restores them again to the state it found before its first
 gate; whatever the check leaves running is killed. They are **not a
 defence against a hostile check**: code running as the queue's user can do
-whatever that user can, such as rewriting the user's global git
-configuration to redirect the push and the runner's own reads of the
-remote. Running the check as a separate user is what would close that.
+whatever that user can. The check and the pins command get a throwaway
+copy of the user's global git configuration (``GIT_CONFIG_GLOBAL``), so
+``git config --global`` in a check cannot redirect the push or the
+runner's reads of the remote; but code that writes the user's files
+directly still can. Running the check as a separate user is what would
+close that. The operator accepted this as a known risk on 2026-12-07,
+to be revisited with the per-organisation App.
 The step's status file is also within the check's reach. The runner
 therefore confirms every outcome after the push began against the
 remote, ignores the results of a step that died by a signal, and counts a
@@ -384,6 +388,10 @@ def run_step(
             sleep(0.05)
 
     def finish(outcome: GateOutcome) -> GateOutcome:
+        try:
+            (request.state_dir / f"gate-gitconfig-{os.getpid()}").unlink()
+        except OSError:
+            pass  # never made, or already gone; old ones are pruned with the logs
         outcome = _with(outcome, leased=leased, log=str(request.log))
         status.write("result", outcome=outcome.to_json())
         return outcome
@@ -440,7 +448,9 @@ def run_step(
     if plugin.sibling_pins and request.workspace_root is not None:
         status.write("phase", name="siblings")
         try:
-            pins = siblings.read_pins(plugin.sibling_pins, checkout, timeout=max(0.1, remaining()))
+            pins = siblings.read_pins(plugin.sibling_pins, checkout,
+                                      timeout=max(0.1, remaining()),
+                                      extra_env=_candidate_env(request, env))
             siblings.move_siblings(
                 pins, request.workspace_root, protected=(checkout, *request.protected),
                 fetch_timeout=max(0.1, min(remaining(), gitcmd.DEFAULT_TIMEOUT)),
@@ -459,6 +469,7 @@ def run_step(
             ))
 
     content_id = certificates.tree_content_id(checkout, tree)
+    candidate_env = _candidate_env(request, env)
     accepted = _AcceptedCertificates(request.state_dir)
     covering = accepted.covering(content_id, settings.certificate, env) if settings.certificate else None
     reused = covering is not None
@@ -467,7 +478,7 @@ def run_step(
         status.write("phase", name="check")
         try:
             returncode = _run_logged(list(settings.step), checkout, request.log, remaining(),
-                                     status=status)
+                                     extra_env=candidate_env, status=status)
         except gitcmd.CommandTimeout as error:
             snapshot.restore()
             _reset(checkout, request.tip)
@@ -817,6 +828,46 @@ class _AcceptedCertificates:
             self._marker(content_id, target).write_text(f"{path}\n")
         except OSError:
             pass  # only reuse is lost
+
+
+def _candidate_env(request: StepRequest, env: Mapping[str, str]) -> dict[str, str]:
+    """The environment additions for a command that runs candidate code."""
+    return {"GIT_CONFIG_GLOBAL": str(_throwaway_global_config(request, env))}
+
+
+def _throwaway_global_config(request: StepRequest, env: Mapping[str, str]) -> Path:
+    """A copy of the user's global git configuration for this gate.
+
+    Candidate code runs with ``GIT_CONFIG_GLOBAL`` pointing here, so what
+    it writes with ``git config --global`` goes to the copy and never to
+    the configuration the queue's own git commands read. With
+    ``GIT_CONFIG_GLOBAL`` set, git reads neither ``~/.gitconfig`` nor
+    ``$XDG_CONFIG_HOME/git/config`` (git-config(1), "FILES"), so the copy
+    holds both, in git's order, and the check sees the settings it would
+    have seen. ``XDG_CONFIG_HOME`` itself is left alone: other tools (Nix,
+    for one) read their user configuration from it. A relative
+    ``include.path`` in the user's files would resolve against the copy.
+    """
+    path = request.state_dir / f"gate-gitconfig-{os.getpid()}"
+    if path.exists():
+        return path
+    if env.get("GIT_CONFIG_GLOBAL"):
+        sources = [Path(env["GIT_CONFIG_GLOBAL"])]
+    else:
+        home = Path(env.get("HOME") or os.path.expanduser("~"))
+        xdg = Path(env["XDG_CONFIG_HOME"]) if env.get("XDG_CONFIG_HOME") else home / ".config"
+        sources = [xdg / "git" / "config", home / ".gitconfig"]
+    text = b""
+    for source in sources:
+        try:
+            text += source.read_bytes() + b"\n"
+        except OSError:
+            continue
+    request.state_dir.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(text)
+    return path
 
 
 def _git(checkout: Path, timeout: float, *args: str) -> str:

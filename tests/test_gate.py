@@ -946,6 +946,41 @@ class RunnerTest(GateFixture):
         self.assertEqual((second.kind, second.detail), (QUEUE_ERROR, "git-dir"))
         self.assertEqual(self.origin_main(), base)
 
+    def test_a_check_cannot_rewrite_the_global_git_config(self) -> None:
+        # The queue user's global config, which the check tries to change
+        # with git config --global: an insteadOf that would send the push,
+        # and the queue's own reads of the remote, to a repository it made.
+        global_config = self.root / "user-gitconfig"
+        global_config.write_text("[user]\n\tname = Queue\n")
+        before = global_config.read_bytes()
+        elsewhere = self.root / "elsewhere.git"
+        git(self.root, "init", "--quiet", "--bare", str(elsewhere))
+        self.wrapped_check(
+            "subprocess.run(['git', 'config', '--global', "
+            f"'url.{elsewhere}.insteadOf', {str(self.origin)!r}], check=True)\n"
+        )
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(global_config)}):
+            runner = self.runner(())
+            tip, base = self.batch_tip()
+            outcome = runner.run(tip, base)
+            self.assertEqual(outcome.kind, LANDED, outcome)
+        self.assertEqual(self.origin_main(), tip)
+        self.assertEqual(global_config.read_bytes(), before)
+
+    def test_the_check_still_sees_the_users_global_settings(self) -> None:
+        global_config = self.root / "user-gitconfig"
+        global_config.write_text("[user]\n\tname = Queue\n")
+        self.wrapped_check(
+            "name = subprocess.run(['git', 'config', '--global', 'user.name'],"
+            " capture_output=True, text=True).stdout.strip()\n"
+            "if name != 'Queue':\n    raise SystemExit(2)\n"
+        )
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(global_config)}):
+            runner = self.runner(())
+            tip, base = self.batch_tip()
+            self.assertEqual(runner.run(tip, base).kind, LANDED)
+        self.assertEqual(list((self.root / "work").glob("gate-gitconfig-*")), [])
+
     def test_a_hung_wrap_without_result_times_out(self) -> None:
         # The "step" here only announces its start and hangs; the runner's
         # ceiling plus its grace stops it.

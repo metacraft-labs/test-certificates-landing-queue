@@ -75,8 +75,12 @@ def read_pins(
     command: tuple[str, ...] | list[str],
     gate_checkout: Path,
     timeout: float = DEFAULT_PINS_TIMEOUT,
+    extra_env: dict[str, str] | None = None,
 ) -> list[SiblingPin]:
     """Run the plug-in's pins command in the gate checkout.
+
+    ``extra_env`` is added to its environment (the gate gives it a
+    throwaway global git configuration).
 
     Raises:
         PinsInconsistent: the command exited 2.
@@ -85,7 +89,7 @@ def read_pins(
             printed something that is not a pin list.
     """
     try:
-        done = gitcmd.run_command(list(command), gate_checkout, timeout)
+        done = gitcmd.run_command(list(command), gate_checkout, timeout, extra_env)
     except gitcmd.CommandTimeout as error:
         raise SiblingError(f"the pins command ran longer than {timeout:g} s") from error
     except OSError as error:
