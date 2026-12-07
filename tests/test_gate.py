@@ -21,6 +21,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 import unittest
@@ -567,6 +568,43 @@ class SiblingAndSubmoduleTest(GateFixture):
         self.assertFalse((self.gate_dir / "sub").exists())
 
 
+class NestedSubmoduleTest(GateFixture):
+    def test_nested_submodules_are_not_fetched(self) -> None:
+        # The batch checks only the top-level submodules' hosts, so the gate
+        # must not follow a nested one's url.
+        inner = self.scratch.origin("inner")
+        sub = self.scratch.origin("sub")
+        sub_seed = self.scratch.seed("sub")
+        git(sub_seed, "-c", "protocol.file.allow=always", "submodule", "add", "--quiet",
+            str(inner), "inner")
+        git(sub_seed, "commit", "--quiet", "-m", "nest")
+        git(sub_seed, "push", "--quiet", "origin", "main")
+        base = git(self.seed, "rev-parse", "main")
+        git(self.seed, "-c", "protocol.file.allow=always", "submodule", "add", "--quiet",
+            str(sub), "sub")
+        git(self.seed, "commit", "--quiet", "-m", "add sub")
+        git(self.seed, "push", "--quiet", "origin", "HEAD:refs/heads/with-sub")
+        git(self.gate_dir, "fetch", "--quiet", "origin")
+        tip = git(self.gate_dir, "rev-parse", "origin/with-sub")
+        outcome = self.step(tip, base, allow_file_urls=True)
+        self.assertEqual(outcome.kind, LANDED, outcome)
+        self.assertTrue((self.gate_dir / "sub" / ".gitmodules").exists())
+        self.assertFalse((self.gate_dir / "sub" / "inner" / "README").exists())
+
+
+class OomKillsTest(unittest.TestCase):
+    def test_reads_the_oom_kill_counter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "memory.events").write_text("low 0\noom 3\noom_kill 2\n")
+            self.assertEqual(gate.oom_kills(tmp), 2)
+            self.assertIsNone(gate.oom_kills(str(Path(tmp, "missing"))))
+
+    def test_finds_this_process_cgroup_on_cgroup_v2(self) -> None:
+        if not Path("/sys/fs/cgroup/cgroup.controllers").exists():
+            self.skipTest("no cgroup v2 hierarchy here")
+        self.assertTrue(gate.cgroup_of().startswith("/sys/fs/cgroup/"))
+
+
 class RunnerTest(GateFixture):
     """The step under a real wrap, with a real hold keeper (Q13)."""
 
@@ -816,6 +854,64 @@ class RunnerTest(GateFixture):
         self.assertEqual(outcome.kind, NO_VERDICT)
         self.assertTrue(hook.exists())
         self.assertEqual(git(self.gate_dir, "config", "--default", "", "core.hooksPath"), "")
+
+    def counter_runner(self, counter: Path) -> GateRunner:
+        # The kernel's memory.events cannot be made to count an OOM kill
+        # safely in a test, so the counter is a file the check writes.
+        counter.write_text("0")
+        return self.runner((), cgroup_of=lambda pid: str(counter),
+                           oom_kills=lambda path: int(Path(path).read_text()))
+
+    def test_an_oom_kill_during_the_gate_is_not_red(self) -> None:
+        counter = self.root / "oom_kill"
+        self.wrapped_check(f"open({str(counter)!r}, 'w').write('1')\nraise SystemExit(2)\n")
+        runner = self.counter_runner(counter)
+        tip, base = self.batch_tip()
+        outcome = runner.run(tip, base)
+        self.assertEqual((outcome.kind, outcome.detail), (NO_VERDICT, "killed"))
+        self.assertIn("for memory", outcome.message)
+
+    def test_without_an_oom_kill_red_stays_red(self) -> None:
+        counter = self.root / "oom_kill"
+        self.wrapped_check("raise SystemExit(2)\n")
+        runner = self.counter_runner(counter)
+        tip, base = self.batch_tip()
+        self.assertEqual(runner.run(tip, base).kind, RED)
+
+    def test_the_queue_push_passes_its_own_hold(self) -> None:
+        # A pre-push hook that refuses while a hold is in force, unless the
+        # pusher names the hold's instance, as the hook client does.
+        hook = self.gate_dir / ".git" / "hooks" / "pre-push"
+        hook.write_text(textwrap.dedent("""\
+            #!/bin/sh
+            holds=$(git ls-remote origin 'refs/landing/hold/*')
+            [ -z "$holds" ] && exit 0
+            [ "$LANDING_QUEUE_HOLD_INSTANCE" = test-queue ] && exit 0
+            echo 'held.......Failed'
+            exit 1
+        """))
+        hook.chmod(0o755)
+        runner = self.runner(())
+        tip, base = self.batch_tip()
+        outcome = runner.run(tip, base)
+        self.assertEqual(outcome.kind, LANDED, outcome)
+
+    def test_a_git_dir_that_cannot_be_restored_stops_the_runner(self) -> None:
+        fifo = self.gate_dir / ".git" / "info" / "queue-fifo"
+        os.mkfifo(fifo)
+        # Removes the FIFO, which the restore cannot recreate; a second
+        # check would pass, so only the runner's refusal stops it.
+        self.wrapped_check(
+            f"import os\nif os.path.lexists({str(fifo)!r}):\n    os.remove({str(fifo)!r})\n"
+        )
+        runner = self.runner(())
+        tip, base = self.batch_tip()
+        first = runner.run(tip, base)
+        self.assertEqual((first.kind, first.detail), (QUEUE_ERROR, "git-dir"))
+        tip, base = self.batch_tip("other\n")
+        second = runner.run(tip, base)
+        self.assertEqual((second.kind, second.detail), (QUEUE_ERROR, "git-dir"))
+        self.assertEqual(self.origin_main(), base)
 
     def test_a_hung_wrap_without_result_times_out(self) -> None:
         # The "step" here only announces its start and hangs; the runner's

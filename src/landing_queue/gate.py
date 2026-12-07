@@ -201,7 +201,9 @@ class GateSettings:
         wrap: The command prefix the step process runs under (admission,
             a lease); empty for none.
         timeout: The gate ceiling in seconds, from the step's start
-            through the end of its push.
+            through the end of its push. The push runs the repository's
+            own pre-push hooks, so it must cover the check and a full
+            hooked push.
         certificate: The target a passing check certifies; ``None`` when
             the check issues no certificate. Needs ``step``.
         red_exit: The check's exit statuses that are verdicts on the
@@ -876,10 +878,11 @@ def _remove_departed_submodules(checkout: Path, timeout: float) -> None:
 
 
 def _update_submodules(request: StepRequest, timeout: float) -> None:
-    """Check submodules out at the commits the tip records.
+    """Check the top-level submodules out at the commits the tip records.
 
     A candidate's ``.gitmodules`` is untrusted, so only the transports the
-    batch's publication check allows are enabled.
+    batch's publication check allows are enabled. Nested submodules are
+    not checked out.
     """
     if not _git(request.checkout, timeout, "ls-files", "--", ".gitmodules"):
         return
@@ -887,7 +890,10 @@ def _update_submodules(request: StepRequest, timeout: float) -> None:
     options = ["-c", "protocol.allow=never"]
     for transport in transports:
         options += ["-c", f"protocol.{transport}.allow=always"]
-    _git(request.checkout, timeout, *options, "submodule", "update", "--init", "--recursive",
+    # Not --recursive: the batch checks the hosts and publication of the
+    # top-level submodules only, so a nested one's url would send the gate
+    # host, with its credentials, wherever a candidate chose.
+    _git(request.checkout, timeout, *options, "submodule", "update", "--init",
          "--checkout", "--force")
 
 
@@ -1112,6 +1118,33 @@ def _same_process(identity: processes.ProcessIdentity) -> bool:
     return bool(identity.start) and processes.local_identity(identity.pid).start == identity.start
 
 
+def cgroup_of(pid: int | None = None) -> str | None:
+    """The cgroup v2 directory of a process (``/proc/<pid>/cgroup``, the
+    ``0::`` line), or ``None`` where there is none to read."""
+    try:
+        text = Path(f"/proc/{pid or 'self'}/cgroup").read_text()
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("0::"):
+            return "/sys/fs/cgroup" + line[3:]
+    return None
+
+
+def oom_kills(cgroup: str) -> int | None:
+    """How many processes the kernel's OOM killer has killed in a cgroup
+    and below it (``memory.events``, ``oom_kill``; see the kernel's
+    cgroup-v2 documentation), or ``None`` when it cannot be read."""
+    try:
+        for line in Path(cgroup, "memory.events").read_text().splitlines():
+            name, _, value = line.partition(" ")
+            if name == "oom_kill":
+                return int(value)
+    except (OSError, ValueError):
+        return None
+    return None
+
+
 class _HoldThread:
     """Takes, renews and releases the hold off the runner's thread.
 
@@ -1198,6 +1231,13 @@ class GateRunner:
             caller can renew its lease and ping its watchdog.
         admission_limit: How long the step may wait for admission before
             the runner gives up (no verdict, ``admission``).
+        cgroup_of, oom_kills: How the runner reads OOM kills: the cgroup of
+            a process (``None``: this one) and the kills counted in it.
+            A check whose process the kernel killed for memory often fails
+            as if it were red (a compiler's error exit, a hook's "Failed"),
+            so when the count rose during the gate, in the runner's cgroup
+            or the step's, a red or no-verdict outcome becomes no verdict,
+            ``killed``. Where nothing can be read, outcomes stand.
     """
 
     _sequence = itertools.count()
@@ -1219,7 +1259,11 @@ class GateRunner:
         wait_report: float = WAIT_REPORT,
         admission_limit: float = DEFAULT_ADMISSION_LIMIT,
         poll: float = 0.5,
+        cgroup_of: Callable[[int | None], str | None] = cgroup_of,
+        oom_kills: Callable[[str], int | None] = oom_kills,
     ) -> None:
+        self._cgroup_of = cgroup_of
+        self._oom_kills = oom_kills
         self.checkout = checkout
         self.remote = remote
         self.branch = branch
@@ -1306,6 +1350,8 @@ class GateRunner:
             env.update(self.keeper.exemption_env())
 
         launched = self._clock()
+        oom_before: dict[str, int] = {}
+        self._note_oom(None, oom_before)
         hold = self._hold = _HoldThread(self.keeper, base, ack_path, self._log)
         try:
             with open(log_path.with_suffix(".wrap.log"), "ab") as wrap_log:
@@ -1338,6 +1384,7 @@ class GateRunner:
                         pid = start.get("pid")
                         if isinstance(pid, int) and processes.process_exists(pid):
                             step_identity = processes.local_identity(pid)
+                            self._note_oom(pid, oom_before)
                         if not start.get("leased"):
                             self.unleased_total += 1
                             self._log(f"gate step for {tip[:12]} runs without a lease")
@@ -1374,7 +1421,23 @@ class GateRunner:
         self._read_events(status_path, offset, events)
         waited = (started_at if started_at is not None else self._clock()) - launched
         outcome = self._outcome(process, events, stopped, started_at, log_path, waited)
-        return self._confirm(outcome, events, url, tip, base)
+        outcome = self._confirm(outcome, events, url, tip, base)
+        killed = [path for path, before in oom_before.items()
+                  if (self._oom_kills(path) or 0) > before]
+        if killed and outcome.kind in (RED, NO_VERDICT) and outcome.detail != "killed":
+            return _with(outcome, kind=NO_VERDICT, detail="killed",
+                         message=f"the kernel killed a process for memory during the gate "
+                                 f"(was: {outcome.kind} {outcome.detail}: {outcome.message})")
+        return outcome
+
+    def _note_oom(self, pid: int | None, counts: dict[str, int]) -> None:
+        """Record the OOM-kill count of a process's cgroup, once per cgroup."""
+        cgroup = self._cgroup_of(pid)
+        if cgroup is None or cgroup in counts:
+            return
+        count = self._oom_kills(cgroup)
+        if count is not None:
+            counts[cgroup] = count
 
     def _outcome(self, process: subprocess.Popen, events: list[dict], stopped: str | None,
                  started_at: float | None, log_path: Path, waited: float) -> GateOutcome:
