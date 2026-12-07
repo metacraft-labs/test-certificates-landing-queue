@@ -123,9 +123,13 @@ class RecordStore:
             database and its ``origin`` remote are used.
         branch: The store's branch on the remote.
         remote: The remote to read from and write to.
+        timeout: How long each command that reaches the remote (fetch,
+            ls-remote, push) may run, in seconds. A caller that must answer
+            quickly, such as a push hook, passes a short one.
     """
 
-    def __init__(self, checkout: Path, branch: str, remote: str = "origin") -> None:
+    def __init__(self, checkout: Path, branch: str, remote: str = "origin",
+                 timeout: float = gitcmd.DEFAULT_TIMEOUT) -> None:
         if not is_branch_name(branch):
             raise StoreError(f"{branch!r} is not a branch name")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", remote):
@@ -133,6 +137,7 @@ class RecordStore:
         self.checkout = checkout
         self.branch = branch
         self.remote = remote
+        self.timeout = timeout
 
     @_store_errors
     def prune_private_refs(self) -> int:
@@ -226,6 +231,7 @@ class RecordStore:
             pushed = gitcmd.run(
                 self.checkout, "-c", "core.hooksPath=/dev/null", "push", "--porcelain",
                 f"--force-with-lease={ref}:{old_commit or ''}", self.remote, spec,
+                timeout=self.timeout,
             )
             if pushed.returncode == 0:
                 return
@@ -255,7 +261,8 @@ class RecordStore:
         ref = _private_ref()
         try:
             done = gitcmd.run(
-                self.checkout, "fetch", "--quiet", "--no-tags", "--refmap=", self.remote, f"+{remote_ref}:{ref}"
+                self.checkout, "fetch", "--quiet", "--no-tags", "--refmap=", self.remote,
+                f"+{remote_ref}:{ref}", timeout=self.timeout,
             )
             yield gitcmd.git(self.checkout, "rev-parse", ref) if done.returncode == 0 else None
         finally:
@@ -264,7 +271,7 @@ class RecordStore:
 
     def _remote_ref(self, ref: str) -> str | None:
         """The commit the remote's ``ref`` points at, or None."""
-        listed = gitcmd.run(self.checkout, "ls-remote", self.remote, ref)
+        listed = gitcmd.run(self.checkout, "ls-remote", self.remote, ref, timeout=self.timeout)
         if listed.returncode != 0:
             raise StoreError(f"cannot read {ref} from the record store: {gitcmd.text(listed.stderr)}")
         for line in gitcmd.text(listed.stdout).splitlines():
@@ -330,7 +337,7 @@ class RecordStore:
                 commit = self._commit(parent, path, new, message)
             pushed = gitcmd.run(
                 self.checkout, "-c", "core.hooksPath=/dev/null", "push", "--porcelain",
-                self.remote, f"{commit}:refs/heads/{self.branch}",
+                self.remote, f"{commit}:refs/heads/{self.branch}", timeout=self.timeout,
             )
             if pushed.returncode == 0:
                 return
@@ -345,11 +352,12 @@ class RecordStore:
         """Fetch the branch into ``ref``; return its tip, or None if it has none."""
         done = gitcmd.run(
             self.checkout, "fetch", "--quiet", "--no-tags", "--refmap=", self.remote,
-            f"+refs/heads/{self.branch}:{ref}",
+            f"+refs/heads/{self.branch}:{ref}", timeout=self.timeout,
         )
         if done.returncode == 0:
             return gitcmd.git(self.checkout, "rev-parse", ref)
-        listed = gitcmd.run(self.checkout, "ls-remote", "--heads", self.remote, f"refs/heads/{self.branch}")
+        listed = gitcmd.run(self.checkout, "ls-remote", "--heads", self.remote,
+                            f"refs/heads/{self.branch}", timeout=self.timeout)
         if listed.returncode == 0 and not listed.stdout.strip():
             return None
         raise StoreError(f"cannot fetch the record store: {gitcmd.text(done.stderr)}")
@@ -389,7 +397,8 @@ def _remote_moved(store: "RecordStore", parent: str | None) -> bool:
     the remote holds now rather than by the wording of its message, which
     varies with git's version and the remote's locale.
     """
-    listed = gitcmd.run(store.checkout, "ls-remote", "--heads", store.remote, f"refs/heads/{store.branch}")
+    listed = gitcmd.run(store.checkout, "ls-remote", "--heads", store.remote,
+                        f"refs/heads/{store.branch}", timeout=store.timeout)
     if listed.returncode != 0:
         return False
     ref = f"refs/heads/{store.branch}"

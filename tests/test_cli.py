@@ -1,8 +1,9 @@
-"""The register and close commands, end to end against real repositories."""
+"""The command line, end to end against real repositories."""
 
 from __future__ import annotations
 
 import io
+from pathlib import Path
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 
@@ -88,19 +89,34 @@ class CliTest(unittest.TestCase):
         code, out = self.run_cli("mode", "--store", str(self.records), "--repo", "proj")
         self.assertEqual(out.strip(), "queue")
 
-    def test_pre_push_check_reads_git_s_protocol(self) -> None:
-        # A push of a branch that is not managed: nothing to say, exit 0.
-        tip = self.tip
-        import io as io_module
-        from unittest import mock
-        stdin = io_module.StringIO(f"refs/heads/x {tip} refs/heads/x {'0' * 40}\n")
-        import os
-        cwd = os.getcwd()
-        os.chdir(self.project)
-        self.addCleanup(os.chdir, cwd)
-        with mock.patch("sys.stdin", stdin):
-            code, out = self.run_cli("pre-push-check", "origin", str(self.project))
-        self.assertEqual((code, out), (0, ""))
+    def test_pre_push_check_reads_git_s_protocol_and_refuses(self) -> None:
+        # A managed project with a registered branch, and git's protocol on
+        # standard input: the command's exit status is the hook's verdict.
+        import os, subprocess, sys
+        from gitfixture import git_env
+        from landing_queue.registry import register
+        from datetime import datetime, timezone
+        seed = self.scratch.seed("proj")
+        (seed / ".landing-queue.toml").write_text('landing_branch = "main"\n')
+        git(seed, "add", ".landing-queue.toml")
+        git(seed, "commit", "--quiet", "-m", "plug-in")
+        git(seed, "push", "--quiet", "origin", "main")
+        git(self.project, "fetch", "--quiet", "origin")
+        git(self.project, "remote", "set-head", "origin", "main")
+        register(self.store(), "proj", "feat", session="h:w", registered_by="t",
+                 now=datetime(2026, 12, 8, tzinfo=timezone.utc))
+        git(self.project, "commit", "--quiet", "--amend", "-m", "rewritten")
+        local = git(self.project, "rev-parse", "HEAD")
+        src = Path(__file__).resolve().parent.parent / "src"
+        done = subprocess.run(
+            [sys.executable, "-m", "landing_queue.cli", "pre-push-check", "origin",
+             str(self.scratch.root / "origins" / "proj.git")],
+            cwd=self.project, text=True, capture_output=True,
+            input=f"refs/heads/feat {local} refs/heads/feat {self.tip}\n",
+            env={**git_env(), "PYTHONPATH": str(src), "LANDING_STORE": str(self.records),
+                 "LANDING_REPO": "proj"})
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertIn("merge, do not rebase", done.stderr)
 
     def test_close_of_a_branch_the_remote_lacks(self) -> None:
         self.run_cli(

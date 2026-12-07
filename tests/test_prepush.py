@@ -5,8 +5,11 @@ hook installed as git's own ``pre-push`` hook (the launcher in ``hooks/``),
 and a real record store. The prek channel is driven the way prek drives a
 hook, through the ``PRE_COMMIT_*`` environment (measured with prek 0.5.11:
 no arguments, no standard input, and one run for the first ref of a push);
-when ``prek`` is on ``PATH`` one test also runs it for real. Holds are real
-refs pushed to the origin. Nothing is mocked.
+when ``prek`` is on ``PATH`` two tests also run it for real. Holds are real
+refs pushed to the origin. One stand-in: FailOpenTest replaces the check
+with one that raises, because no real input makes the hook fail in a way
+it does not expect, and the test is that such a failure lets the push
+through.
 """
 
 from __future__ import annotations
@@ -123,8 +126,9 @@ class HoldTest(HookFixture):
         self.commit("a.txt")
         done = self.push("HEAD:main")
         self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("(held by gate-3,", done.stderr)
         self.assertNotIn("gate-1", done.stderr)
-        self.assertIn("held by gate-3", done.stderr)
+        self.assertNotIn("gate-2", done.stderr)
 
     def test_a_hold_that_does_not_parse_is_ignored_and_others_count(self) -> None:
         now = int(time.time())
@@ -149,8 +153,55 @@ class HoldTest(HookFixture):
         self.assertNotIn("held by", done.stderr)
 
 
+    def test_a_slow_store_does_not_hold_up_the_hold_warning(self) -> None:
+        # The store's remote never answers; the warning comes first, and
+        # the push goes through once the store's time is up.
+        now = int(time.time())
+        self.hold("gate-1", now - 60, now + 120)
+        git(self.records, "remote", "set-url", "origin", "ssh://store.invalid/records.git")
+        self.commit("a.txt")
+        started = time.monotonic()
+        done = self.push("HEAD:main", env={"GIT_SSH_COMMAND": "sleep 60 #",
+                                           "LANDING_STORE_TIMEOUT": "2"})
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertLess(done.stderr.index("held by gate-1"),
+                        done.stderr.index("cannot read the record store"))
+
+    def test_a_push_to_another_remote_is_not_judged(self) -> None:
+        now = int(time.time())
+        self.hold("gate-1", now - 60, now + 120)
+        fork = self.root / "fork.git"
+        git(self.root, "clone", "--quiet", "--bare", str(self.origin), str(fork))
+        git(self.work, "remote", "add", "fork", str(fork))
+        self.commit("a.txt")
+        done = subprocess.run(["git", "push", "fork", "HEAD:main"], cwd=self.work, text=True,
+                              capture_output=True, env={**git_env(), **self.env})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn("landing-queue: ", done.stderr)
+
+
 class RefusingHoldTest(HookFixture):
     refuse = "true"
+
+    def test_a_candidate_cannot_switch_the_checks_off(self) -> None:
+        # The pushed commit's plug-in names another landing branch; the
+        # plug-in that counts is the landing branch's, as last fetched.
+        now = int(time.time())
+        self.hold("gate-1", now - 60, now + 120)
+        before = self.remote_tip("main")
+        self.commit(".landing-queue.toml", 'landing_branch = "zzz"\n')
+        done = self.push("HEAD:main")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("held by gate-1", done.stderr)
+        self.assertEqual(self.remote_tip("main"), before)
+
+    def test_deleting_the_landing_branch_is_not_held(self) -> None:
+        now = int(time.time())
+        self.hold("gate-1", now - 60, now + 120)
+        git(self.work, "push", "--quiet", "--no-verify", "origin", "HEAD:refs/heads/spare")
+        done = self.push(":main")
+        self.assertNotIn("held by", done.stderr)
 
     def test_with_refuse_on_the_push_is_refused(self) -> None:
         now = int(time.time())
@@ -203,6 +254,22 @@ class ModeTest(HookFixture):
         set_mode(self.store, "proj", "queue")
         self.commit("a.txt")
         done = self.push("HEAD:main", env={"LANDING_STORE": ""})
+        self.assertIn("in queue mode", done.stderr)
+
+    def test_a_store_without_a_recorded_default_branch(self) -> None:
+        git(self.records, "remote", "set-head", "origin", "--delete")
+        set_mode(self.store, "proj", "queue")
+        self.commit("a.txt")
+        done = self.push("HEAD:main")
+        self.assertIn("in queue mode", done.stderr)
+
+    def test_a_store_that_is_a_linked_worktree(self) -> None:
+        set_mode(self.store, "proj", "queue")
+        linked = self.root / "records-linked"
+        git(self.records, "worktree", "add", "--quiet", "--detach", str(linked))
+        self.commit("a.txt")
+        done = self.push("HEAD:main", env={"LANDING_STORE": str(linked),
+                                           "LANDING_STORE_BRANCH": "main"})
         self.assertIn("in queue mode", done.stderr)
 
     def test_the_mode_file(self) -> None:
@@ -270,7 +337,38 @@ class R1Test(HookFixture):
         git(self.work, "commit", "--quiet", "--amend", "-m", "rewritten")
         done = self.push("HEAD:refs/heads/other", "+feat")
         self.assertNotEqual(done.returncode, 0)
-        self.assertIn("feat", done.stderr)
+        self.assertIn("refused: feat is registered", done.stderr)
+
+    def test_an_odd_ref_name_in_the_push_does_not_switch_r1_off(self) -> None:
+        git(self.work, "commit", "--quiet", "--amend", "-m", "rewritten")
+        done = self.push("+feat", "HEAD:refs/heads/refs/x")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("refused: feat is registered", done.stderr)
+        self.assertEqual(self.remote_tip("feat"), self.first)
+
+    def test_a_remote_tip_this_clone_lacks_is_not_contained(self) -> None:
+        # Another clone pushed to the branch; this one never fetched it and
+        # force-pushes over it.
+        other = self.scratch.clone("proj", self.root / "other")
+        git(other, "switch", "--quiet", "feat")
+        (other / "o.txt").write_text("o\n")
+        git(other, "add", "o.txt")
+        git(other, "commit", "--quiet", "-m", "other")
+        git(other, "push", "--quiet", "--no-verify", "origin", "feat")
+        self.commit("mine.txt")
+        done = self.push("+feat")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("drops its tip on the remote", done.stderr)
+
+    def test_a_shallow_clone_skips_r1_and_says_so(self) -> None:
+        shallow = self.root / "shallow"
+        git(self.root, "clone", "--quiet", "--depth=1", "--branch=feat",
+            f"file://{self.origin}", str(shallow))
+        git(shallow, "config", "core.hooksPath", str(self.root / "hooks"))
+        git(shallow, "commit", "--quiet", "--amend", "-m", "rewritten")
+        done = subprocess.run(["git", "push", "origin", "+feat"], cwd=shallow, text=True,
+                              capture_output=True, env={**git_env(), **self.env})
+        self.assertIn("shallow, so R1 is not checked for feat", done.stderr)
 
     def test_deleting_a_registered_branch_is_allowed_with_a_reminder(self) -> None:
         done = self.push(":feat")
@@ -306,6 +404,14 @@ class PrekChannelTest(HookFixture):
         self.hold("gate-1", now - 60, now + 120)
         done = self.run_hook(self.prek_env("main", self.commit("a.txt")))
         self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("held by gate-1", done.stderr)
+
+    def test_without_a_url_the_remote_s_name_is_used(self) -> None:
+        now = int(time.time())
+        self.hold("gate-1", now - 60, now + 120)
+        env = self.prek_env("main", self.commit("a.txt"))
+        del env["PRE_COMMIT_REMOTE_URL"]
+        done = self.run_hook(env)
         self.assertIn("held by gate-1", done.stderr)
 
     def test_holds_that_cannot_be_read_mean_not_held(self) -> None:
@@ -410,11 +516,58 @@ class OldPythonTest(HookFixture):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("checks were skipped", done.stderr)
 
+    def test_a_closed_registration_is_not_refused(self) -> None:
+        from landing_queue.registry import close
+        self.register("feat")
+        close(self.store, "proj", "feat", None)
+        git(self.records, "fetch", "--quiet", "origin")
+        git(self.work, "switch", "--quiet", "-c", "feat")
+        self.commit("f.txt")
+        done = self.push("feat", env=self.old())
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_deleting_a_registered_branch_is_not_refused(self) -> None:
+        git(self.work, "push", "--quiet", "--no-verify", "origin", "HEAD:refs/heads/feat")
+        self.register("feat")
+        git(self.records, "fetch", "--quiet", "origin")
+        done = self.push(":feat", env=self.old())
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_the_test_variable_cannot_raise_the_version(self) -> None:
+        from landing_queue import hookenv
+        self.assertEqual(hookenv.interpreter_version({"LANDING_QUEUE_TEST_PYTHON": "9.9"}),
+                         tuple(sys.version_info[:2]))
+
     def test_another_branch_is_never_refused(self) -> None:
         self.commit("a.txt")
         done = self.push("HEAD:refs/heads/other", env=self.old())
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stderr.count("landing-queue: "), 0, done.stderr)
+
+
+class FailOpenTest(HookFixture):
+    def test_an_unexpected_error_lets_the_push_through(self) -> None:
+        # An entry the registry cannot parse is a store error; something the
+        # hook does not expect at all (a broken plug-in reader here, run in
+        # this process) must still let the push through.
+        import io
+        from landing_queue import prepush
+        broken = io.StringIO()
+        original = prepush.check_push
+
+        def explode(*args, **kwargs):
+            raise RuntimeError("boom")
+
+        prepush.check_push = explode
+        try:
+            status = prepush.main(["origin", str(self.origin)],
+                                  io.StringIO(f"refs/heads/main {'1' * 40} refs/heads/main "
+                                              f"{'0' * 40}\n"),
+                                  self.env, stderr=broken)
+        finally:
+            prepush.check_push = original
+        self.assertEqual(status, 0)
+        self.assertIn("checks failed (RuntimeError: boom)", broken.getvalue())
 
 
 class NotAdoptedTest(HookFixture):

@@ -23,7 +23,8 @@ whatever was pushed.
 ``LANDING_STORE_BRANCH``, or else the clone's default (``origin/HEAD``).
 
 **The repository's name** in the store is ``LANDING_REPO``, or else the
-last component of the remote's url, without ``.git``.
+last component of the remote's url, without ``.git``. Only a push to the
+project's own remote is judged (:func:`project_remote`).
 """
 
 import os
@@ -51,12 +52,14 @@ def is_zero(object_id):
 
 def interpreter_version(environ):
     """The version the hook behaves as: the running interpreter's, or the
-    test variable's (``3.10``)."""
+    test variable's (``3.10``) when that is older. It can only lower the
+    version, so it can never send an old interpreter down the new path."""
+    running = tuple(sys.version_info[:2])
     forced = environ.get(TEST_VERSION_VARIABLE, "")
     if re.fullmatch(r"\d+\.\d+", forced):
         major, minor = forced.split(".")
-        return (int(major), int(minor))
-    return tuple(sys.version_info[:2])
+        return min(running, (int(major), int(minor)))
+    return running
 
 
 def read_push(argv, stdin_text, environ):
@@ -115,7 +118,9 @@ def find_store(checkout, environ):
     named = environ.get("LANDING_STORE", "")
     if named:
         named = os.path.expanduser(named)
-        return named if os.path.isdir(os.path.join(named, ".git")) or \
+        # A clone (.git a directory), a linked worktree (.git a file), or
+        # a bare clone.
+        return named if os.path.exists(os.path.join(named, ".git")) or \
             os.path.isfile(os.path.join(named, "HEAD")) else None
     here = os.path.realpath(checkout)
     while True:
@@ -134,9 +139,14 @@ def store_branch(store, environ):
     if named:
         return named
     status, ref = run_git(store, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
-    if status != 0 or not ref.startswith("refs/remotes/origin/"):
-        return None
-    return ref[len("refs/remotes/origin/"):]
+    if status == 0 and ref.startswith("refs/remotes/origin/"):
+        return ref[len("refs/remotes/origin/"):]
+    # A clone made without a default branch recorded (git init and fetch):
+    # the branch its checkout tracks.
+    status, upstream = run_git(store, "rev-parse", "--symbolic-full-name", "@{upstream}")
+    if status == 0 and upstream.startswith("refs/remotes/origin/"):
+        return upstream[len("refs/remotes/origin/"):]
+    return None
 
 
 def repo_name(url, environ):
@@ -148,14 +158,34 @@ def repo_name(url, environ):
     return last[:-4] if last.endswith(".git") else last
 
 
+def project_remote(checkout, remote, url, environ):
+    """The project remote's name when a push to ``remote`` (a name or a
+    url) at ``url`` goes to it, else ``None``.
+
+    The project's remote is ``LANDING_REMOTE``, ``origin`` by default,
+    matched by name or by any of its fetch and push urls. The registry
+    describes the branches there, so a push to a fork is not judged.
+    """
+    name = environ.get("LANDING_REMOTE", "") or "origin"
+    if remote == name:
+        return name
+    urls = set()
+    for extra in ([], ["--push"]):
+        status, out = run_git(checkout, *(["remote", "get-url", "--all"] + extra + ["--", name]))
+        if status == 0:
+            urls.update(line for line in out.splitlines() if line)
+    return name if url in urls or remote in urls else None
+
+
 def plugin_landing_branch(checkout, commit):
     """The plug-in's ``landing_branch`` at ``commit``, read without a TOML
     parser (old interpreters have none), or ``None``."""
     status, text = run_git(checkout, "show", "{}:{}".format(commit, PLUGIN_FILE))
     if status != 0:
         return None
-    match = re.search(r'^\s*landing_branch\s*=\s*"([^"\\]+)"\s*(#.*)?$', text, re.MULTILINE)
-    return match.group(1) if match else None
+    match = re.search(r"""^\s*landing_branch\s*=\s*(?:"([^"\\]+)"|'([^']+)')\s*(#.*)?$""",
+                      text, re.MULTILINE)
+    return (match.group(1) or match.group(2)) if match else None
 
 
 def _branch(remote_ref):
@@ -186,9 +216,13 @@ def old_python_main(argv, stdin, environ, stderr=None):
     as last fetched, without fetching.
     """
     stderr = stderr or sys.stderr
-    text = "" if stdin is None or stdin.isatty() else stdin.read()
+    # Standard input holds the refs only in git's own protocol; prek gives
+    # no arguments and leaves it alone, and reading it could block.
+    text = stdin.read() if len(argv) >= 2 and stdin is not None else ""
     remote, url, refs = read_push(argv, text, environ)
     checkout = os.getcwd()
+    if project_remote(checkout, remote or url, url or remote, environ) is None:
+        return 0
     store = find_store(checkout, environ)
     repo = repo_name(url, environ)
     version = ".".join(str(part) for part in interpreter_version(environ))

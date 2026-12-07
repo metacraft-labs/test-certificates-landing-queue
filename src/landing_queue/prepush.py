@@ -2,16 +2,16 @@
 
 A project that lands through the queue lists this hook first among its
 ``pre-push`` hooks (prek's ``landing-pre-push-check``, or git's own hook
-through ``landing-queue pre-push-check``). Its checks are quick, so its
-messages arrive within seconds, before any slow hook starts. For each
-pushed branch:
+through ``landing-queue pre-push-check``). Its checks are quick, and each
+message is printed as soon as it is known, so a warning arrives within
+seconds, before any slow hook starts. For each pushed branch:
 
 * **The landing branch** (the plug-in's ``landing_branch``):
   - while a queue gate holds it (:mod:`landing_queue.hold`), the push is
     warned that it races the gate, with the time left; it goes through,
     unless the project sets ``hold.refuse``, when it is refused. Holds are
-    read where the push goes, and the pusher's own queue instance is
-    exempt. An unreadable hold means not held;
+    read where the push goes, first, before anything slower; the pusher's
+    own queue instance is exempt, and an unreadable hold means not held;
   - in ``queue`` mode (:mod:`landing_queue.queueconfig`) the push is told
     that the queue lands registered branches, and goes through.
 * **A registered branch** (an active registry entry): **R1**. Its new tip
@@ -20,20 +20,34 @@ pushed branch:
   queue would land a snapshot its owner has since discarded. This is the
   hook's only refusal of the project's own choosing, and it concerns the
   session's own branch, never the landing branch. Deleting a registered
-  branch goes through, with a reminder to close the registration.
+  branch goes through, with a reminder to close the registration. In a
+  shallow clone, whose history may stop short of those commits, R1 is not
+  checked, and the hook says so.
 * **Any other branch** is never refused.
 
-**Failing open.** The mode and R1 need the record store
-(:mod:`landing_queue.hookenv` finds it). Without one, or when it cannot be
-read, the hook takes ``direct`` mode, skips R1, and says so with the
-remedy: every push it lets through still meets the full gate, so this is
-safe. A repository whose landing tip and pushed commits hold no valid
-plug-in is not managed, and the hook says nothing.
+**Which pushes.** Only a push to the project's own remote is judged: the
+remote ``LANDING_REMOTE`` names (``origin`` by default), by name or by one
+of its urls. A push to a fork or any other remote is left alone, since
+the registry describes the branches on the project's remote.
 
-The plug-in is read from the landing branch as last fetched
-(``refs/remotes/<remote>/<landing_branch>``), whose name is first read
-from a pushed commit or the remote's default branch. Exit status: 0 to let
-the push through, 1 to refuse it.
+**The plug-in** is read from the landing branch as last fetched from that
+remote (``refs/remotes/<remote>/<landing_branch>``), never from a pushed
+commit while that ref exists, so a candidate cannot weaken the checks it
+is judged by. The branch's name comes from the remote's default branch, or,
+in a clone that recorded none (a single-branch clone), from a pushed
+commit; only a clone without the landing branch's ref uses a pushed
+commit's own plug-in.
+A repository with no valid plug-in is not managed, and the hook says
+nothing.
+
+**Failing open.** The mode and R1 need the record store
+(:mod:`landing_queue.hookenv` finds it), read with a short time limit
+(:data:`STORE_TIMEOUT`, or ``LANDING_STORE_TIMEOUT`` seconds, at most four
+times that). Without one, or when it cannot be read in time,
+the hook takes ``direct`` mode, skips R1, and says so with the remedy:
+every push it lets through still meets the full gate, so this is safe. An
+error the hook does not expect lets the push through too, with one line
+saying so. Exit status: 0 to let the push through, 1 to refuse it.
 """
 
 from __future__ import annotations
@@ -41,36 +55,69 @@ from __future__ import annotations
 import os
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import IO
 
 from landing_queue import gitcmd, hookenv
 from landing_queue.hold import check_holds, exempt_instances, hold_message
 from landing_queue.plugin import Plugin, PluginError, load_plugin
-from landing_queue.queueconfig import MODES, QueueConfigError, config_path, parse_mode
+from landing_queue.queueconfig import QueueConfigError, config_path, parse_mode
+from landing_queue.refnames import is_branch_name
 from landing_queue.registry import BranchEntry, RegistryError, entry_path, parse_entry
 from landing_queue.store import RecordStore, StoreError
 
 PREFIX = "landing-queue: "
 
+#: How long the record store may take to answer, in seconds, unless
+#: ``LANDING_STORE_TIMEOUT`` says otherwise. A push waits for it, so a store
+#: that does not answer in time is treated as absent.
+STORE_TIMEOUT = 15.0
 
-def _plugin(checkout: Path, remote: str, refs: Sequence[tuple[str, str, str, str]]) -> Plugin | None:
-    """The plug-in from the landing branch as last fetched, or from a pushed
-    commit when that ref is missing; ``None`` when nothing holds a valid one."""
-    tried = [local for _, local, _, _ in refs if not hookenv.is_zero(local)]
-    tried.append(f"refs/remotes/{remote}/HEAD")
-    first = None
-    for revision in tried:
-        try:
-            first = load_plugin(checkout, revision)
-            break
-        except PluginError:
-            continue
-    if first is None:
-        return None
+
+def _store_timeout(environ: Mapping[str, str]) -> float:
     try:
-        return load_plugin(checkout, f"refs/remotes/{remote}/{first.landing_branch}")
+        value = float(environ.get("LANDING_STORE_TIMEOUT", ""))
+    except ValueError:
+        return STORE_TIMEOUT
+    return value if 0 < value <= STORE_TIMEOUT * 4 else STORE_TIMEOUT
+
+Ref = tuple[str, str, str, str]
+
+
+def _plugin(checkout: Path, remote: str, refs: Sequence[Ref]) -> Plugin | None:
+    """The plug-in from the landing branch as last fetched from ``remote``.
+
+    The landing branch's name comes from the remote's default branch as
+    last fetched, or, in a clone that recorded none (a single-branch
+    clone), from a pushed commit's plug-in; the plug-in itself is then read
+    from that branch's remote-tracking ref. Only when the clone has no such
+    ref is a pushed commit's own plug-in used. ``None`` when no valid
+    plug-in is found.
+    """
+    tracking = f"refs/remotes/{remote}/HEAD"
+    if gitcmd.try_git(checkout, "rev-parse", "--verify", "--quiet", tracking):
+        try:
+            first = load_plugin(checkout, tracking)
+        except PluginError:
+            return None
+    else:
+        first = None
+        for _, local, _, _ in refs:
+            if hookenv.is_zero(local):
+                continue
+            try:
+                first = load_plugin(checkout, local)
+                break
+            except PluginError:
+                continue
+        if first is None:
+            return None
+    landing = f"refs/remotes/{remote}/{first.landing_branch}"
+    if not gitcmd.try_git(checkout, "rev-parse", "--verify", "--quiet", landing):
+        return first
+    try:
+        return load_plugin(checkout, landing)
     except PluginError:
         return first
 
@@ -84,6 +131,10 @@ def _contains(checkout: Path, descendant: str, ancestor: str) -> bool:
     except gitcmd.GitError:
         return False
     return done.returncode == 0
+
+
+def _is_shallow(checkout: Path) -> bool:
+    return gitcmd.try_git(checkout, "rev-parse", "--is-shallow-repository") == "true"
 
 
 def _remote_tip(checkout: Path, url: str, branch: str) -> tuple[str | None, str | None]:
@@ -110,13 +161,16 @@ class _StoreView:
         self.entries = entries
 
 
-def _read_store(store_dir: str, branch: str, repo: str, branches: Sequence[str]) -> _StoreView:
-    """Raises: StoreError, QueueConfigError, RegistryError."""
-    store = RecordStore(Path(store_dir), branch=branch)
+def _read_store(store_dir: str, branch: str, repo: str, branches: Sequence[str],
+                timeout: float) -> _StoreView:
+    """Raises: StoreError, QueueConfigError, RegistryError, UnicodeDecodeError."""
+    store = RecordStore(Path(store_dir), branch=branch, timeout=timeout)
     with store.snapshot() as snap:
         mode = parse_mode(snap.read(config_path(repo)), config_path(repo))
         entries: dict[str, BranchEntry | None] = {}
         for name in branches:
+            if not is_branch_name(name):
+                continue  # no entry can name it; it is not a registered branch
             data = snap.read(entry_path(repo, name))
             entries[name] = None if data is None else parse_entry(data.decode("utf-8"))
     return _StoreView(mode, entries)
@@ -126,104 +180,129 @@ def check_push(
     checkout: Path,
     remote: str,
     url: str,
-    refs: Sequence[tuple[str, str, str, str]],
+    refs: Sequence[Ref],
     environ: Mapping[str, str],
     now: int,
-) -> tuple[int, list[str]]:
-    """The hook's verdict on one push: ``(exit status, messages)``."""
-    plugin = _plugin(checkout, remote, refs)
-    if plugin is None:
-        return 0, []
-    messages: list[str] = []
-    status = 0
+    say: Callable[[str], None],
+) -> int:
+    """Judge one push, passing each message to ``say`` as soon as it is
+    known; return the exit status."""
+    project = hookenv.project_remote(str(checkout), remote, url, environ)
+    if project is None:
+        return 0
     branches = [ref[len("refs/heads/"):] for _, _, ref, _ in refs if ref.startswith("refs/heads/")]
     if not branches:
-        return 0, []
+        return 0
+    plugin = _plugin(checkout, project, refs)
+    if plugin is None:
+        return 0
+    status = 0
+    repo = hookenv.repo_name(url, environ)
+
+    # Holds first: they need only the remote, and the warning must not wait
+    # on the record store.
+    for _, local, remote_ref, _ in refs:
+        if remote_ref != f"refs/heads/{plugin.landing_branch}" or hookenv.is_zero(local):
+            continue
+        # The project's own cap is the queue's: a reader's cap constant may
+        # never be shorter than it (policy "the hold").
+        held = check_holds(checkout, url, now, exempt_instances(environ), cap=plugin.hold.cap)
+        if held.in_force:
+            say(hold_message(held.in_force, now, plugin.landing_branch, plugin.hold.refuse,
+                             plugin.hold.cap))
+            if plugin.hold.refuse:
+                status = 1
 
     view: _StoreView | None = None
     store_dir = hookenv.find_store(str(checkout), environ)
-    repo = hookenv.repo_name(url, environ)
     remedy = (f"set LANDING_STORE to a clone of the record store"
               f"{' (' + plugin.store_hint + ')' if plugin.store_hint else ''}")
     if store_dir is None:
-        messages.append(f"no record store found, so direct mode is assumed and R1 is not "
-                        f"checked: {remedy}")
+        say(f"no record store found, so direct mode is assumed and R1 is not checked: {remedy}")
     else:
         store_ref = hookenv.store_branch(store_dir, environ)
         if store_ref is None:
-            messages.append(f"cannot tell the record store's branch at {store_dir} (set "
-                            "LANDING_STORE_BRANCH): direct mode is assumed and R1 is not checked")
+            say(f"cannot tell the record store's branch at {store_dir} (set "
+                "LANDING_STORE_BRANCH): direct mode is assumed and R1 is not checked")
         else:
             try:
                 view = _read_store(store_dir, store_ref, repo,
-                                   [b for b in branches if b != plugin.landing_branch])
+                                   [b for b in branches if b != plugin.landing_branch],
+                                   _store_timeout(environ))
             except (StoreError, QueueConfigError, RegistryError, UnicodeDecodeError) as error:
-                messages.append(f"cannot read the record store ({error}): direct mode is "
-                                "assumed and R1 is not checked")
+                say(f"cannot read the record store ({error}): direct mode is assumed and R1 "
+                    "is not checked")
 
+    shallow: bool | None = None
     for _, local, remote_ref, _ in refs:
         if not remote_ref.startswith("refs/heads/"):
             continue
         branch = remote_ref[len("refs/heads/"):]
         if branch == plugin.landing_branch:
-            if hookenv.is_zero(local):
-                continue
-            # The project's own cap is the queue's: a reader's cap constant
-            # may never be shorter than it (policy "the hold").
-            held = check_holds(checkout, url, now, exempt_instances(environ),
-                               cap=plugin.hold.cap)
-            if held.in_force:
-                messages.append(hold_message(held.in_force, now, branch, plugin.hold.refuse,
-                                             plugin.hold.cap))
-                if plugin.hold.refuse:
-                    status = 1
-            if view is not None and view.mode == "queue":
-                messages.append(f"{repo} lands through the queue (in queue mode): this direct "
-                                f"push to {branch} goes through, but you can register your "
-                                "branch and push it instead, and the queue lands it")
+            if view is not None and view.mode == "queue" and not hookenv.is_zero(local):
+                say(f"{repo} lands through the queue (in queue mode): this direct push to "
+                    f"{branch} goes through, but you can register your branch and push it "
+                    "instead, and the queue lands it")
             continue
         found = view.entries.get(branch) if view is not None else None
         if found is None or found.state != "active":
             continue
         if hookenv.is_zero(local):
-            messages.append(f"{branch} is registered with the landing queue: when its session "
-                            "ends, run `landing-queue close` for it")
+            say(f"{branch} is registered with the landing queue: when its session ends, run "
+                "`landing-queue close` for it")
+            continue
+        if shallow is None:
+            shallow = _is_shallow(checkout)
+        if shallow:
+            say(f"this clone is shallow, so R1 is not checked for {branch}: its history may "
+                "stop short of the commits R1 compares")
             continue
         required: list[tuple[str, str]] = []
         tip, error = _remote_tip(checkout, url, branch)
         if tip is not None:
             required.append((tip, "its tip on the remote"))
         elif error is not None:
-            messages.append(f"cannot read {branch}'s tip on the remote ({error}); R1 is checked "
-                            "against its last landed snapshot only")
+            say(f"cannot read {branch}'s tip on the remote ({error}); R1 is checked against "
+                "its last landed snapshot only")
         if found.last_landed is not None:
             required.append((found.last_landed[0], "its last landed snapshot"))
         for commit, what in required:
             if not _contains(checkout, local, commit):
-                messages.append(
-                    f"refused: {branch} is registered with the landing queue, and this push "
+                say(f"refused: {branch} is registered with the landing queue, and this push "
                     f"drops {what} ({commit[:12]}). R1: merge, do not rebase or force-push a "
                     f"registered branch; fetch it, merge {commit[:12]} back in, and push again")
                 status = 1
                 break
-    return status, messages
+    return status
 
 
 def main(argv: Sequence[str], stdin: IO[str] | None, environ: Mapping[str, str],
          stderr: IO[str] | None = None) -> int:
-    """Run the hook; return its exit status."""
+    """Run the hook; return its exit status.
+
+    Standard input is read only when git gave its arguments: prek gives
+    none, and leaves standard input alone.
+    """
     stderr = stderr or sys.stderr
-    text = "" if stdin is None or stdin.isatty() else stdin.read()
-    remote, url, refs = hookenv.read_push(list(argv), text, environ)
-    if not refs:
-        return 0
-    top = gitcmd.try_git(Path(os.getcwd()), "rev-parse", "--show-toplevel")
-    checkout = Path(top) if top else Path(os.getcwd())
-    status, messages = check_push(checkout, remote or url, url or remote, refs, environ,
-                                  int(time.time()))
-    for message in messages:
+
+    def say(message: str) -> None:
         stderr.write(PREFIX + message + "\n")
-    return status
+        stderr.flush()
+
+    try:
+        argv = list(argv)
+        text = stdin.read() if len(argv) >= 2 and stdin is not None else ""
+        remote, url, refs = hookenv.read_push(argv, text, environ)
+        if not refs:
+            return 0
+        top = gitcmd.try_git(Path(os.getcwd()), "rev-parse", "--show-toplevel")
+        checkout = Path(top) if top else Path(os.getcwd())
+        return check_push(checkout, remote or url, url or remote, refs, environ,
+                          int(time.time()), say)
+    except Exception as error:  # noqa: BLE001 - the hook must never block a push by failing
+        say(f"the landing queue's checks failed ({type(error).__name__}: {error}); the push "
+            "goes through without them")
+        return 0
 
 
-__all__ = ["MODES", "check_push", "main"]
+__all__ = ["STORE_TIMEOUT", "check_push", "main"]
