@@ -84,8 +84,7 @@ class Plugin:
             ``None`` when the project has no siblings. See
             :mod:`landing_queue.siblings` for its contract.
         submodule_hosts: Hosts a candidate's submodule urls may name,
-            beyond the landing repository's own host and those the landing
-            tip's ``.gitmodules`` already uses (``submodules.hosts``).
+            beyond the landing repository's own host (``submodules.hosts``).
         batch_max: The most candidates merged into one batch (policy
             "Throughput"); 4 unless the project states its own.
         hold: The hold settings (``[hold]``): the policy's values unless

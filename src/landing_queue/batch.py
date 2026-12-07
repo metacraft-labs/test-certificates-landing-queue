@@ -32,7 +32,7 @@ The merges are computed in the object store alone, with
 and ``git commit-tree``. No work tree, index, branch or hook of the
 checkout is touched, so building a batch cannot disturb a checkout, and
 attributes are read from the tip being merged onto
-(``git --attr-source``, git 2.42 or later), never from whatever the
+(``git --attr-source``; the module needs git 2.44 or later), never from whatever the
 checkout has checked out. A merge driver named in ``.gitattributes`` runs
 only if the gate host's own git configuration defines it.
 
@@ -213,6 +213,10 @@ def build_batch(
         raise BatchError(f"batch_max must be at least 1, not {batch_max}")
     _require_commit(checkout, base, "the landing tip")
     publication = _Publication(checkout, remote, base, cache_dir, submodule_hosts, allow_file_urls)
+    # A misconfigured gate remote is reported up front when the landing tip
+    # already relies on it; a candidate adding the first relative url
+    # still meets the same check while it is judged.
+    publication.require_usable_remote_for(f"{base}^{{tree}}")
     tip = base
     merged: list[Merged] = []
     left_out: list[LeftOut] = []
@@ -494,13 +498,8 @@ class _Publication:
             resolved = resolve_submodule_url(self._superproject(), url)
         except ValueError as error:
             return "unpublished", f"{path}: {error}"
-        if resolved != url and self._refusal(self._superproject(), relative=True) is not None:
-            # A relative url inherits the gate's own remote; if that cannot
-            # be fetched, the queue is misconfigured, not the candidate.
-            raise BatchError(
-                f"the gate's remote {self._superproject()} cannot be fetched, so relative "
-                f"submodule urls cannot be checked: {self._refusal(self._superproject(), relative=True)}"
-            )
+        if resolved != url:
+            self._require_usable_remote()
         refusal = self._refusal(resolved)
         if refusal is not None:
             return "unpublished", f"{path}: {refusal}"
@@ -516,6 +515,23 @@ class _Publication:
         if not published:
             return "unpublished", f"{path} pins {commit}, which no branch or tag of {resolved} contains"
         return None
+
+    def require_usable_remote_for(self, tree: str) -> None:
+        """Raise :class:`BatchError` if ``tree``'s ``.gitmodules`` has a
+        relative url and the gate's remote cannot be fetched."""
+        urls, _ = self._submodule_urls(tree)
+        if any(url.startswith(("./", "../")) for url in urls.values()):
+            self._require_usable_remote()
+
+    def _require_usable_remote(self) -> None:
+        # A relative url inherits the gate's own remote; if that cannot be
+        # fetched, the queue is misconfigured, not the candidate.
+        refusal = self._refusal(self._superproject(), relative=True)
+        if refusal is not None:
+            raise BatchError(
+                f"the gate's remote {self._superproject()} cannot be fetched, so relative "
+                f"submodule urls cannot be checked: {refusal}"
+            )
 
     def _refusal(self, url: str, relative: bool = False) -> str | None:
         """Why the queue will not fetch ``url``, or ``None``.
@@ -634,6 +650,18 @@ class _Publication:
         # safe.bareRepository=explicit still lets the queue use it.
         return gitcmd.run(self.cache_dir, f"--git-dir={cache}", *args, timeout=timeout, **kwargs)
 
+    def _protocols(self) -> list[str]:
+        """git options allowing only the transports the queue fetches over.
+
+        ``protocol.allow=never`` then a per-transport ``always`` overrides
+        any host or user setting that would allow more (git-config(1)).
+        """
+        allowed = [*_TRANSPORTS, *(("file",) if self.allow_file else ())]
+        options = ["-c", "protocol.allow=never"]
+        for transport in allowed:
+            options += ["-c", f"protocol.{transport}.allow=always"]
+        return options
+
     def _fetch(self, url: str, deadline: float) -> str | None:
         """Fetch ``url``'s branches and tags into its cache; the error, if any.
 
@@ -645,15 +673,10 @@ class _Publication:
         """
         if url in self._fetched:
             return self._fetched[url]
-        timeout = min(STEP_TIMEOUT, deadline - time.monotonic())
         cache = self._cache(url)
-        allowed = [*_TRANSPORTS, *(("file",) if self.allow_file else ())]
-        # protocol.allow=never then per-transport "always" overrides any
-        # host or user setting that would allow more (git-config(1)).
-        protocols = ["-c", "protocol.allow=never"]
-        for transport in allowed:
-            protocols += ["-c", f"protocol.{transport}.allow=always"]
         error = None
+        timeout = 0.0
+        remember = True
         try:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
             with self._locked(cache, fcntl.LOCK_EX, deadline):
@@ -672,17 +695,25 @@ class _Publication:
                     done = self._git(cache, "config", key, value)
                     if done.returncode != 0:
                         raise gitcmd.GitError(f"cannot configure {cache}: {gitcmd.text(done.stderr)}")
+                # The budget is what is left after waiting for the lock.
+                timeout = min(STEP_TIMEOUT, deadline - time.monotonic())
+                if timeout <= 0:
+                    raise TimeoutError(f"no time left this round to fetch {url}")
                 done = self._git(
-                    cache, *protocols, "fetch", "--quiet", "--prune", "--no-tags", "--refmap=",
+                    cache, *self._protocols(), "fetch", "--quiet", "--prune", "--no-tags", "--refmap=",
                     "--filter=tree:0", "--end-of-options", "origin",
                     "+refs/heads/*:refs/published/heads/*", "+refs/tags/*:refs/published/tags/*",
-                    timeout=max(timeout, 0.001),
+                    timeout=timeout,
                 )
             if done.returncode != 0:
                 error = gitcmd.text(done.stderr) or f"git fetch exited {done.returncode}"
-        except (gitcmd.GitError, OSError, TimeoutError) as caught:
+        except TimeoutError as caught:
+            # Lock contention or a spent budget says nothing about the
+            # remote; a later candidate may try again.
+            error, remember = str(caught), False
+        except (gitcmd.GitError, OSError) as caught:
             error = str(caught) or type(caught).__name__
-        if error is None or timeout >= STEP_TIMEOUT:
+        if error is None or (remember and timeout >= STEP_TIMEOUT):
             self._fetched[url] = error
         return error
 
@@ -691,15 +722,19 @@ class _Publication:
         the cache could not be read."""
         cache = self._cache(url)
         # A partial clone fetches a missing object on demand; a commit
-        # missing here must read as "not published", never start a fetch.
+        # missing here must read as "not published", never start a fetch
+        # (GIT_NO_LAZY_FETCH, git 2.44; the protocol options bound it anyway).
         no_lazy = {"GIT_NO_LAZY_FETCH": "1"}
         try:
             with self._locked(cache, fcntl.LOCK_SH, deadline):
-                exists = self._git(cache, "cat-file", "-e", f"{commit}^{{commit}}", extra_env=no_lazy)
+                exists = self._git(
+                    cache, *self._protocols(), "cat-file", "-e", f"{commit}^{{commit}}",
+                    extra_env=no_lazy,
+                )
                 if exists.returncode != 0:
                     return False
                 done = self._git(
-                    cache, "for-each-ref", "--count=1", "--format=%(refname)", "--contains",
+                    cache, *self._protocols(), "for-each-ref", "--count=1", "--format=%(refname)", "--contains",
                     commit, "refs/published/", extra_env=no_lazy,
                 )
         except (gitcmd.GitError, OSError, TimeoutError) as error:

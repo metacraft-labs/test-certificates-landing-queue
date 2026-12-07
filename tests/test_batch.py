@@ -345,6 +345,14 @@ class SubmoduleTest(BatchTest):
         self.assertIn("would refuse", batch.left_out[0].detail)
 
     def test_file_urls_are_refused_unless_allowed(self) -> None:
+        # The landing tip names the submodule by an absolute url, so the
+        # gate's own (local) remote plays no part.
+        git(self.seed, "switch", "--quiet", "main")
+        self.write_gitmodules(self.seed, "https://forge.invalid/sub.git")
+        git(self.seed, "commit", "--quiet", "-m", "absolute url")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        git(self.gate, "fetch", "--quiet", "origin")
+        self.base = git(self.seed, "rev-parse", "main")
         snap = self.pin_branch("ok", self.sub_commit(push=True), url=str(self.sub_origin))
         batch = self.build([self.candidate("ok", snap)], allow_file_urls=False)
         # A url the queue will not fetch is the candidate's to fix: it is
@@ -388,10 +396,29 @@ class SubmoduleTest(BatchTest):
         self.assertIn("submodules.hosts", batch.left_out[0].detail)
 
     def test_the_cache_is_a_partial_clone(self) -> None:
-        snap = self.pin_branch("ok", self.sub_commit(push=True))
+        # The file transport honours a filter only when the server allows it.
+        git(self.sub_origin, "config", "uploadpack.allowFilter", "true")
+        (self.sub_seed / "big.txt").write_text("contents\n")
+        git(self.sub_seed, "add", "big.txt")
+        git(self.sub_seed, "commit", "--quiet", "-m", "with a tree")
+        git(self.sub_seed, "push", "--quiet", "origin", "main")
+        snap = self.pin_branch("ok", git(self.sub_seed, "rev-parse", "HEAD"))
         self.assertEqual(len(self.build([self.candidate("ok", snap)]).merged), 1)
         (cache,) = self.cache.glob("*.git")
         self.assertEqual(git(cache, "--git-dir", str(cache), "config", "extensions.partialClone"), "origin")
+        with mock.patch.dict(os.environ, {"GIT_NO_LAZY_FETCH": "1"}):
+            kinds = git(cache, "--git-dir", str(cache), "cat-file", "--batch-all-objects",
+                        "--batch-check=%(objecttype)")
+        self.assertIn("commit", kinds.split())
+        self.assertNotIn("tree", kinds.split())
+        self.assertNotIn("blob", kinds.split())
+
+    def test_a_landing_tip_relying_on_an_unusable_remote_fails_up_front(self) -> None:
+        # The landing tip's .gitmodules uses a relative url, and the gate's
+        # remote is local: a configuration error, whatever the candidates.
+        snap = self.branch("plain", {"p.txt": "p\n"})
+        with self.assertRaises(BatchError):
+            self.build([self.candidate("plain", snap)], allow_file_urls=False)
 
     def test_other_transports_are_refused(self) -> None:
         for url in ("ext::true", "http://h.example/sub.git",
