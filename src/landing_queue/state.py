@@ -39,6 +39,10 @@ every round and at each gate, so a restart resumes where the queue was
 ``fast_pending``
     The certificate fast path's landings sampled for the audit and not
     audited yet, oldest first: each its merge, branch and signing keys.
+``fast_held``
+    Fast-path landings whose audit ended in a host failure too often to go
+    on: their keys land nothing more on the fast path. The operator ends
+    it by removing the entry (or by revoking the key in the key store).
 ``last_landing_at``, ``restarts``, ``alerts``, ``counters``
     For the alerts and metrics: the last landing, the restarts of the last
     hour, each raised alert with when it was raised, and the counters the
@@ -91,6 +95,7 @@ class QueueState:
     repairs_tried: dict[str, str] = field(default_factory=dict)
     check_errors: dict[tuple[str, str], str] = field(default_factory=dict)
     fast_pending: list[dict] = field(default_factory=list)
+    fast_held: list[dict] = field(default_factory=list)
 
     def count(self, name: str, by: int = 1) -> None:
         """Add to a counter the metrics report."""
@@ -117,6 +122,7 @@ def to_json(state: QueueState) -> dict:
         "repairs_tried": dict(state.repairs_tried),
         "check_errors": _pairs(state.check_errors),
         "fast_pending": [dict(item) for item in state.fast_pending],
+        "fast_held": [dict(item) for item in state.fast_held],
     }
 
 
@@ -150,8 +156,12 @@ def from_json(data: Any) -> QueueState:
                           for a, b, v in data.get("check_errors", [])},
             fast_pending=[{"merge": str(item["merge"]), "branch": str(item.get("branch", "")),
                            "key_ids": [str(k) for k in item.get("key_ids", [])],
-                           "at": int(item.get("at", 0)), "tries": int(item.get("tries", 0))}
+                           "at": int(item.get("at", 0)), "tries": int(item.get("tries", 0)),
+                           "host_tries": int(item.get("host_tries", 0))}
                           for item in data.get("fast_pending", [])],
+            fast_held=[{"merge": str(item["merge"]), "branch": str(item.get("branch", "")),
+                        "key_ids": [str(k) for k in item.get("key_ids", [])]}
+                       for item in data.get("fast_held", [])],
         )
     except StateError:
         raise

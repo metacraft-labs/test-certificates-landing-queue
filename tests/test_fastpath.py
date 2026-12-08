@@ -423,6 +423,26 @@ class AuditHostFailureTest(FastPathFixture):
         self.assertTrue(any("ALERT" in line and "no answer from the host" in line
                             for line in self.logged), self.logged)
 
+    def test_a_landing_the_host_never_answers_for_is_parked_with_its_keys_held(self) -> None:
+        from landing_queue.fastpath import HOST_TRIES
+        from landing_queue.gate import NO_VERDICT, GateOutcome
+        from landing_queue import fastpath
+        pending = [{"merge": "1" * 40, "branch": "a", "key_ids": ["session-a"]}]
+        killed = GateOutcome(NO_VERDICT, "killed", "the check was killed")
+        for n in range(HOST_TRIES):
+            result = fastpath.audit_one(pending, lambda merge: killed, self.keys_path(),
+                                        datetime.now(timezone.utc))
+        self.assertTrue(result.parked)
+        self.assertEqual((pending, result.key_ids), ([], ("session-a",)))
+
+
+class PlatformlessPlanTest(FastPathFixture):
+    def test_a_plan_naming_no_platform_entry_restricts_to_nothing(self) -> None:
+        from landing_queue.fastpath import judged_platforms
+        self.assertEqual(judged_platforms(b'{"platforms": [{"skip": ["pre-commit"]}]}'),
+                         frozenset())
+        self.assertIsNone(judged_platforms(b'{"skip": ["pre-commit"]}'))
+
 
 class ProtectedPathsTest(FastPathFixture):
     def test_a_candidate_changing_the_plug_in_goes_to_a_batch(self) -> None:

@@ -101,6 +101,10 @@ AUDIT_TRIES = 3
 #: queue a signature check for each, every round.
 MAX_RECORDS = 16
 
+#: How many audits of one landing may end in the host's failure before it
+#: is no longer audited: its keys stay held, for the operator.
+HOST_TRIES = 10
+
 
 @dataclass(frozen=True)
 class FastLanding:
@@ -435,7 +439,10 @@ def _verify(checkout: Path, base: str, candidate: Candidate, tree: str,
         return None
     answer, why = covered(output, settings.certificate or "")
     if answer:
-        return judged_platforms(output) or True
+        judged = judged_platforms(output)
+        # None: the plan names no platforms at all (a top-level skip). An
+        # empty set (entries without names) restricts to nothing.
+        return True if judged is None else judged
     if why.startswith("the verifier printed no JSON") or "neither a skip set" in why:
         tail = gitcmd.text(errors).strip().splitlines()[-3:]
         result.alerts.append(f"the fast path's verifier gave no plan: {why}"
@@ -464,6 +471,9 @@ class AuditResult:
             and the caller alerts.
         host_failed: The audit ended in the host's or the queue's failure,
             which is never held against a key; the caller alerts.
+        parked: It did so :data:`HOST_TRIES` times: the landing is no
+            longer audited, and the caller keeps its keys held until the
+            operator decides (``fast_held`` in the state file).
     """
 
     merge: str
@@ -471,6 +481,9 @@ class AuditResult:
     revoked: tuple[str, ...] = ()
     given_up: bool = False
     host_failed: bool = False
+    parked: bool = False
+    key_ids: tuple[str, ...] = ()
+    branch: str = ""
 
 
 def audit_one(pending: list[dict], audit: Callable[[str], GateOutcome], keys_path: Path,
@@ -508,7 +521,15 @@ def audit_one(pending: list[dict], audit: Callable[[str], GateOutcome], keys_pat
         pending.pop(0)
         if not _tree_caused(outcome):
             # The host's or the queue's failure: never held against a key.
-            # The landing waits behind the others, its keys still held.
+            # The landing waits behind the others, its keys still held; a
+            # check that always times out or is killed (its own doing, or
+            # the host's: the queue cannot tell) is no longer audited after
+            # HOST_TRIES, and its keys stay held for the operator.
+            item["host_tries"] = int(item.get("host_tries", 0)) + 1
+            if item["host_tries"] >= HOST_TRIES:
+                return AuditResult(item["merge"], outcome, host_failed=True, parked=True,
+                                   key_ids=tuple(item.get("key_ids", [])),
+                                   branch=str(item.get("branch", "")))
             pending.append(item)
             return AuditResult(item["merge"], outcome, host_failed=True)
         item["tries"] = int(item.get("tries", 0)) + 1
@@ -546,4 +567,5 @@ def _revoke(item: Mapping, keys_path: Path, now: datetime, because: str) -> tupl
 
 
 __all__ = ["AUDIT_TRIES", "AuditResult", "FastLanding", "FastResult", "PLACEHOLDERS",
-           "PLUGIN_FILE", "audit_one", "covered", "plugin_paths", "try_fast_path"]
+           "PLUGIN_FILE", "HOST_TRIES", "audit_one", "covered", "plugin_paths",
+           "try_fast_path"]

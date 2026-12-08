@@ -72,7 +72,7 @@ from landing_queue.bounces import BounceRecord, from_postponed
 from landing_queue.checks import CandidateChecks
 from landing_queue.collect import Candidate, collect, fetch_commits, fetch_tips
 from landing_queue.fastpath import (
-    AUDIT_TRIES, FastLanding, audit_one, plugin_paths, try_fast_path,
+    AUDIT_TRIES, HOST_TRIES, FastLanding, audit_one, plugin_paths, try_fast_path,
 )
 from landing_queue.gate import CHECKED, LANDED, RED, GateOutcome, GateRunner
 from landing_queue.hold import HoldKeeper
@@ -1127,7 +1127,7 @@ class Queue:
             land=lambda tip, base, facts: self._gate(runner, runner.land_verified,
                                                      facts)(tip, base),
             protected=protected,
-            held=frozenset(key for item in self.state.fast_pending
+            held=frozenset(key for item in [*self.state.fast_pending, *self.state.fast_held]
                            for key in item.get("key_ids", [])),
         )
         self._events("fast:", fast.alerts)
@@ -1165,6 +1165,17 @@ class Queue:
             f"host ({audited.outcome.kind} {audited.outcome.detail}: "
             f"{audited.outcome.message}); it waits, and its keys stay held"]
             if audited.host_failed else [])
+        if audited.parked:
+            item = {"merge": audited.merge, "branch": audited.branch,
+                    "key_ids": list(audited.key_ids)}
+            self.state.fast_held.append(item)
+            self._alert(f"audit-parked:{audited.merge}",
+                        f"the audit of the fast-path landing {audited.merge[:12]} ended in a "
+                        f"host failure {HOST_TRIES} times ({audited.outcome.kind} "
+                        f"{audited.outcome.detail}); it is no longer audited, and its keys "
+                        f"({', '.join(item.get('key_ids', [])) or 'none'}) land nothing more "
+                        "on the fast path until the operator removes it from fast_held in "
+                        "the state file, or revokes them")
         if audited.given_up:
             self._alert(f"audit-given-up:{audited.merge}",
                         f"the audit of the fast-path landing {audited.merge[:12]} gave no "
