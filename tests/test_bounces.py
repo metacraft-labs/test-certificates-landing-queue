@@ -215,14 +215,15 @@ class RecordTest(StoreFixture):
         self.assertEqual(stored, written)
         self.assertIn("\\udce9", stored.output[0])
 
-    def test_a_no_verdict_strike_out_does_not_say_a_check_failed(self) -> None:
+    def test_a_no_verdict_strike_out_has_its_own_reason(self) -> None:
         from landing_queue.gate import NO_VERDICT
         outcome = GateOutcome(NO_VERDICT, "killed", "the step was killed")
-        bounce = Bounce(Merged("b", A, D), RED, outcome, tip=D, base=B)
+        bounce = Bounce(Merged("b", A, D), "no-verdict", outcome, tip=D, base=B)
         record = from_gate("proj", bounce, landing_branch="agents", session="", now=NOW)
-        self.assertEqual(record.reason, "red")
-        self.assertIn("no verdict", record.instruction)
+        self.assertEqual(record.reason, "no-verdict")
+        self.assertIn("no verdict on this snapshot twice", record.instruction)
         self.assertNotIn("fix it", record.instruction)
+        self.assertEqual(parse_record(serialize_record(record)), record)
 
     def test_from_gate_without_a_readable_log(self) -> None:
         outcome = GateOutcome(RED, "check", "red", lines=("src/a.nim(1, 1) Error: x",),

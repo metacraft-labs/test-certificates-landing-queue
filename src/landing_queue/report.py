@@ -109,6 +109,7 @@ def report_round(
     now: datetime,
     gate_host: str | None = None,
     notice_budget: float = NOTICE_BUDGET,
+    extra_records: Sequence[BounceRecord] = (),
 ) -> list[str]:
     """Record the round's landings and bounces, and send their notices.
 
@@ -123,6 +124,8 @@ def report_round(
         notify: The plug-in's notify settings; ``None`` sends no notices.
         diagnostics: The plug-in's diagnostic patterns, for red records.
         gate_host: The host the gates ran on (default: this host).
+        extra_records: Bounce records the caller made (a snapshot postponed
+            too long), written and announced with the others.
         notice_budget: Seconds all the notices together may take. Each
             may take the plug-in's timeout twice (the session, then its
             manager), so a notifier that hangs would otherwise hold the
@@ -180,6 +183,7 @@ def report_round(
             repo, bounce, landing_branch, sessions.get(bounce.candidate.branch, ""), now,
             diagnostics, merge_base(checkout, bounce.base, bounce.candidate.snapshot), gate_host))
 
+    records += list(extra_records)
     for record in records:
         try:
             path = record_path(record.repo, record.branch, record.snapshot)

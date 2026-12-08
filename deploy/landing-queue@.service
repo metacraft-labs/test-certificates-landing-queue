@@ -1,0 +1,38 @@
+# The landing queue, one instance per repository (%i), as a systemd user
+# unit. Install it unchanged: before it starts, the queue compares the
+# installed copy with this template from the program checkout it runs (Q7),
+# and refuses to start when they differ. Host-specific settings, such as
+# MemoryMax sized above the gate's measured peak, go in a drop-in
+# (landing-queue@<instance>.service.d/*.conf), which the check allows.
+# Never set MemoryHigh: throttling below the gate's peak stalls the queue's
+# own git calls with it.
+#
+# The instance file (EnvironmentFile below) names the program checkout
+# (LANDING_PROGRAM: the clone of this project the queue runs, Q8), the
+# target (LANDING_CHECKOUT: the gate checkout of the repository it lands)
+# and the rest; see instance.env.example. It holds host names and paths,
+# so keep it in a private repository.
+
+[Unit]
+Description=Landing queue for %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+EnvironmentFile=%E/landing-queue/%i.env
+Environment=PYTHONUNBUFFERED=1
+WorkingDirectory=%h
+ExecStartPre=/usr/bin/env PYTHONPATH=${LANDING_PROGRAM}/src ${LANDING_PYTHON} -m landing_queue.cli check-unit --template ${LANDING_PROGRAM}/deploy/landing-queue@.service
+ExecStart=/usr/bin/env PYTHONPATH=${LANDING_PROGRAM}/src ${LANDING_PYTHON} -m landing_queue.cli run
+Restart=always
+RestartSec=30
+# The run loop pings the watchdog every round and during gates.
+WatchdogSec=15min
+# A gate step may run for the plug-in's gate.timeout; stopping ends it.
+TimeoutStopSec=2min
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

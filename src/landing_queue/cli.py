@@ -16,6 +16,14 @@ Subcommands so far:
 ``mode``
     Show or set the queue's mode for a repository, ``direct`` or
     ``queue`` (:mod:`landing_queue.queueconfig`).
+``run``
+    Run the queue's loop (:mod:`landing_queue.run`), configured by the
+    ``LANDING_*`` variables of the instance file; ``--once`` runs one round.
+``status``
+    Show what the queue is doing: its status record and its lease
+    (:mod:`landing_queue.statusrec`).
+``check-unit``
+    Refuse an installed unit that differs from the template (Q7).
 ``step``
     One gate step: check a batch tip and push it. The queue runs it under
     the project's ``gate.wrap``; see :mod:`landing_queue.gate`. Its events
@@ -114,6 +122,25 @@ def _parser() -> argparse.ArgumentParser:
     mode.add_argument("value", nargs="?", choices=MODES,
                       help="the mode to set; without it, the mode is shown")
     mode.set_defaults(run=_mode)
+
+    run = commands.add_parser("run", help="run the queue (the unit's command)")
+    run.add_argument("--once", action="store_true", help="run one round and stop")
+    run.set_defaults(run=_run)
+
+    status = commands.add_parser("status", help="show what the queue is doing")
+    status.add_argument("--store", type=Path, required=True, help="a clone of the record store")
+    status.add_argument(
+        "--store-branch", help="the record store's branch (default: the clone's default branch)"
+    )
+    status.add_argument("--repo", required=True, help="the project's repository name")
+    status.set_defaults(run=_status)
+
+    unit = commands.add_parser("check-unit",
+                               help="refuse an installed unit that is not the template (Q7)")
+    unit.add_argument("--template", type=Path, required=True, help="the program's template")
+    unit.add_argument("--unit", type=Path,
+                      help="the installed unit (default: LANDING_UNIT_FILE; unset: no check)")
+    unit.set_defaults(run=_check_unit)
     return parser
 
 
@@ -153,6 +180,52 @@ def _pre_push_check(args: argparse.Namespace) -> int:
 
     argv = [part for part in (args.remote, args.url) if part is not None]
     return prepush.main(argv, sys.stdin, os.environ)
+
+
+def _run(args: argparse.Namespace) -> int:
+    from landing_queue.run import ConfigError, InstanceConfig, Queue
+
+    try:
+        config = InstanceConfig.from_env(os.environ)
+    except ConfigError as error:
+        raise CliError(str(error)) from error
+    queue = Queue(config, log=lambda line: print(line, flush=True))
+    if args.once:
+        queue.start()
+        try:
+            queue.round()
+        finally:
+            queue.stop()
+        return 0
+    queue.run_forever()
+    return 0
+
+
+def _status(args: argparse.Namespace) -> None:
+    from landing_queue import lease
+    from landing_queue.statusrec import StatusError, format_status, read_status
+
+    store = _store(args)
+    try:
+        record = read_status(store, args.repo)
+        held = lease.read(store, args.repo, 1800)
+    except (StatusError, lease.LeaseError) as error:
+        raise CliError(str(error)) from error
+    print(format_status(record, lease=held), end="")
+
+
+def _check_unit(args: argparse.Namespace) -> None:
+    from landing_queue.unitcheck import UnitDrift, check_unit
+
+    installed = args.unit or (Path(os.environ["LANDING_UNIT_FILE"])
+                              if os.environ.get("LANDING_UNIT_FILE") else None)
+    if installed is None:
+        print("landing-queue check-unit: no LANDING_UNIT_FILE; the unit is not checked")
+        return
+    try:
+        check_unit(installed, args.template)
+    except UnitDrift as error:
+        raise CliError(str(error)) from error
 
 
 def _mode(args: argparse.Namespace) -> None:

@@ -58,6 +58,9 @@ from landing_queue.gate import (
     LANDED, LOST_RACE, NO_VERDICT, QUEUE_ERROR, RED, TIMEOUT, GateOutcome, Strikes,
 )
 
+#: The bounce reason of a snapshot struck out after two no-verdict gates.
+NO_VERDICT_REASON = "no-verdict"
+
 #: Lost races retried within one round.
 MAX_LOST_RACES = 3
 
@@ -74,7 +77,8 @@ class Bounce:
     """A candidate to bounce, and why.
 
     Attributes:
-        reason: ``red`` or ``gate-timeout``.
+        reason: ``red``, ``gate-timeout``, or ``no-verdict`` (struck out
+            after two gates gave no verdict).
         outcome: The gate outcome behind it, for the bounce record.
         paths: For a candidate blamed by its diagnostics, the failing
             paths that only it changed.
@@ -419,7 +423,10 @@ def _land(
         if outcome.kind == NO_VERDICT:
             single = merged[0]
             if strikes.strike(single.snapshot):
-                result.bounces.append(Bounce(single, RED, outcome, tip=batch.tip, base=base))
+                # Its own reason, not red: no check failed (rq-reform-mgr's
+                # decision of 2026-12-08, a deviation from policy §4).
+                result.bounces.append(Bounce(single, NO_VERDICT_REASON, outcome, tip=batch.tip,
+                                             base=base))
                 if in_order is None:
                     return
             else:

@@ -163,7 +163,9 @@ class LandTest(LandingFixture):
         self.assertEqual(again.bounces, [], "no landing in between: still the host's word")
         self.strikes.landed(["someone-else"])
         third = self.land(Scripted(env), [a])
-        self.assertEqual([(b.candidate.branch, b.reason) for b in third.bounces], [("a", RED)])
+        # Its own reason: no check failed (rq-reform-mgr, 2026-12-08).
+        self.assertEqual([(b.candidate.branch, b.reason) for b in third.bounces],
+                         [("a", "no-verdict")])
         self.assertIs(third.bounces[0].outcome, third.outcome)
 
     def test_a_candidate_with_no_verdict_does_not_hold_the_others_back(self) -> None:
@@ -180,7 +182,7 @@ class LandTest(LandingFixture):
         self.assertEqual(first.landed, [("b", b.snapshot)])
         self.assertEqual(len(first.alerts), 1)
         second = self.land(gate, [a])
-        self.assertEqual([(x.candidate.branch, x.reason) for x in second.bounces], [("a", RED)])
+        self.assertEqual([(x.candidate.branch, x.reason) for x in second.bounces], [("a", "no-verdict")])
 
     def test_a_struck_candidate_waits_alone_then_is_gated_alone_first(self) -> None:
         a = self.candidate("a")
@@ -198,7 +200,7 @@ class LandTest(LandingFixture):
         third = self.land(gate, [a, c])
         # A landing happened since a's strike: a goes alone, first, and bounces.
         self.assertIn("a.txt", git(self.gate_dir, "ls-tree", "--name-only", gate.calls[0][0]))
-        self.assertEqual([(x.candidate.branch, x.reason) for x in third.bounces], [("a", RED)])
+        self.assertEqual([(x.candidate.branch, x.reason) for x in third.bounces], [("a", "no-verdict")])
 
     def test_with_only_struck_candidates_one_is_tried_again(self) -> None:
         a, b = self.candidate("a"), self.candidate("b", 1)

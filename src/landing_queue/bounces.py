@@ -16,9 +16,9 @@ bytes:
 =========================  ==================================================
 ``conflict``               The conflicting paths, and git's conflict
                            messages and hunks (``hunks``).
-``red``, ``gate-timeout``  The tree the gate ran on (``gate_tip``), the
-                           diagnostics the plug-in's patterns find in the
-                           gate's log, the end of the gate's output and the
+``red``,                   The tree the gate ran on (``gate_tip``), the
+``gate-timeout``,          diagnostics the plug-in's patterns find in the
+``no-verdict``             gate's log, the end of the gate's output and the
                            remote's lines, the refusing hook, and the log's
                            path on the gate host (``log``, ``gate_host``);
                            for a candidate blamed by its diagnostics, the
@@ -52,9 +52,9 @@ from datetime import datetime
 from typing import Any
 
 from landing_queue.attribution import read_log
-from landing_queue.batch import LeftOut, cap_lines
+from landing_queue.batch import LeftOut, Postponed, cap_lines
 from landing_queue.collect import Ineligible
-from landing_queue.gate import NO_VERDICT, GateOutcome
+from landing_queue.gate import GateOutcome
 from landing_queue.landing import Bounce
 from landing_queue.notices import escape_unsafe, one_line
 from landing_queue.refnames import is_branch_name, is_commit_id, is_repo_name
@@ -65,8 +65,8 @@ SCHEMA = "landing-queue.bounce.v1"
 
 #: Every reason a record may give.
 REASONS = (
-    "conflict", "red", "gate-timeout", "R1", "R2", "R3", "unpublished-submodule",
-    "submodule-unreadable", "gate-error", "regeneration-failed",
+    "conflict", "red", "gate-timeout", "no-verdict", "R1", "R2", "R3",
+    "unpublished-submodule", "submodule-unreadable", "gate-error", "regeneration-failed",
 )
 
 #: The cap on each block of evidence (Q5), in lines and in bytes (UTF-8).
@@ -162,6 +162,11 @@ def instruction(reason: str, landing_branch: str) -> str:
         "R3": f"{merge} for a fresh base, and push again",
         "red": f"fix it on your branch ({merge} first if the failure is in code from "
                f"{landing_branch}), and push again",
+        "no-verdict": "the gate gave no verdict on this snapshot twice, with another landing "
+                      "in between: it was killed, ran out of memory or failed outside the "
+                      "checks; make sure the change does not exhaust memory or hang the "
+                      "checks, then push again, and ask the queue's owner if the cause is the "
+                      "gate host",
         "gate-timeout": "the gate did not finish twice: make the change cheaper to check, or "
                         "ask the queue's owner, then push again",
         "unpublished-submodule": "push the submodule commits to their own remotes first, "
@@ -223,20 +228,24 @@ def from_gate(
         diagnostics=diagnostic_lines(read_log(outcome.log, outcome.lines), diagnostics),
         output=outcome.lines, remote_output=outcome.remote_lines, hook=outcome.hook,
         log=outcome.log, gate_host=gate_host,
-        instruction=(_NO_VERDICT_INSTRUCTION if outcome.kind == NO_VERDICT
-                     else instruction(bounce.reason, landing_branch)),
+        instruction=instruction(bounce.reason, landing_branch),
     ))
 
 
-# A snapshot struck out after its gate gave no verdict twice, with another
-# landing in between, is bounced as "red" (policy "Never Stuck"), but no
-# check failed: the record says so, rather than "fix it".
-_NO_VERDICT_INSTRUCTION = (
-    "the gate gave no verdict on this snapshot twice, with another landing in between: it "
-    "was killed, ran out of memory or failed outside the checks; make sure the change does "
-    "not exhaust memory or hang the checks, then push again, and ask the queue's owner if "
-    "the cause is the gate host"
-)
+
+
+def from_postponed(
+    repo: str, item: Postponed, reason: str, landing_branch: str, landing_tip: str | None,
+    session: str, now: datetime, waited: int,
+) -> BounceRecord:
+    """The record for a snapshot postponed too long (``submodule-unreadable``
+    or ``gate-error``), with the last error."""
+    return _capped(BounceRecord(
+        repo=repo, branch=item.branch, snapshot=item.snapshot, reason=reason,
+        detail=f"postponed for {waited // 60} min, then bounced: {item.detail}",
+        tried_against=landing_tip, bounced_at=utc_timestamp(now), session=session,
+        instruction=instruction(reason, landing_branch),
+    ))
 
 
 def diagnostic_lines(log: str, patterns: Sequence[str]) -> tuple[str, ...]:
@@ -405,5 +414,6 @@ def _decode(data: bytes, path: str) -> BounceRecord:
 
 __all__ = ["BounceError", "BounceRecord", "DETAIL_CHARS", "REASONS", "SCHEMA", "TEXT_BYTES",
            "TEXT_LINES", "diagnostic_lines", "from_gate", "from_ineligible", "from_left_out",
+           "from_postponed",
            "instruction", "parse_record", "read_records", "record_path", "serialize_record",
            "write_record"]
