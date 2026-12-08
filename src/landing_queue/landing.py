@@ -311,9 +311,12 @@ def land(
             never a check's failure), whose output the first matching
             rule's pattern matches, runs that rule's repair once per
             landing tip, and the same candidates are gated again when it
-            succeeds. Such a refusal is never ``red``, and no candidate is
-            judged on it: when the repair did not work, or already ran on
-            this tip, the round ends with an alert, no bounce and no strike.
+            succeeds. Such a refusal is never ``red``. When the repair itself
+            does not work, the round ends with an alert and nobody is judged.
+            When it already ran on this tip and the push is still refused, a
+            candidate may be the cause: the refusal is no verdict, handled
+            as any (the batch split, a strike bouncing only after another
+            landing), so no candidate can hold the others back for good.
         repairs_tried: Each rule's pattern and the landing tip its repair
             last ran on; the caller keeps it across rounds, so a repair that
             does not help runs again only once the landing tip has moved.
@@ -468,31 +471,43 @@ def _land(
         rule = (matching_rule(outcome)
                 if outcome.kind not in (LANDED, LOST_RACE, QUEUE_ERROR) else None)
         if rule is not None:
-            result.gates += 1
             pattern = repairs[rule].pattern
             # The refusal is the infrastructure's: never red, and no
             # candidate is judged on it. A rule runs once per landing tip
             # (``repairs_tried`` carries that across rounds); a repair that
             # works is followed by one more gate of the same candidates.
+            unjudged = GateOutcome(NO_VERDICT, "repair", outcome.message, lines=outcome.lines,
+                                   remote_lines=outcome.remote_lines, hook=outcome.hook,
+                                   log=outcome.log, tree=outcome.tree)
             if repair is not None and repairs_tried.get(pattern) != base:
                 repairs_tried[pattern] = base
                 fixed = repair(base, rule)
                 tick()
                 result.repairs.append((pattern, fixed.kind))
                 if fixed.kind == REPAIRED:
+                    result.gates += 1
                     continue  # the same candidates, gated once more
-                why = (f"the repair for {pattern!r} did not work ({fixed.kind} "
-                       f"{fixed.detail}: {fixed.message})")
-            elif repair is None:
-                why = f"the push was refused with {pattern!r}, and no repair can run"
-            else:
-                why = (f"the push is still refused with {pattern!r} after its repair on "
-                       f"{base[:12]}")
-            result.outcome = GateOutcome(NO_VERDICT, "repair", outcome.message,
-                                         lines=outcome.lines, remote_lines=outcome.remote_lines,
-                                         hook=outcome.hook, log=outcome.log, tree=outcome.tree)
-            result.alerts.append(f"{why}; nobody is judged on it, and the round ends")
-            return
+                # The repair itself cannot run: the infrastructure is broken,
+                # and nobody is judged on it this round.
+                result.gates += 1
+                result.outcome = unjudged
+                result.alerts.append(
+                    f"the repair for {pattern!r} did not work ({fixed.kind} {fixed.detail}: "
+                    f"{fixed.message}); nobody is judged on it, and the round ends")
+                return
+            if repair is None:
+                result.gates += 1
+                result.outcome = unjudged
+                result.alerts.append(f"the push was refused with {pattern!r}, and no repair "
+                                     "can run; nobody is judged on it, and the round ends")
+                return
+            # The repair has had its chance on this landing tip, and the push
+            # is still refused: a candidate may be the cause. No verdict, as
+            # any infrastructure failure: the batch is split, and a strike
+            # bounces only after another landing, so a broken host still
+            # bounces no one while a candidate's own refusal cannot hold
+            # the others back. Counted below, as any gate.
+            outcome = unjudged
         result.gated = batch
         result.outcome = outcome
         result.gates += 1

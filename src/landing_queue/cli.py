@@ -105,9 +105,10 @@ def _parser() -> argparse.ArgumentParser:
     step.add_argument("--scratch", type=Path, help="this gate's own scratch directory")
     step.add_argument("--plugin-revision",
                       help="the commit to read the plug-in from (default: --base)")
-    step.add_argument("--regenerate-only", action="store_true",
+    only = step.add_mutually_exclusive_group()
+    only.add_argument("--regenerate-only", action="store_true",
                       help="only regenerate the derived paths on the tip; no check, no push")
-    step.add_argument("--repair-index", type=int,
+    only.add_argument("--repair-index", type=int,
                       help="only run the plug-in's repair rule with this index; no push")
     step.set_defaults(run=_step)
 

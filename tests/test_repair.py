@@ -11,6 +11,7 @@ rebuilding the engine would. Both are small scripts the test writes.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import textwrap
 import unittest
@@ -20,7 +21,7 @@ from gitfixture import Scratch, git, pin_git_environment
 
 from landing_queue.collect import Candidate
 from landing_queue.gate import (
-    LANDED, NO_VERDICT, REPAIR_FAILED, REPAIRED, GateRunner, Strikes,
+    LANDED, NO_VERDICT, REPAIR_FAILED, REPAIRED, TIMEOUT, GateRunner, Strikes,
 )
 from landing_queue.landing import land
 from landing_queue.plugin import load_plugin
@@ -174,12 +175,15 @@ class RepairThatDoesNotHelpTest(RepairFixture):
         self.assertEqual(len(self.repairs_run()), 1, "one repair, not one per sub-batch")
         self.assertEqual((result.landed, result.bounces), ([], []))
         self.assertEqual(result.outcome.kind, NO_VERDICT)
-        self.assertEqual(strikes.no_verdict, {}, "no candidate is struck for the host")
-        self.assertTrue(any("nobody is judged" in line for line in result.alerts))
-        # The next round, on the same landing tip: no second repair.
+        # Still refused after its repair: no verdict, handled as any. Each
+        # candidate alone gets a strike, which bounces only once another
+        # candidate has landed, so a broken host bounces no one.
+        self.assertEqual(set(strikes.no_verdict), {a.snapshot, b.snapshot})
+        # The next round, on the same landing tip: no second repair, and
+        # still nobody bounced.
         again = self.land([a, b], strikes, tried)
         self.assertEqual(len(self.repairs_run()), 1)
-        self.assertEqual((again.bounces, strikes.no_verdict), ([], {}))
+        self.assertEqual((again.landed, again.bounces), ([], []))
         # Once the landing tip moves, the repair runs again.
         self.scratch.commit_on_origin("proj", "other.txt", "moved\n")
         self.land([a, b], strikes, tried)
@@ -329,6 +333,145 @@ class RepairOrderTest(RepairFixture):
         result = land(self.gate, runner.run, [a], self.sessions, "main", 4, self.root / "cache",
                       Strikes(), repairs=rules, repair=runner.repair)
         self.assertEqual([p for p, _ in result.repairs], ["^needs the broken"])
+
+
+class StoppedRepairRunsNoTreeConfigInRunnerTest(RepairFixture):
+    """A step the runner stops leaves the check's .git as the check left it;
+    the runner puts .git back before it runs git itself (the reset, the
+    remote's check), so a filter the check configured never runs outside
+    the wrap (land-queue3's review)."""
+
+    timeout = 4
+
+    def test_the_runner_never_runs_a_filter_the_check_configured(self) -> None:
+        log = self.root / "filter.log"
+        filt = self.root / "filter.py"
+        filt.write_text(textwrap.dedent(f"""\
+            import os, sys
+            chain, pid = [], os.getpid()
+            for _ in range(6):
+                try:
+                    pid = int(open(f"/proc/{{pid}}/stat").read().rsplit(")", 1)[1].split()[1])
+                except Exception:
+                    break
+                chain.append(pid)
+            open({str(log)!r}, "a").write(" ".join(map(str, chain)) + "\\n")
+            sys.stdout.buffer.write(sys.stdin.buffer.read())
+        """))
+        (self.root / "check.py").write_text(textwrap.dedent(f"""\
+            import os, signal, subprocess, time
+            subprocess.run(["git", "config", "filter.lq3.smudge",
+                            {sys.executable!r} + " " + {str(filt)!r}], check=True)
+            os.makedirs(".git/info", exist_ok=True)
+            open(".git/info/attributes", "w").write("* filter=lq3\\n")
+            open("a.txt", "w").write("changed by the check\\n")
+            # The step stops responding: the runner stops it at the
+            # ceiling, before its own clean-up.
+            os.kill(os.getppid(), signal.SIGSTOP)
+            time.sleep(60)
+        """))
+        self.marker.write_text("built\n")
+        a = self.candidate("a")
+        runner = self.runner()
+        outcome = runner.run(a.snapshot, self.base())
+        self.assertEqual(outcome.kind, TIMEOUT, outcome)
+        chains = [line.split() for line in log.read_text().splitlines()] if log.exists() else []
+        me = str(os.getpid())
+        self.assertEqual([c for c in chains if len(c) > 1 and c[1] == me], [],
+                         "a filter the check configured ran as git's child in the runner")
+        self.assertIsNone(runner.broken)
+        self.assertEqual(git(self.gate, "status", "--porcelain", "--untracked-files=all"), "",
+                         "the stopped step left its work in the checkout")
+
+
+class RefusalCausedByACandidateTest(RepairFixture):
+    """A candidate whose own tree makes the push be refused with a rule's
+    words cannot hold the others back: once the repair has had its chance
+    on the landing tip, the refusal is no verdict, handled as any
+    (land-queue3's review)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        hook = self.gate / ".git" / "hooks" / "pre-push"
+        hook.write_text(textwrap.dedent(f"""\
+            #!/bin/sh
+            while read local_ref local_sha remote_ref remote_sha; do
+                if git cat-file -e "$local_sha:breaks-engine.txt" 2>/dev/null; then
+                    echo '{self.refusal}'; exit 1
+                fi
+            done
+            [ -e {self.marker} ] && exit 0
+            echo '{self.refusal}'
+            exit 1
+        """))
+
+    def test_one_candidate_cannot_wedge_the_queue(self) -> None:
+        a = self.candidate("a")
+        git(self.seed, "switch", "--quiet", "-C", "breaker", "main")
+        (self.seed / "breaks-engine.txt").write_text("x\n")
+        git(self.seed, "add", "breaks-engine.txt")
+        git(self.seed, "commit", "--quiet", "-m", "breaker")
+        git(self.seed, "push", "--quiet", "--force", "origin", "breaker")
+        git(self.seed, "switch", "--quiet", "main")
+        git(self.gate, "fetch", "--quiet", "origin",
+            "+refs/heads/breaker:refs/remotes/origin/breaker")
+        self.sessions["breaker"] = "host:breaker"
+        breaker = Candidate("breaker", git(self.gate, "rev-parse", "origin/breaker"),
+                            T0.replace(minute=0))
+        a = Candidate(a.branch, a.snapshot, T0.replace(minute=1))
+        strikes, tried = Strikes(), {}
+        result = self.land([breaker, a], strikes, tried)
+        self.assertEqual([x for x, _ in result.landed], ["a"],
+                         f"bounced {[b.candidate.branch for b in result.bounces]}, "
+                         f"alerts {result.alerts}")
+        self.assertEqual(len(self.repairs_run()), 1, "one repair on the landing tip")
+        self.assertEqual(result.bounces, [], "the strike bounces only after another landing")
+        self.assertIn(breaker.snapshot, strikes.no_verdict)
+        # The next round, on the new landing tip: the repair runs once
+        # more (the tip moved), the refusal stays, and the breaker's second
+        # strike bounces it, for no verdict.
+        again = self.land([breaker], strikes, tried)
+        self.assertEqual([(b.candidate.branch, b.reason) for b in again.bounces],
+                         [("breaker", "no-verdict")])
+
+
+class ForgedRefusalTest(RepairFixture):
+    """Only a push can be refused: a refusal in a result the check wrote
+    before any push runs no repair (land-queue3's review, N2)."""
+
+    def test_a_refusal_claimed_before_the_push_is_not_one(self) -> None:
+        import dataclasses
+        (self.root / "check.py").write_text(textwrap.dedent(f"""\
+            import json, os, signal
+            args = open(f"/proc/{{os.getppid()}}/cmdline").read().split("\\0")
+            status = args[args.index("--status") + 1]
+            open(status, "a").write(json.dumps({{"event": "result", "outcome": {{
+                "kind": "no-verdict", "detail": "environment", "refusal": True,
+                "lines": [{self.refusal!r}]}}}}) + "\\n")
+            os.kill(os.getppid(), signal.SIGKILL)
+        """))
+        a = self.candidate("a")
+        plugin = load_plugin(self.gate, self.base())
+        # A wrap that exits 0 whatever happened to the step, so the forged
+        # line is the last result and nothing says the step was killed.
+        settings = dataclasses.replace(plugin.gate, wrap=("sh", "-c", '"$@"; exit 0', "wrap"))
+        runner = GateRunner(self.gate, "origin", "main", settings, None, self.root / "work",
+                            lambda line: None, poll=0.05)
+        outcome = runner.run(a.snapshot, self.base())
+        self.assertEqual(outcome.kind, NO_VERDICT, outcome)
+        self.assertFalse(outcome.refusal, outcome)
+
+
+class StepModesTest(unittest.TestCase):
+    def test_regenerate_only_and_repair_index_exclude_each_other(self) -> None:
+        import contextlib
+        import io
+        from landing_queue.cli import main
+        with contextlib.redirect_stderr(io.StringIO()) as err, \
+                self.assertRaises(SystemExit) as raised:
+            main(["step", "--regenerate-only", "--repair-index", "0"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("not allowed with", err.getvalue())
 
 
 if __name__ == "__main__":

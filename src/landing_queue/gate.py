@@ -963,8 +963,10 @@ def _push_once(
 
     red = _match(settings.red_patterns, output)
     if red is not None:
+        # A red pattern is the pre-push check's verdict on the tree: never a
+        # refusal a repair rule could claim (red wins over every pattern).
         return GateOutcome(RED, "pre-push", "a pre-push check refused the tip", lines=lines,
-                           remote_lines=remote_lines, hook=red or None, refusal=True)
+                           remote_lines=remote_lines, hook=red or None)
     if is_signal_exit(returncode) or _GIT_SIGNAL.search(output):
         return GateOutcome(NO_VERDICT, "killed", "the push was killed by a signal",
                            lines=lines, remote_lines=remote_lines)
@@ -1848,10 +1850,15 @@ class GateRunner:
             status_path.write_text("")
         except (OSError, gitcmd.GitError) as error:
             return GateOutcome(QUEUE_ERROR, "checkout", f"cannot prepare the gate: {error}")
+        self._baseline = baseline
+        self._restored_early = []
         try:
             outcome = self._run(tip, base, url, status_path, ack_path, log_path)
         finally:
             restored, intact = baseline.restore()
+            # _run restores as soon as the step ends; what it put back is
+            # reported with what is put back now.
+            restored = list(dict.fromkeys([*self._restored_early, *restored]))
             if restored:
                 self._log(f"restored .git {', '.join(restored)} after the gate of {tip[:12]}")
             if not intact:
@@ -1959,16 +1966,24 @@ class GateRunner:
             self._log(f"gate step for {tip[:12]}: stopping it ({stopped})")
             grace = margin(self.settings.timeout) / 2 if stopped == "timeout" else 10.0
             self._stop_all(process, step_identity, children, grace)
-            # A step killed before it could clean up leaves its work in the
-            # checkout; the next gate would refuse that as changes the queue
-            # did not make. Everything of the step has ended now.
-            _reset(self.checkout, tip)
         else:
             # The step has exited; anything it left running goes now.
             self._read_events(status_path, offset, events)
             self._note_children(events, step_identity, children, token)
             self._stop_all(process, step_identity, children, 0.0)
         hold.end()
+        # Everything of the step has ended. Its .git is put back first:
+        # every git command the runner runs from here (the remote's check,
+        # the reset) would otherwise honour configuration, attributes or
+        # hooks the check wrote, outside the wrap. _run_locked restores it
+        # again, and judges the restore.
+        restored, intact = self._baseline.restore()
+        self._restored_early = restored
+        if stopped is not None and intact:
+            # A step stopped before its own clean-up leaves its work in the
+            # checkout; the next gate would refuse that as changes the queue
+            # did not make.
+            _reset(self.checkout, tip)
         self._read_events(status_path, offset, events)
         waited = (started_at if started_at is not None else self._clock()) - launched
         outcome = self._outcome(process, events, stopped, started_at, log_path, waited)
@@ -1976,7 +1991,7 @@ class GateRunner:
         killed = [path for path in watched if self._oom_rose(path, oom_before)]
         if killed and outcome.kind in (RED, NO_VERDICT, REGEN_FAILED, REPAIR_FAILED) and \
                 outcome.detail != "killed":
-            return _with(outcome, kind=NO_VERDICT, detail="killed",
+            return _with(outcome, kind=NO_VERDICT, detail="killed", refusal=False,
                          message=f"the kernel killed a process for memory during the gate "
                                  f"(was: {outcome.kind} {outcome.detail}: {outcome.message})")
         return outcome
@@ -2069,6 +2084,10 @@ class GateRunner:
         # remote below, never taken as said: a false claim is either
         # refuted there or gives no verdict.
         outcome = _with(outcome, landed_tip=None)
+        if outcome.refusal and not pushed:
+            # Only a push can be refused; a refusal claimed before one is a
+            # line the check wrote into the status file.
+            outcome = _with(outcome, refusal=False)
         if outcome.kind == QUEUE_ERROR and phases & {"siblings", "regenerate", "repair", "check",
                                                      "push"}:
             # After candidate code ran, a queue error may have been written
