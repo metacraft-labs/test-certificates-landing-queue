@@ -109,6 +109,10 @@ class Lease:
     expires_at: int
     reclaimed: str | None = field(default=None, compare=False)
     foreign: bool = field(default=False, compare=False)
+    #: When the holder last took or renewed it: its heartbeat, which a
+    #: standby reads whatever ttl it keeps itself. ``None`` in a lease
+    #: written before this field existed.
+    renewed_at: int | None = field(default=None, compare=False)
 
 
 def lease_ref(repo: str) -> str:
@@ -157,17 +161,21 @@ def acquire(
 
     def edit(old: Lease | None) -> Lease:
         if old is None or (old.expires_at == 0 and not old.foreign):
-            new = Lease(holder, identity, (old.generation + 1) if old else 1, now, now + ttl)
+            new = Lease(holder, identity, (old.generation + 1) if old else 1, now, now + ttl,
+                        renewed_at=now)
         elif (old.holder, old.identity) == (holder, identity):
             # An earlier attempt of this same call may have taken it over and
             # landed, though its push reported failure: keep why it was taken.
             earlier = taken[0] if taken and taken[0].generation == old.generation else None
             reason = earlier.reclaimed if earlier and old.acquired_at == now else None
-            new = Lease(holder, identity, old.generation, old.acquired_at, now + ttl, reclaimed=reason)
+            new = Lease(holder, identity, old.generation, old.acquired_at, now + ttl,
+                        reclaimed=reason, renewed_at=now)
         elif old.expires_at < now:
-            new = Lease(holder, identity, old.generation + 1, now, now + ttl, reclaimed="expired")
+            new = Lease(holder, identity, old.generation + 1, now, now + ttl, reclaimed="expired",
+                        renewed_at=now)
         elif not old.foreign and is_gone(old.identity):
-            new = Lease(holder, identity, old.generation + 1, now, now + ttl, reclaimed="gone")
+            new = Lease(holder, identity, old.generation + 1, now, now + ttl, reclaimed="gone",
+                        renewed_at=now)
         else:
             raise LeaseHeld(old)
         taken[:] = [new]
@@ -190,7 +198,8 @@ def renew(store: RecordStore, repo: str, lease: Lease, now: int, ttl: int) -> Le
     def edit(old: Lease | None) -> Lease:
         if not _same_holding(old, lease) or old.expires_at == 0:
             raise LeaseLost(f"{lease.holder} no longer holds the {repo} lease")
-        new = Lease(old.holder, old.identity, old.generation, old.acquired_at, now + ttl)
+        new = Lease(old.holder, old.identity, old.generation, old.acquired_at, now + ttl,
+                    renewed_at=now)
         renewed[:] = [new]
         return new
 
@@ -204,7 +213,8 @@ def release(store: RecordStore, repo: str, lease: Lease, ttl: int) -> None:
     def edit(old: Lease | None) -> Lease | None:
         if not _same_holding(old, lease):
             return old
-        return Lease(old.holder, old.identity, old.generation, old.acquired_at, 0)
+        return Lease(old.holder, old.identity, old.generation, old.acquired_at, 0,
+                     renewed_at=old.renewed_at)
 
     _update(store, repo, ttl, edit, f"landing: {lease.holder} releases the {repo} lease", lease.holder, 0)
 
@@ -255,7 +265,8 @@ def _parse_foreign(message: str) -> Lease:
     beat = int(heartbeat.group(1))
     identity = ProcessIdentity(host=holder.group(1), machine="", pidns="", pid=int(holder.group(2)), start=0)
     return Lease(
-        f"{holder.group(1)}:{holder.group(2)}", identity, 0, beat, beat + AGENT_HARBOR_LEASE_STALE, foreign=True
+        f"{holder.group(1)}:{holder.group(2)}", identity, 0, beat, beat + AGENT_HARBOR_LEASE_STALE,
+        foreign=True, renewed_at=beat,
     )
 
 
@@ -292,7 +303,12 @@ def _parse(data: bytes) -> Lease:
         host=values["host"], machine=values["machine"], pidns=values["pidns"],
         pid=values["pid"], start=values["start"],
     )
-    return Lease(values["holder"], identity, values["generation"], values["acquired_at"], values["expires_at"])
+    renewed_at = values.get("renewed_at")
+    if renewed_at is not None and (not isinstance(renewed_at, int) or isinstance(renewed_at, bool)
+                                   or not 0 <= renewed_at < 2**63):
+        raise LeaseError("the lease's renewed_at must be a non-negative integer")
+    return Lease(values["holder"], identity, values["generation"], values["acquired_at"],
+                 values["expires_at"], renewed_at=renewed_at)
 
 
 def _serialize(lease: Lease) -> bytes:
@@ -314,4 +330,5 @@ def _serialize(lease: Lease) -> bytes:
         f"generation = {lease.generation}\n"
         f"acquired_at = {lease.acquired_at}\n"
         f"expires_at = {lease.expires_at}\n"
+        + (f"renewed_at = {lease.renewed_at}\n" if lease.renewed_at is not None else "")
     ).encode("utf-8")

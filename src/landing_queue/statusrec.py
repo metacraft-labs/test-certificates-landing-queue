@@ -106,16 +106,26 @@ def _when(record: Mapping[str, Any], key: str, now: float) -> str:
 
 
 def format_status(record: Mapping[str, Any] | None, now: float | None = None,
-                  lease: Lease | None = None) -> str:
-    """The status for people: each figure with its age."""
+                  lease: Lease | None = None,
+                  last_landed: Mapping[str, tuple[str, str, Any]] | None = None) -> str:
+    """The status for people: each figure with its age.
+
+    Args:
+        record: The status record (:func:`read_status`), or ``None``.
+        lease: The queue lease, or ``None``.
+        last_landed: Each registered branch's last landing, ``(snapshot,
+            merge, when)`` with ``when`` as the registry writes it.
+    """
     now = time.time() if now is None else now
     lines = []
     if lease is not None:
         state = "released" if lease.expires_at == 0 else (
             "expired" if lease.expires_at < now else "live")
+        beat = (f", heartbeat {age(now - lease.renewed_at)} ago"
+                if lease.renewed_at is not None else "")
         lines.append(f"lease: {lease.holder} ({state}, taken {age(now - lease.acquired_at)} "
-                     f"ago, expires in {age(lease.expires_at - now)})"
-                     if state == "live" else f"lease: {lease.holder} ({state})")
+                     f"ago{beat}, expires in {age(lease.expires_at - now)})"
+                     if state == "live" else f"lease: {lease.holder} ({state}{beat})")
     else:
         lines.append("lease: none")
     if record is None:
@@ -136,6 +146,10 @@ def format_status(record: Mapping[str, Any] | None, now: float | None = None,
     for item in waiting:
         lines.append(f"  {item.get('branch', '?')} at {str(item.get('snapshot', '?'))[:12]}: "
                      f"{item.get('state', 'candidate')}, waiting {_when(item, 'arrived_at', now)}")
+    if last_landed:
+        lines.append("last landed, by branch:")
+        for branch, (snapshot, merge, when) in sorted(last_landed.items()):
+            lines.append(f"  {branch}: {snapshot[:12]} as {merge[:12]}, at {when}")
     for title, key in (("landed", "landed"), ("bounced", "bounces")):
         items = record.get(key) or []
         if not items:

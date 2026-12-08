@@ -11,12 +11,11 @@
 # (LANDING_PROGRAM: the clone of this project the queue runs, Q8), the
 # target (LANDING_CHECKOUT: the gate checkout of the repository it lands)
 # and the rest; see instance.env.example. It holds host names and paths,
-# so keep it in a private repository.
+# so keep it in a private repository. A user unit runs only while its user
+# has a session unless lingering is on: `loginctl enable-linger <user>`.
 
 [Unit]
 Description=Landing queue for %i
-Wants=network-online.target
-After=network-online.target
 
 [Service]
 Type=notify
@@ -28,6 +27,9 @@ ExecStartPre=/usr/bin/env PYTHONPATH=${LANDING_PROGRAM}/src ${LANDING_PYTHON} -m
 ExecStart=/usr/bin/env PYTHONPATH=${LANDING_PROGRAM}/src ${LANDING_PYTHON} -m landing_queue.cli run
 Restart=always
 RestartSec=30
+# The queue says it is ready before it reaches the network; the check of
+# the unit and the interpreter's start fit in this.
+TimeoutStartSec=2min
 # The run loop pings the watchdog every round and during gates.
 WatchdogSec=15min
 # A gate step may run for the plug-in's gate.timeout; stopping ends it.

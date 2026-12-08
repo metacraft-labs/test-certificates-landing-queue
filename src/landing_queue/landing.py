@@ -46,6 +46,7 @@ A red gate of one candidate bounces that candidate.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -259,6 +260,8 @@ def land(
     allow_file_urls: bool = False,
     deadline: float | None = None,
     diagnostics: Sequence[str] = (),
+    merge_budget: float | None = None,
+    tick: Callable[[], None] | None = None,
 ) -> LandingResult:
     """Build a batch of ``candidates`` on the landing tip, gate it, land it.
 
@@ -268,6 +271,14 @@ def land(
         strikes: The queue's strike record, updated here.
         diagnostics: The plug-in's diagnostic patterns, each with a
             ``path`` group, for attributing a red batch.
+        deadline: One :func:`time.monotonic` deadline for every merge
+            phase of the round (see :func:`batch.build_batch`).
+        merge_budget: Seconds each merge phase may take, counted from its
+            own start, so a long gate never eats the next phase's time (a
+            re-gate after a 30-minute gate must still merge). Used instead
+            of ``deadline`` when given.
+        tick: Called before each merge phase and after each gate, for the
+            caller's watchdog and lease.
         Others: as :func:`batch.build_batch`.
 
     Raises:
@@ -279,7 +290,7 @@ def land(
     try:
         _land(result, checkout, gate, list(candidates), sessions, landing_branch, batch_max,
               cache_dir, strikes, remote, submodule_hosts, allow_file_urls, deadline,
-              diagnostics)
+              diagnostics, merge_budget, tick or (lambda: None))
     finally:
         result.settle(checkout, strikes, candidates)
     return result
@@ -300,6 +311,8 @@ def _land(
     allow_file_urls: bool,
     deadline: float | None,
     diagnostics: Sequence[str],
+    merge_budget: float | None,
+    tick: Callable[[], None],
 ) -> None:
     limit = batch_max
     # A candidate that got no verdict alone is never batched with others
@@ -361,11 +374,12 @@ def _land(
             if not in_order:
                 return
             candidates, limit = in_order[0], 1
+        tick()
         base = fetch_landing_tip(checkout, remote, landing_branch)
         batch = build_batch(
             checkout, base, candidates, sessions, landing_branch, limit, cache_dir,
             remote=remote, submodule_hosts=submodule_hosts, allow_file_urls=allow_file_urls,
-            deadline=deadline,
+            deadline=(time.monotonic() + merge_budget) if merge_budget is not None else deadline,
         )
         result.take(batch)
         if in_order is not None and not batch.merged:
@@ -378,6 +392,7 @@ def _land(
             # its turn this round.
             return
         outcome = gate(batch.tip, base)
+        tick()
         result.gated = batch
         result.outcome = outcome
         result.gates += 1

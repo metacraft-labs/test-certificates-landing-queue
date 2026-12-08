@@ -312,6 +312,26 @@ class RedBatchTest(LandingFixture):
         # Each lands on the one before: c's gate was built on a's landing.
         self.assertEqual(gate.calls[3][1], gate.calls[1][0])
 
+    def test_each_merge_phase_has_its_own_budget(self) -> None:
+        # A gate longer than the merge budget must not starve the re-gate's
+        # merge: the budget counts from each phase's own start.
+        import time as time_module
+        cands = [self.candidate(name, i) for i, name in enumerate("abcd")]
+        inner = Scripted(self.red("src/c.nim(3, 1) Error: undeclared identifier\n"),
+                         GateOutcome(LANDED), push=self.gate_dir)
+
+        def slow(tip, base):
+            time_module.sleep(1.2)
+            return inner(tip, base)
+
+        ticks = []
+        result = land(self.gate_dir, slow, cands, self.sessions, "main", 4, self.root / "cache",
+                      self.strikes, diagnostics=(NIM,), merge_budget=1.0,
+                      tick=lambda: ticks.append(1))
+        self.assertEqual([(b.candidate.branch, b.reason) for b in result.bounces], [("c", RED)])
+        self.assertEqual(sorted(b for b, _ in result.landed), ["a", "b", "d"])
+        self.assertGreaterEqual(len(ticks), 4, "before each merge phase and after each gate")
+
     def test_a_red_re_gate_puts_the_blamed_candidate_back_and_lands_in_order(self) -> None:
         # c is blamed (a compiler stopped at c's file, which imports what a
         # broke), but the re-gate without c is red too: the blame is not

@@ -150,8 +150,8 @@ class ConfigTest(unittest.TestCase):
         env = {"LANDING_REPO": "proj", "LANDING_CHECKOUT": "/g", "LANDING_STORE": "/s",
                "LANDING_INSTANCE": "gate@h", "LANDING_STATE_DIR": "/st"}
         for key, value in (("LANDING_REPO", "../x"), ("LANDING_INTERVAL", "0"),
-                           ("LANDING_LEASE_TTL", "60"), ("LANDING_INTERVAL", "soon"),
-                           ("LANDING_STORE_BRANCH", "-x")):
+                           ("LANDING_LEASE_TTL", "600"), ("LANDING_INTERVAL", "soon"),
+                           ("LANDING_STORE_BRANCH", "-x"), ("LANDING_ROLE", "spare")):
             with self.subTest(key=key, value=value), self.assertRaises(ConfigError):
                 InstanceConfig.from_env({**env, key: value})
 
@@ -168,7 +168,7 @@ class StateTest(unittest.TestCase):
                 postponed_since={("b", "3" * 40): T0},
                 strikes=Strikes(2, {"4" * 40: 1}, {"5" * 40: 1}),
                 unserved={("c", "6" * 40)},
-                in_flight={"tip": "7" * 40, "base": "8" * 40},
+                in_flight=[{"tip": "7" * 40, "base": "8" * 40}],
                 last_landing_at=T0, restarts=[T0, T0 + 1], alerts={"stalled": T0},
                 counters={"bounces_total{reason=\"red\"}": 3})
             save_state(path, state)
@@ -230,10 +230,10 @@ class RoundTest(LoopFixture):
         git(self.gate, "push", "--quiet", "origin", f"{tip}:refs/heads/main")
         state_dir = Path(self.env["LANDING_STATE_DIR"])
         state_dir.mkdir(parents=True)
-        save_state(state_dir / "state.json", QueueState(in_flight={"tip": tip, "base": base}))
+        save_state(state_dir / "state.json", QueueState(in_flight=[{"tip": tip, "base": base}]))
         queue = self.queue()
         queue.start()
-        self.assertIsNone(queue.state.in_flight)
+        self.assertEqual(queue.state.in_flight, [])
         self.assertEqual(entry(self.store, "proj", "a").last_landed, (a, tip))
         steps = self.steps_run()
         queue.round()
@@ -244,10 +244,10 @@ class RoundTest(LoopFixture):
         state_dir = Path(self.env["LANDING_STATE_DIR"])
         state_dir.mkdir(parents=True)
         save_state(state_dir / "state.json",
-                   QueueState(in_flight={"tip": "9" * 40, "base": self.origin_main()}))
+                   QueueState(in_flight=[{"tip": "9" * 40, "base": self.origin_main()}]))
         queue = self.queue()
         queue.start()
-        self.assertIsNone(queue.state.in_flight)
+        self.assertEqual(queue.state.in_flight, [])
         self.assertEqual(queue.round().landed, [("a", a)])
 
     def test_a_closing_tip_origin_no_longer_serves_is_handled_once(self) -> None:
@@ -276,7 +276,7 @@ class RoundTest(LoopFixture):
         queue = self.queue()
         queue.start()
         self.assertEqual((queue.state.previous, queue.state.strikes.no_verdict,
-                          queue.state.in_flight), ({}, {}, None))
+                          queue.state.in_flight), ({}, {}, []))
         self.assertTrue(list(state_dir.glob("state.json.bad-*")))
         self.assertTrue(any("state" in d[1] for d in self.deliveries() if d[0] == "owner:queue"))
 
@@ -358,9 +358,21 @@ class PostponementTest(unittest.TestCase):
                          [("s", "submodule-unreadable"), ("g", "gate-error")])
         self.assertEqual(len(alerts), 1)
         self.assertIn("q", alerts[0])
-        # A snapshot no longer postponed is forgotten.
+        # A snapshot no longer requested is forgotten; one still requested
+        # (left for a later batch this round) keeps its first postponement.
+        state.arrivals[("q", "3" * 40)] = datetime.fromtimestamp(T0, timezone.utc)
         judge_postponed(state, [], T0 + 3700)
-        self.assertEqual(state.postponed_since, {})
+        self.assertEqual(list(state.postponed_since), [("q", "3" * 40)])
+
+    def test_the_queue_config_alert_reads_the_same_each_round(self) -> None:
+        from landing_queue.batch import Postponed
+        from landing_queue.run import judge_postponed
+        state = QueueState()
+        item = [Postponed("q", "3" * 40, "relative url", "queue-config")]
+        judge_postponed(state, item, T0)
+        _, first = judge_postponed(state, item, T0 + 3601)
+        _, second = judge_postponed(state, item, T0 + 3661)
+        self.assertEqual(first, second)
 
 
 class StatusTest(LoopFixture):
@@ -463,3 +475,344 @@ class NotifyTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NeverStuckTest(LoopFixture):
+    """The separate review's findings, one test each. Where a test stands
+    in for a failure no real input causes on demand (a kill between a
+    landing and its record, a store that fails one call), it replaces that
+    one function for that call, and says so."""
+
+    def owner_alerts(self) -> list[str]:
+        return [d[1] for d in self.deliveries() if d[0] == "owner:queue"]
+
+    def test_a_kill_after_the_push_and_before_the_record_loses_nothing(self) -> None:
+        # Stand-in: report_round raises as a SIGTERM there would.
+        from unittest import mock
+        from landing_queue import run as run_module
+        a = self.branch("a")
+        queue = self.queue()
+        queue.start()
+        with mock.patch.object(run_module, "report_round", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                queue.round()
+        saved = load_state(Path(self.env["LANDING_STATE_DIR"]) / "state.json")
+        self.assertEqual([b["tip"] for b in saved.in_flight], [self.origin_main()])
+        queue.stop()
+        again = self.queue()
+        again.start()
+        self.assertEqual(entry(self.store, "proj", "a").last_landed, (a, self.origin_main()))
+        self.assertEqual(again.state.in_flight, [])
+        self.assertIn(["host:a"], [d[:1] for d in self.deliveries()])
+
+    def test_a_landing_whose_record_failed_is_recorded_next_round(self) -> None:
+        # Stand-in: the registry write fails once, as a store outage would.
+        from unittest import mock
+        from landing_queue import report as report_module
+        from landing_queue.store import StoreError
+        a = self.branch("a")
+        queue = self.queue()
+        queue.start()
+        real = report_module.record_landing
+        calls = []
+
+        def flaky(*args, **kwargs):
+            calls.append(args)
+            if len(calls) == 1:
+                raise StoreError("the store is down")
+            return real(*args, **kwargs)
+
+        with mock.patch.object(report_module, "record_landing", flaky):
+            first = queue.round()
+            self.assertEqual(first.landed, [])
+            self.assertEqual(len(queue.state.in_flight), 1)
+            self.assertNotIn(("a", entry(self.store, "proj", "a").registered_at),
+                             queue.state.previous)
+            queue.round()
+        self.assertEqual(entry(self.store, "proj", "a").last_landed, (a, self.origin_main()))
+        self.assertEqual(queue.state.in_flight, [])
+
+    def test_a_carried_candidate_of_a_batch_in_flight_is_recorded(self) -> None:
+        small = self.branch("small")
+        git(self.seed, "switch", "--quiet", "-C", "big", small)
+        (self.seed / "big.txt").write_text("big\n")
+        git(self.seed, "add", "big.txt")
+        git(self.seed, "commit", "--quiet", "-m", "big")
+        git(self.seed, "push", "--quiet", "origin", "big")
+        git(self.seed, "switch", "--quiet", "main")
+        register(self.store, "proj", "big", session="host:big", registered_by="t",
+                 now=datetime.fromtimestamp(self.clock(), timezone.utc))
+        big = git(self.seed, "rev-parse", "big")
+        git(self.gate, "fetch", "--quiet", "origin")
+        base = git(self.gate, "rev-parse", "origin/main")
+        message = f"Merge branch 'big' into main\n\nSnapshot: {big}\n"
+        tip = git(self.gate, "commit-tree", "-p", base, "-p", big, "-m", message,
+                  git(self.gate, "rev-parse", f"{big}^{{tree}}"))
+        git(self.gate, "push", "--quiet", "origin", f"{tip}:refs/heads/main")
+        state_dir = Path(self.env["LANDING_STATE_DIR"])
+        state_dir.mkdir(parents=True)
+        now = datetime.fromtimestamp(self.clock(), timezone.utc)
+        save_state(state_dir / "state.json", QueueState(
+            in_flight=[{"tip": tip, "base": base}],
+            arrivals={("big", big): now, ("small", small): now}))
+        queue = self.queue()
+        queue.start()
+        self.assertEqual(entry(self.store, "proj", "small").last_landed, (small, tip))
+        self.assertEqual(entry(self.store, "proj", "big").last_landed, (big, tip))
+
+    def test_a_batch_in_flight_not_on_the_first_parent_history_is_abandoned(self) -> None:
+        a = self.branch("a")
+        queue = self.queue()
+        queue.start()
+        queue.round()  # a lands; its snapshot is a second parent, not first-parent
+        queue.state.in_flight = [{"tip": a, "base": git(self.gate, "rev-parse", f"{a}^")}]
+        queue.round()
+        self.assertEqual(queue.state.in_flight, [])
+        self.assertTrue(any("did not land" in line for line in self.logged))
+
+    def test_the_lease_alert_clears(self) -> None:
+        queue = self.queue()
+        queue.start()
+        url = git(self.records, "remote", "get-url", "origin")
+        queue.lease = None
+        git(self.records, "remote", "set-url", "origin", str(self.root / "missing.git"))
+        queue.round()
+        self.assertIn("lease", queue.state.alerts)
+        git(self.records, "remote", "set-url", "origin", url)
+        queue.round()
+        self.assertNotIn("lease", queue.state.alerts)
+
+    def test_a_failed_renewal_alerts_and_a_good_one_clears_it(self) -> None:
+        queue = self.queue()
+        queue.start()
+        url = git(self.records, "remote", "get-url", "origin")
+        git(self.records, "remote", "set-url", "origin", str(self.root / "missing.git"))
+        self.clock.now += queue.config.renew_every + 1
+        queue.round()
+        self.assertIn("lease", queue.state.alerts)
+        self.assertIsNotNone(queue.lease, "a renewal that failed keeps the lease it had")
+        git(self.records, "remote", "set-url", "origin", url)
+        self.clock.now += queue.config.renew_every + 1
+        queue.round()
+        self.assertNotIn("lease", queue.state.alerts)
+
+    def test_a_batch_is_saved_in_flight_before_its_gate_runs(self) -> None:
+        # Stand-in: the gate is wrapped to read the state file as a kill
+        # during the gate would leave it.
+        from unittest import mock
+        from landing_queue.gate import GateRunner
+        self.branch("a")
+        queue = self.queue()
+        queue.start()
+        seen = []
+        real = GateRunner.run
+
+        def run(runner, tip, base):
+            saved = load_state(Path(self.env["LANDING_STATE_DIR"]) / "state.json")
+            seen.append([b["tip"] for b in saved.in_flight])
+            return real(runner, tip, base)
+
+        with mock.patch.object(GateRunner, "run", run):
+            queue.round()
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(len(seen[0]), 1, "the batch is in the saved state during its gate")
+
+    def test_a_failed_round_alert_clears_on_a_good_round(self) -> None:
+        from unittest import mock
+        queue = self.queue()
+        queue.start()
+        with mock.patch.object(queue, "_round", side_effect=RuntimeError("boom")):
+            queue.round()
+        self.assertIn("failed:RuntimeError", queue.state.alerts)
+        queue.round()
+        self.assertNotIn("failed:RuntimeError", queue.state.alerts)
+
+    def test_the_restart_alert_clears_once_the_hour_passes(self) -> None:
+        start = self.clock.now
+        for minute in range(4):
+            self.clock.now = start + minute * 60
+            queue = self.queue()
+            queue.start()
+            if minute < 3:
+                queue.stop()
+        self.assertIn("restarts", queue.state.alerts)
+        self.clock.now = start + 3700
+        queue.round()
+        self.assertNotIn("restarts", queue.state.alerts)
+
+    def test_a_round_line_alert_clears_when_it_does_not_recur(self) -> None:
+        self.branch("infra", {"INFRA": "x"})
+        queue = self.queue()
+        queue.start()
+        queue.round()
+        self.assertTrue(any(key.startswith("round:") for key in queue.state.alerts))
+        git(self.seed, "switch", "--quiet", "infra")
+        git(self.seed, "rm", "--quiet", "INFRA")
+        git(self.seed, "commit", "--quiet", "-m", "fixed")
+        git(self.seed, "push", "--quiet", "origin", "infra")
+        git(self.seed, "switch", "--quiet", "main")
+        queue.round()
+        self.assertFalse(any(key.startswith("round:") for key in queue.state.alerts))
+
+    def test_an_undelivered_alert_is_tried_again(self) -> None:
+        queue = self.queue(LANDING_ALERT_TO="-not-an-address")
+        queue.start()
+        queue._alert("x", "something")
+        self.assertNotIn("x", queue.state.alerts)
+
+    def test_a_metrics_file_that_cannot_be_written_alerts_and_does_not_stop(self) -> None:
+        blocker = self.root / "blocker"
+        blocker.write_text("a file where a directory should be")
+        queue = self.queue(LANDING_METRICS_FILE=str(blocker / "landing.prom"))
+        queue.start()
+        report = queue.round()
+        self.assertTrue(report.leased)
+        self.assertIn("metrics", queue.state.alerts)
+
+    def test_metrics_are_written_when_the_forge_is_unreachable(self) -> None:
+        queue = self.queue()
+        queue.start()
+        git(self.gate, "remote", "set-url", "origin", str(self.root / "missing.git"))
+        metrics = Path(self.env["LANDING_METRICS_FILE"])
+        if metrics.exists():
+            metrics.unlink()
+        queue.round()
+        self.assertIn("landing_queue_depth", metrics.read_text())
+
+    def test_a_plugin_naming_another_landing_branch_stops_the_round(self) -> None:
+        self.branch("a")
+        queue = self.queue(LANDING_BRANCH="agents")
+        git(self.seed, "push", "--quiet", "origin", "main:agents")
+        queue.start()
+        queue.round()
+        self.assertIn("plugin-branch", queue.state.alerts)
+        self.assertEqual(self.steps_run(), 0)
+
+    def test_tick_renews_the_lease_when_due(self) -> None:
+        queue = self.queue()
+        queue.start()
+        before = queue.lease.expires_at
+        self.clock.now += queue.config.renew_every + 1
+        queue.tick()
+        self.assertGreater(queue.lease.expires_at, before)
+
+    def test_a_stall_after_a_recent_landing_does_not_alert(self) -> None:
+        queue = self.queue()
+        queue.start()
+        now = int(self.clock())
+        arrived = datetime.fromtimestamp(now - 7200, timezone.utc)
+        queue._waiting = [("x", "1" * 40, arrived)]
+        queue._not_waiting_on_us = set()
+        queue.state.last_landing_at = now - 600
+        queue._check_stall(now)
+        self.assertNotIn("stalled", queue.state.alerts)
+        queue.state.last_landing_at = now - 3700
+        queue._check_stall(now)
+        self.assertIn("stalled", queue.state.alerts)
+
+    def test_postponed_and_deferred_candidates_do_not_count_as_stalled(self) -> None:
+        queue = self.queue()
+        queue.start()
+        now = int(self.clock())
+        queue._waiting = [("x", "1" * 40, datetime.fromtimestamp(now - 7200, timezone.utc))]
+        queue._not_waiting_on_us = {("x", "1" * 40)}
+        queue._check_stall(now)
+        self.assertNotIn("stalled", queue.state.alerts)
+
+    def test_a_closing_tip_not_served_counts_as_handled(self) -> None:
+        git(self.seed, "switch", "--quiet", "-C", "gone", "main")
+        (self.seed / "gone.txt").write_text("x\n")
+        git(self.seed, "add", "gone.txt")
+        git(self.seed, "commit", "--quiet", "-m", "never pushed")
+        never = git(self.seed, "rev-parse", "HEAD")
+        git(self.seed, "switch", "--quiet", "main")
+        register(self.store, "proj", "gone", session="host:gone", registered_by="t",
+                 now=datetime.fromtimestamp(self.clock(), timezone.utc))
+        close(self.store, "proj", "gone", never)
+        queue = self.queue()
+        queue.start()
+        queue.round()
+        registered = entry(self.store, "proj", "gone").registered_at
+        self.assertEqual(queue.state.previous.get(("gone", registered)), never)
+
+
+class StandbyTest(LoopFixture):
+    def primary(self) -> Queue:
+        return self.queue(LANDING_INSTANCE="gate@primary",
+                          LANDING_STATE_DIR=str(self.root / "state-primary"))
+
+    def standby(self) -> Queue:
+        return self.queue(LANDING_INSTANCE="gate@standby", LANDING_ROLE="standby",
+                          LANDING_STATE_DIR=str(self.root / "state-standby"))
+
+    def test_a_standby_leaves_a_released_lease_to_the_primary_for_a_ttl(self) -> None:
+        primary = self.primary()
+        primary.start()
+        primary.stop()  # releases the lease, as on a restart
+        standby = self.standby()
+        standby.start()
+        self.assertIsNone(standby.lease)
+        self.clock.now += 600
+        self.assertFalse(standby.round().leased)
+        self.clock.now += 1300
+        self.assertTrue(standby.round().leased)
+
+    def test_the_standby_hands_the_lease_back_to_a_waiting_primary(self) -> None:
+        other = ProcessIdentity(host="other", machine="f" * 32, pidns="4026531836", pid=1, start=1)
+        acquire(self.store, "proj", "gate@old", other, int(self.clock()), 1800)
+        self.clock.now += 1900
+        standby = self.standby()
+        standby.start()
+        self.assertIsNotNone(standby.lease, "the standby takes over an expired lease")
+        primary = self.primary()
+        primary.start()
+        self.assertIsNone(primary.lease)
+        self.clock.now += 60
+        self.assertFalse(standby.round().leased, "the standby hands the lease back")
+        self.clock.now += 60
+        self.assertTrue(primary.round().leased)
+
+    def test_the_holder_s_own_heartbeat_is_read_whatever_its_ttl(self) -> None:
+        other = ProcessIdentity(host="other", machine="f" * 32, pidns="4026531836", pid=1, start=1)
+        acquire(self.store, "proj", "gate@primary", other, int(self.clock()), 7200)
+        self.clock.now += 16 * 60
+        standby = self.standby()
+        standby.start()
+        self.assertIn("primary-stale", standby.state.alerts)
+
+    def test_an_agent_harbor_lease_s_heartbeat_is_read(self) -> None:
+        # agent-harbor's lease: a commit with no lease file, the holder and
+        # heartbeat in its message. Ten minutes old, it is live (900 s), and
+        # not stale: no takeover and no alert. Read with the standby's own
+        # ttl instead, the heartbeat would look 25 minutes old.
+        now = int(self.clock())
+        empty = git(self.records, "hash-object", "-t", "tree", "--stdin", "-w")
+        commit = git(self.records, "commit-tree", empty, "-m",
+                     f"agent-harbor lease\n\nholder=bare-4:123\nheartbeat={now}")
+        git(self.records, "push", "--quiet", "origin", f"{commit}:refs/landing/proj/lease")
+        self.clock.now += 10 * 60
+        standby = self.standby()
+        standby.start()
+        self.assertIsNone(standby.lease)
+        self.assertNotIn("primary-stale", standby.state.alerts)
+
+
+class StatusWritesTest(LoopFixture):
+    def test_an_idle_queue_does_not_rewrite_its_status_every_round(self) -> None:
+        # Stand-in: write_status is counted, to see how often it is called.
+        from unittest import mock
+        from landing_queue import run as run_module
+        queue = self.queue()
+        queue.start()
+        writes = []
+        real = run_module.write_status
+        with mock.patch.object(run_module, "write_status",
+                               lambda *a, **k: (writes.append(1), real(*a, **k))):
+            queue.round()
+            first = len(writes)
+            self.clock.now += 60
+            queue.round()
+            self.assertEqual(len(writes), first, "nothing changed: nothing written")
+            self.clock.now += 700
+            queue.round()
+            self.assertGreater(len(writes), first, "refreshed after ten minutes")

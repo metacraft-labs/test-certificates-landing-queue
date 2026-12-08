@@ -110,6 +110,7 @@ def report_round(
     gate_host: str | None = None,
     notice_budget: float = NOTICE_BUDGET,
     extra_records: Sequence[BounceRecord] = (),
+    failed: set[tuple[str, str]] | None = None,
 ) -> list[str]:
     """Record the round's landings and bounces, and send their notices.
 
@@ -126,6 +127,9 @@ def report_round(
         gate_host: The host the gates ran on (default: this host).
         extra_records: Bounce records the caller made (a snapshot postponed
             too long), written and announced with the others.
+        failed: Receives each ``(branch, snapshot)`` whose landing or bounce
+            could not be recorded, so the caller does not count it handled
+            and tries again.
         notice_budget: Seconds all the notices together may take. Each
             may take the plug-in's timeout twice (the session, then its
             manager), so a notifier that hangs would otherwise hold the
@@ -161,11 +165,15 @@ def report_round(
         if merge is None:
             alerts.append(f"{branch} at {snapshot[:12]} was reported landed, but "
                           f"{landing_branch} does not contain it: not recorded")
+            if failed is not None:
+                failed.add((branch, snapshot))
             continue
         try:
             record_landing(store, repo, branch, snapshot, merge, now)
         except (RegistryError, StoreError, ValueError) as error:
             alerts.append(f"cannot record the landing of {branch} at {snapshot[:12]}: {error}")
+            if failed is not None:
+                failed.add((branch, snapshot))
             continue
         tell(branch, f"{repo}: {branch} at {snapshot[:12]} landed on {landing_branch} as "
                      f"{merge[:12]}", "its landing")
@@ -191,6 +199,8 @@ def report_round(
         except BounceError as error:
             alerts.append(f"cannot record the bounce of {record.branch} at "
                           f"{record.snapshot[:12]} ({record.reason}): {error}")
+            if failed is not None:
+                failed.add((record.branch, record.snapshot))
             continue
         against = (f" against {landing_branch} {kept.tried_against[:12]}"
                    if kept.tried_against else "")

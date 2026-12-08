@@ -20,10 +20,13 @@ every round and at each gate, so a restart resumes where the queue was
     Closing tips origin no longer serves that were already reported, so the
     report is made once.
 ``in_flight``
-    The batch being gated: its tip and base. A restart that finds the tip
-    on the landing branch records the batch as landed; otherwise it
-    abandons it, and the candidates are collected again. The queue never
-    pushes outside a gate, so nothing half-checked can land.
+    The batches gated and not yet recorded, each its tip and base: the one
+    being gated, and any that landed before their landing was recorded
+    (policy "Never Stuck": a batch stays in flight until its landing is
+    recorded). Each round, and each restart, first settles them: a tip on
+    the landing branch's first-parent history is recorded as landed; any
+    other is abandoned, and its candidates are collected again. The queue
+    never pushes outside a gate, so nothing half-checked can land.
 ``last_landing_at``, ``restarts``, ``alerts``, ``counters``
     For the alerts and metrics: the last landing, the restarts of the last
     hour, each raised alert with when it was raised, and the counters the
@@ -61,7 +64,7 @@ class QueueState:
     postponed_since: dict[tuple[str, str], int] = field(default_factory=dict)
     strikes: Strikes = field(default_factory=Strikes)
     unserved: set[tuple[str, str]] = field(default_factory=set)
-    in_flight: dict[str, str] | None = None
+    in_flight: list[dict[str, str]] = field(default_factory=list)
     last_landing_at: int | None = None
     restarts: list[int] = field(default_factory=list)
     alerts: dict[str, int] = field(default_factory=dict)
@@ -84,7 +87,7 @@ def to_json(state: QueueState) -> dict:
         "postponed_since": _pairs(state.postponed_since),
         "strikes": state.strikes.to_json(),
         "unserved": sorted([a, b] for a, b in state.unserved),
-        "in_flight": state.in_flight,
+        "in_flight": list(state.in_flight),
         "last_landing_at": state.last_landing_at,
         "restarts": list(state.restarts),
         "alerts": dict(state.alerts),
@@ -97,11 +100,11 @@ def from_json(data: Any) -> QueueState:
     try:
         if not isinstance(data, dict) or data.get("schema") != SCHEMA:
             raise StateError(f"not a {SCHEMA} file")
-        in_flight = data.get("in_flight")
-        if in_flight is not None and not (
-                isinstance(in_flight, dict) and all(isinstance(in_flight.get(k), str)
-                                                    for k in ("tip", "base"))):
-            raise StateError("in_flight must hold a tip and a base")
+        in_flight = data.get("in_flight") or []
+        if not isinstance(in_flight, list) or not all(
+                isinstance(item, dict) and all(isinstance(item.get(k), str)
+                                               for k in ("tip", "base")) for item in in_flight):
+            raise StateError("in_flight must be a list of batches, each with a tip and a base")
         return QueueState(
             previous={(str(a), str(b)): str(v) for a, b, v in data.get("previous", [])},
             arrivals={(str(a), str(b)): datetime.fromisoformat(v)
@@ -110,7 +113,7 @@ def from_json(data: Any) -> QueueState:
                              for a, b, v in data.get("postponed_since", [])},
             strikes=Strikes.from_json(data.get("strikes", {})),
             unserved={(str(a), str(b)) for a, b in data.get("unserved", [])},
-            in_flight=dict(in_flight) if in_flight else None,
+            in_flight=[{"tip": item["tip"], "base": item["base"]} for item in in_flight],
             last_landing_at=(int(data["last_landing_at"])
                              if data.get("last_landing_at") is not None else None),
             restarts=[int(t) for t in data.get("restarts", [])],

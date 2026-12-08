@@ -4,39 +4,50 @@
 (``deploy/landing-queue@.service``). Each **round**:
 
 1. pings the service watchdog, and takes or renews the queue lease
-   (:mod:`landing_queue.lease`). An instance that does not hold it is the
-   **standby**: it gates nothing, and alerts when the holder's heartbeat is
-   more than 15 minutes old (Q9). It takes over only a lease that expired
-   or whose holder is provably gone;
-2. fetches the landing branch, alerting when the forge cannot be reached
+   (:mod:`landing_queue.lease`). An instance that does not hold it gates
+   nothing and writes no status record; it alerts when the holder's
+   heartbeat is more than 15 minutes old (Q9). A **standby**
+   (``LANDING_ROLE=standby``) takes over only a lease that has expired, or
+   one released and left unclaimed for a whole ttl (a primary that
+   restarts takes its own released lease back within seconds), and hands
+   the lease back as soon as the primary shows it is waiting for it;
+2. settles the batches in flight: a gated batch whose landing was not yet
+   recorded is recorded now if its tip is on the landing branch, and
+   abandoned otherwise;
+3. fetches the landing branch, alerting when the forge cannot be reached
    (Q9), and reads the plug-in from its tip, keeping the last valid one
    when the tip's is invalid;
-3. collects the registered branches' requests (:mod:`landing_queue.collect`)
+4. collects the registered branches' requests (:mod:`landing_queue.collect`)
    and records a closing tip that origin no longer serves as handled, with
    one report to its session;
-4. lands a batch (:func:`landing.land`) through a :class:`gate.GateRunner`,
-   with the merge phase under one deadline;
-5. bounces a snapshot postponed for an hour (:func:`judge_postponed`), and
+5. lands a batch (:func:`landing.land`) through a :class:`gate.GateRunner`,
+   each merge phase under its own deadline;
+6. bounces a snapshot postponed for an hour (:func:`judge_postponed`), and
    records and announces the round (:func:`report.report_round`);
-6. remembers what it handled, raises or clears its alerts, and writes the
-   metrics and the status record.
+7. remembers what it handled, and writes the metrics and the status record.
 
-Everything a restart needs is in the state file (:mod:`landing_queue.state`),
-saved after each round and around each gate. A restart that finds the batch
-in flight on the landing branch records it as landed; otherwise it abandons
-it (policy "Never Stuck"). The only push is the gate's own compare-and-swap,
-so nothing half-checked can land.
+The watchdog is pinged, and the lease renewed when due, before each merge
+phase, after each gate, on every poll of a gate, and before the round's
+notices. Everything a restart needs is in the state file
+(:mod:`landing_queue.state`), saved after each round and around each gate.
+A batch stays in flight until its landing is recorded (policy "Never
+Stuck"); the only push is the gate's own compare-and-swap, so nothing
+half-checked can land.
 
 **Alerts (Q9)** go to the instance's ``LANDING_ALERT_TO`` through the
 plug-in's notify command, each **once, until it clears**:
 
-* a candidate waiting 60 minutes with no landing (deferred candidates, and
-  postponed ones, are not counted: they are not waiting on the queue);
+* a candidate waiting 60 minutes with no landing (deferred and postponed
+  candidates are not counted: they are not waiting on the queue);
 * more than 3 restarts in an hour;
 * the forge cannot be reached;
 * the standby's: the primary's heartbeat is more than 15 minutes old;
-* and the round's own lines: a queue error, a strike, an undelivered
-  notice, an invalid plug-in or registry entry.
+* the lease cannot be read or written; the gate checkout cannot be
+  trusted; the plug-in is invalid or names another landing branch;
+* and the round's own lines: a strike, a queue error, an undelivered
+  notice, an unreadable registry entry.
+
+An alert that cannot be delivered is tried again the next round.
 
 **Instance configuration (Q8)** comes from the environment, which the unit
 fills from a private instance file (``deploy/instance.env.example``): the
@@ -58,21 +69,21 @@ from landing_queue import gitcmd
 from landing_queue.batch import Postponed
 from landing_queue.bounces import BounceRecord, from_postponed
 from landing_queue.collect import collect, fetch_commits, fetch_tips
-from landing_queue.gate import GateOutcome, GateRunner
+from landing_queue.gate import LANDED, GateOutcome, GateRunner
 from landing_queue.hold import HoldKeeper
 from landing_queue.landing import LandingError, LandingResult, fetch_landing_tip, land
 from landing_queue.lease import (
-    AGENT_HARBOR_LEASE_STALE, MAX_RENEW_INTERVAL, Lease, LeaseError, LeaseHeld, LeaseLost,
-    acquire, release, renew,
+    MAX_RENEW_INTERVAL, Lease, LeaseError, LeaseHeld, LeaseLost, acquire, release, renew,
 )
+from landing_queue.lease import read as read_lease
 from landing_queue.notices import NotifySettings, send
 from landing_queue.plugin import Plugin, PluginError, load_plugin
 from landing_queue.processes import local_identity
 from landing_queue.refnames import is_branch_name, is_repo_name
-from landing_queue.registry import BranchEntry, entries as registry_entries
+from landing_queue.registry import BranchEntry, RegistryError, entries as registry_entries
 from landing_queue.report import report_round
 from landing_queue.state import QueueState, StateError, load_state, save_state
-from landing_queue.statusrec import RECENT, write_status
+from landing_queue.statusrec import RECENT, StatusError, read_status, write_status
 from landing_queue.store import RecordStore, StoreError
 
 #: How long a snapshot may stay postponed before it is bounced, in seconds.
@@ -83,8 +94,17 @@ STALL_LIMIT = 3600
 RESTART_LIMIT = 3
 #: How old the primary's heartbeat may be before the standby alerts.
 HEARTBEAT_LIMIT = 900
-#: The merge phase's deadline, as a whole, in seconds.
-MERGE_BUDGET = 900.0
+#: How long each merge phase may take, in seconds. Well inside the
+#: watchdog's 15 minutes, which is pinged before and after each phase.
+MERGE_BUDGET = 600.0
+#: The shortest lease ttl: longer than a merge phase with its fetches, the
+#: longest stretch between two renewals outside a gate.
+MIN_LEASE_TTL = 1200
+#: How often the status record is rewritten when nothing changed, so a
+#: reader can tell a live queue from a dead one.
+STATUS_REFRESH = 600
+
+ROLES = ("primary", "standby")
 
 
 class ConfigError(Exception):
@@ -103,6 +123,7 @@ class InstanceConfig:
             restarts, different for the primary and the standby.
         state_dir: The state file, gate logs and work directories
             (``LANDING_STATE_DIR``).
+        role: ``primary`` (the default) or ``standby`` (``LANDING_ROLE``).
         landing_branch: The branch whose tip holds the plug-in
             (``LANDING_BRANCH``, ``agents`` by default); the plug-in's own
             ``landing_branch`` must agree.
@@ -114,8 +135,8 @@ class InstanceConfig:
         metrics_file: The node_exporter textfile, or none.
         interval: Seconds between rounds (``LANDING_INTERVAL``, 60).
         lease_ttl: The lease's time to live (``LANDING_LEASE_TTL``, 1800,
-            at least 300); it is renewed every third of it, at most every
-            10 minutes.
+            at least :data:`MIN_LEASE_TTL`); renewed every third of it, at
+            most every 10 minutes.
         max_staleness: R3's limit (``LANDING_MAX_STALENESS_HOURS``, 24).
         unit_file: The installed unit, for Q7's check (``LANDING_UNIT_FILE``).
     """
@@ -125,6 +146,7 @@ class InstanceConfig:
     store: Path
     instance: str
     state_dir: Path
+    role: str = "primary"
     landing_branch: str = "agents"
     remote: str = "origin"
     store_branch: str | None = None
@@ -169,6 +191,10 @@ class InstanceConfig:
                 raise ConfigError(f"{name} must be at least {minimum}, not {parsed}")
             return parsed
 
+        def path(name: str) -> Path | None:
+            value = optional(name)
+            return Path(os.path.expanduser(value)) if value else None
+
         repo = required("LANDING_REPO")
         if not is_repo_name(repo):
             raise ConfigError(f"LANDING_REPO {repo!r} is not a repository name")
@@ -179,13 +205,16 @@ class InstanceConfig:
         remote = optional("LANDING_REMOTE") or "origin"
         if remote.startswith("-"):
             raise ConfigError(f"LANDING_REMOTE {remote!r} is not a remote name")
-        path = lambda name: Path(os.path.expanduser(v)) if (v := optional(name)) else None  # noqa: E731
+        role = optional("LANDING_ROLE") or "primary"
+        if role not in ROLES:
+            raise ConfigError(f"LANDING_ROLE must be one of {', '.join(ROLES)}, not {role!r}")
         return cls(
             repo=repo,
             checkout=Path(os.path.expanduser(required("LANDING_CHECKOUT"))),
             store=Path(os.path.expanduser(required("LANDING_STORE"))),
             instance=required("LANDING_INSTANCE"),
             state_dir=Path(os.path.expanduser(required("LANDING_STATE_DIR"))),
+            role=role,
             landing_branch=optional("LANDING_BRANCH") or "agents",
             remote=remote,
             store_branch=optional("LANDING_STORE_BRANCH"),
@@ -193,7 +222,7 @@ class InstanceConfig:
             alert_to=optional("LANDING_ALERT_TO"),
             metrics_file=path("LANDING_METRICS_FILE"),
             interval=number("LANDING_INTERVAL", 60, 1),
-            lease_ttl=number("LANDING_LEASE_TTL", 1800, 300),
+            lease_ttl=number("LANDING_LEASE_TTL", 1800, MIN_LEASE_TTL),
             max_staleness=timedelta(hours=number("LANDING_MAX_STALENESS_HOURS", 24, 1)),
             unit_file=path("LANDING_UNIT_FILE"),
         )
@@ -244,14 +273,17 @@ def judge_postponed(
     one postponed for :data:`POSTPONE_LIMIT` seconds is bounced, as
     ``submodule-unreadable`` (a submodule remote that cannot be read) or
     ``gate-error`` (a git failure on it). A ``queue-config`` postponement is
-    the queue's configuration at fault, so it alerts instead. Snapshots no
-    longer postponed are forgotten.
+    the queue's configuration at fault, so it alerts instead. A snapshot
+    keeps its first postponement while it is still requested (in
+    ``state.arrivals``), even in a round that did not reach it (it was
+    left for a later batch); one no longer requested is forgotten.
 
     Returns:
         The snapshots to bounce, each with its reason, and alert lines.
     """
     current = {(item.branch, item.snapshot): item for item in postponed}
-    for key in [key for key in state.postponed_since if key not in current]:
+    for key in [key for key in state.postponed_since
+                if key not in current and key not in state.arrivals]:
         del state.postponed_since[key]
     bounce: list[tuple[Postponed, str]] = []
     alerts: list[str] = []
@@ -260,9 +292,9 @@ def judge_postponed(
         if now - since < POSTPONE_LIMIT:
             continue
         if item.kind == "queue-config":
-            alerts.append(f"{item.branch} at {item.snapshot[:12]} has been postponed for "
-                          f"{(now - since) // 60} min by the queue's own configuration: "
-                          f"{item.detail}")
+            # Worded the same each round, so it is one alert until it clears.
+            alerts.append(f"{item.branch} at {item.snapshot[:12]} has been postponed for an "
+                          f"hour by the queue's own configuration: {item.detail}")
             continue
         bounce.append((item, "gate-error" if item.kind == "git-failure"
                        else "submodule-unreadable"))
@@ -272,9 +304,15 @@ def judge_postponed(
 
 def _merges(checkout: Path, base: str, tip: str) -> list[tuple[str, str]]:
     """The candidates a batch tip merged onto ``base``, as ``(branch,
-    snapshot)``, from its merge commits (second parent and message)."""
+    snapshot)``, from its merge commits (second parent and subject).
+
+    Raises:
+        gitcmd.GitError: git failed.
+    """
     done = gitcmd.run(checkout, "log", "--first-parent", "--format=%P%x00%B%x01",
                       f"{base}..{tip}", timeout=60)
+    if done.returncode != 0:
+        raise gitcmd.GitError(f"cannot read the merges of {tip[:12]}: {gitcmd.text(done.stderr)}")
     found = []
     for record in gitcmd.text(done.stdout).split("\x01"):
         parents, _, message = record.strip().partition("\0")
@@ -287,6 +325,11 @@ def _merges(checkout: Path, base: str, tip: str) -> list[tuple[str, str]]:
         if branch:
             found.append((branch, ids[1]))
     return list(reversed(found))
+
+
+def _contains(checkout: Path, descendant: str, ancestor: str) -> bool:
+    done = gitcmd.run(checkout, "merge-base", "--is-ancestor", ancestor, descendant, timeout=60)
+    return done.returncode == 0
 
 
 class Queue:
@@ -308,12 +351,12 @@ class Queue:
         self._log = log
         self._poll = poll
         self._environ = os.environ if environ is None else environ
-        self.store = RecordStore(config.store, branch=config.store_branch or "latest")
-        if config.store_branch is None:
+        branch = config.store_branch
+        if branch is None:
             found = gitcmd.try_git(config.store, "symbolic-ref", "--quiet", "--short",
                                    "refs/remotes/origin/HEAD")
-            if found and found.startswith("origin/"):
-                self.store = RecordStore(config.store, branch=found[len("origin/"):])
+            branch = found[len("origin/"):] if found and found.startswith("origin/") else "latest"
+        self.store = RecordStore(config.store, branch=branch)
         self.state_path = config.state_dir / "state.json"
         self.state = QueueState()
         self.identity = local_identity()
@@ -326,51 +369,66 @@ class Queue:
         self._started = False
         self._stopped = False
         self._status: dict = {}
-        self._gate_started: float | None = None
+        self._status_key: object = None
+        self._status_written = 0
+        self._waiting: list[tuple[str, str, datetime]] = []
+        self._released_seen: int | None = None
 
     # --- life cycle ---------------------------------------------------------
 
     def start(self) -> None:
-        """Load the state, count the restart, and tell systemd it is ready."""
+        """Load the state, count the restart, tell systemd it is ready, and
+        take the lease (settling any batch in flight)."""
         self.config.state_dir.mkdir(parents=True, exist_ok=True)
         now = int(self._clock())
-        self._read_plugin_locally()
         try:
             self.state = load_state(self.state_path)
+            state_error = None
         except StateError as error:
             aside = self.state_path.with_name(f"{self.state_path.name}.bad-{now}")
             os.replace(self.state_path, aside)
             self.state = QueueState()
-            self._alert("state", f"the state file could not be read ({error}); it was moved "
-                        f"to {aside} and the queue starts afresh (strikes and arrivals lost)")
+            state_error = f"{error}; it was moved to {aside}"
         self.state.restarts = [t for t in self.state.restarts if now - t < 3600] + [now]
-        if len(self.state.restarts) > RESTART_LIMIT:
-            self._alert("restarts", f"the queue restarted {len(self.state.restarts)} times "
-                        "in the last hour")
-        else:
-            self._clear("restarts")
         self._started = True
-        # Take the lease now, so a batch in flight at the last stop is
-        # settled before anything else; a standby just stands by.
-        self._hold_lease(now)
         self._save()
+        # Ready before anything that reaches the network, so a slow forge
+        # cannot make systemd kill the start; the watchdog covers the rest.
         sd_notify("READY=1", self._environ)
+        self._read_plugin_at_start()
+        self._seed_status()
+        if state_error is not None:
+            self._alert("state", f"the state file could not be read ({state_error}), and the "
+                        "queue starts afresh: strikes and arrivals are lost")
+        self._check_restarts(now)
+        if self._hold_lease(now):
+            self._settle_in_flight(now)
+        self._save()
 
     def stop(self) -> None:
         """Release the hold and the lease, and save the state. Idempotent."""
         if self._stopped or not self._started:
             return
         self._stopped = True
-        now = self._clock()
-        if self.keeper is not None:
-            self.keeper.release(now)
-        if self.lease is not None:
-            try:
-                release(self.store, self.config.repo, self.lease, self.config.lease_ttl)
-            except (LeaseError, StoreError) as error:
-                self._log(f"cannot release the lease: {error}")
-            self.lease = None
-        self._save()
+        # A second signal while stopping must not cut the release short.
+        try:
+            previous = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        except ValueError:
+            previous = None  # not the main thread
+        try:
+            now = self._clock()
+            if self.keeper is not None:
+                self.keeper.release(now)
+            if self.lease is not None:
+                try:
+                    release(self.store, self.config.repo, self.lease, self.config.lease_ttl)
+                except (LeaseError, StoreError) as error:
+                    self._log(f"cannot release the lease: {error}")
+                self.lease = None
+            self._save()
+        finally:
+            if previous is not None:
+                signal.signal(signal.SIGTERM, previous)
 
     def run_forever(self) -> None:
         """Run rounds until SIGTERM or SIGINT, then stop cleanly."""
@@ -401,13 +459,12 @@ class Queue:
         report = RoundReport()
         sd_notify("WATCHDOG=1", self._environ)
         now = int(self._clock())
-        if not self._hold_lease(now):
-            self._write_metrics(now, [])
-            self._save()
-            return report
-        report.leased = True
         try:
-            self._round(report, now)
+            self._check_restarts(now)
+            if self._hold_lease(now):
+                report.leased = True
+                self._settle_in_flight(now)
+                self._round(report, now)
         except Exception as error:  # noqa: BLE001 - never stuck: alert, and go on next round
             self._alert(f"failed:{type(error).__name__}",
                         f"the round failed ({type(error).__name__}): {error}")
@@ -416,12 +473,13 @@ class Queue:
             for key in [key for key in self.state.alerts if key.startswith("failed:")]:
                 self._clear(key)
         finally:
-            self.state.in_flight = None
+            self._write_metrics(now)
             self._save()
         return report
 
     def tick(self) -> None:
-        """Called while a gate runs: ping the watchdog, renew the lease."""
+        """Called before each merge phase, after each gate, on each poll of a
+        gate and before the notices: ping the watchdog, renew the lease."""
         sd_notify("WATCHDOG=1", self._environ)
         now = self._clock()
         if self.lease is not None and now - self._renewed_at >= self.config.renew_every:
@@ -432,35 +490,38 @@ class Queue:
             except (LeaseLost, LeaseError, StoreError) as error:
                 # The gate's own compare-and-swap keeps the landing safe; the
                 # next round takes the lease again or stands by.
-                self._log(f"cannot renew the lease during a gate: {error}")
+                self._log(f"cannot renew the lease: {error}")
 
     def _hold_lease(self, now: int) -> bool:
         config = self.config
         try:
-            if self.lease is None:
-                self.lease = acquire(self.store, config.repo, config.instance, self.identity,
-                                     now, config.lease_ttl)
-                self._renewed_at = now
-                if self.lease.reclaimed:
-                    self.state.count(f"lease_reclaims:{self.lease.reclaimed}")
-                    self._log(f"took over the lease ({self.lease.reclaimed})")
-                self._clear("primary-stale")
-                self._on_first_lease(now)
-            elif now - self._renewed_at >= config.renew_every:
-                self.lease = renew(self.store, config.repo, self.lease, now, config.lease_ttl)
-                self._renewed_at = now
+            if self.lease is not None:
+                if config.role == "standby" and self._primary_waiting(now):
+                    self._log("the primary is waiting: handing the lease back")
+                    release(self.store, config.repo, self.lease, config.lease_ttl)
+                    self.lease = None
+                    return False
+                if now - self._renewed_at >= config.renew_every:
+                    self.lease = renew(self.store, config.repo, self.lease, now, config.lease_ttl)
+                    self._renewed_at = now
+                self._clear("lease")
+                return True
+            if config.role == "standby" and not self._may_take_over(now):
+                return False
+            self.lease = acquire(self.store, config.repo, config.instance, self.identity,
+                                 now, config.lease_ttl)
+            self._renewed_at = now
+            self._released_seen = None
+            if self.lease.reclaimed:
+                self.state.count(f"lease_reclaims:{self.lease.reclaimed}")
+                self._log(f"took over the lease ({self.lease.reclaimed})")
+            self._clear("primary-stale")
+            self._clear("lease")
+            self._on_first_lease()
             return True
         except LeaseHeld as held:
-            other = held.lease
-            window = AGENT_HARBOR_LEASE_STALE if other.foreign else config.lease_ttl
-            heartbeat = other.expires_at - window
-            if now - heartbeat > HEARTBEAT_LIMIT:
-                self._alert("primary-stale",
-                            f"standby {config.instance} on {self.host}: the primary "
-                            f"{other.holder}'s heartbeat is {(now - heartbeat) // 60} min old; "
-                            "the standby takes over once its lease expires")
-            else:
-                self._clear("primary-stale")
+            self._clear("lease")
+            self._standing_by(held.lease, now)
             return False
         except LeaseLost as error:
             self._log(str(error))
@@ -470,39 +531,117 @@ class Queue:
             self._alert("lease", f"the lease cannot be read or written: {error}")
             return False
 
-    def _on_first_lease(self, now: int) -> None:
-        """Once this process holds the lease: clear what a previous run left."""
+    def _may_take_over(self, now: int) -> bool:
+        """For a standby: whether the lease may be taken now. A released
+        lease is left to the primary for a whole ttl, since a primary that
+        restarts takes it back at once; an expired one may be taken."""
+        held = read_lease(self.store, self.config.repo, self.config.lease_ttl)
+        if held is None or held.expires_at != 0:
+            self._released_seen = None
+            return True  # free, or live (refused by acquire), or expired
+        if self._released_seen is None:
+            self._released_seen = now
+        return now - self._released_seen >= self.config.lease_ttl
+
+    def _standing_by(self, other: Lease, now: int) -> None:
+        """Not the holder: alert on a stale primary; a primary waiting for
+        its lease back says so, for the standby to hand it back."""
+        config = self.config
+        heartbeat = other.renewed_at if other.renewed_at is not None else (
+            other.expires_at - config.lease_ttl)
+        if now - heartbeat > HEARTBEAT_LIMIT:
+            self._alert("primary-stale",
+                        f"{config.role} {config.instance} on {self.host}: the lease holder "
+                        f"{other.holder}'s heartbeat is {(now - heartbeat) // 60} min old; it "
+                        "is taken over once the lease expires")
+        else:
+            self._clear("primary-stale")
+        if config.role == "primary":
+            self._say_waiting(now)
+
+    def _waiting_ref(self) -> str:
+        return f"refs/landing/{self.config.repo}/waiting"
+
+    def _say_waiting(self, now: int) -> None:
+        data = f'instance = "{self.config.instance}"\nat = {now}\n'.encode("utf-8")
+        try:
+            self.store.update_ref_file(self._waiting_ref(), "waiting.toml",
+                                       lambda old, message: data,
+                                       f"landing: {self.config.instance} waits for the lease")
+        except StoreError as error:
+            self._log(f"cannot say the primary is waiting: {error}")
+
+    def _primary_waiting(self, now: int) -> bool:
+        import tomllib
+        try:
+            found = self.store.read_ref_file(self._waiting_ref(), "waiting.toml")
+        except StoreError:
+            return False
+        if found is None or found[0] is None:
+            return False
+        try:
+            values = tomllib.loads(found[0].decode("utf-8"))
+        except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+            return False
+        at = values.get("at")
+        return (values.get("instance") != self.config.instance and isinstance(at, int)
+                and now - at < 3 * self.config.interval + 60)
+
+    def _on_first_lease(self) -> None:
+        """Once this process holds the lease: clear what a killed run left."""
         try:
             self.store.prune_private_refs()
         except StoreError as error:
             self._log(f"cannot prune the store's private refs: {error}")
-        self._recover(now)
 
-    def _recover(self, now: int) -> None:
-        """A batch in flight at the last stop: landed, or abandoned."""
-        in_flight, self.state.in_flight = self.state.in_flight, None
-        if not in_flight:
+    def _settle_in_flight(self, now: int) -> None:
+        """Record the batches gated but not recorded, or abandon them.
+
+        A batch stays in the state until this succeeds: a failure leaves it
+        for the next round.
+        """
+        if not self.state.in_flight:
             return
         config = self.config
-        tip, base = in_flight["tip"], in_flight["base"]
         try:
             landing_tip = fetch_landing_tip(config.checkout, config.remote, config.landing_branch)
-        except LandingError as error:
-            self._log(f"cannot tell whether the batch in flight landed: {error}; abandoned")
+            first_parent = gitcmd.run(config.checkout, "rev-list", "--first-parent",
+                                      landing_tip, timeout=120)
+            if first_parent.returncode != 0:
+                raise gitcmd.GitError(gitcmd.text(first_parent.stderr))
+            on_branch = set(gitcmd.text(first_parent.stdout).split())
+            entries, _ = registry_entries(self.store, config.repo)
+        except (LandingError, gitcmd.GitError, StoreError, RegistryError) as error:
+            self._log(f"cannot settle the batches in flight yet: {error}")
             return
-        first_parent = gitcmd.run(config.checkout, "rev-list", "--first-parent", landing_tip,
-                                  f"^{base}", timeout=60)
-        if tip not in gitcmd.text(first_parent.stdout).split():
-            self._log(f"the batch in flight ({tip[:12]}) did not land; it is abandoned, and "
-                      "its candidates are collected again")
-            return
-        landed = _merges(config.checkout, base, tip)
-        self._log(f"the batch in flight ({tip[:12]}) landed before the restart: recording it")
-        entries, _ = registry_entries(self.store, config.repo)
         sessions = {item.branch: item.session for item in entries}
-        result = LandingResult(landed=list(landed), landed_tip=tip)
-        self._report(LandingResult() if not landed else result, [], sessions, landing_tip,
-                     entries, now, RoundReport())
+        for batch in list(self.state.in_flight):
+            tip, base = batch["tip"], batch["base"]
+            if tip not in on_branch:
+                self._log(f"the batch {tip[:12]} did not land; its candidates are collected "
+                          "again")
+                self.state.in_flight.remove(batch)
+                continue
+            try:
+                landed = _merges(config.checkout, base, tip)
+                # And what those merges carried: requested snapshots the tip
+                # contains and its base does not.
+                merged = {snapshot for _, snapshot in landed}
+                for branch, snapshot in self.state.arrivals:
+                    if snapshot not in merged and _contains(config.checkout, tip, snapshot) \
+                            and not _contains(config.checkout, base, snapshot):
+                        landed.append((branch, snapshot))
+                        merged.add(snapshot)
+            except gitcmd.GitError as error:
+                self._log(f"cannot read the batch {tip[:12]}: {error}")
+                return
+            self._log(f"the batch {tip[:12]} landed; recording it")
+            failed: set[tuple[str, str]] = set()
+            self._report(LandingResult(landed=landed, landed_tip=tip), [], sessions,
+                         landing_tip, entries, now, RoundReport(), judge=False, failed=failed)
+            if not failed:
+                self.state.in_flight.remove(batch)
+            self._save()
 
     def _round(self, report: RoundReport, now: int) -> None:
         config = self.config
@@ -512,14 +651,17 @@ class Queue:
         except LandingError as error:
             self._alert("forge", f"cannot reach {config.remote} for {config.landing_branch}: "
                         f"{error}")
+            self._check_stall(now)
             return
         self._clear("forge")
         plugin = self._load_plugin(landing_tip)
         if plugin is None:
+            self._check_stall(now)
             return
         entries, bad = registry_entries(self.store, config.repo)
         self._events("entry:", [f"registry entry {path} cannot be read: {error}"
                                 for path, error in bad])
+        self._prune(entries)
         sessions = {item.branch: item.session for item in entries}
         now_dt = datetime.fromtimestamp(now, timezone.utc)
         tips = fetch_tips(config.checkout, [item.branch for item in entries], config.remote)
@@ -539,44 +681,57 @@ class Queue:
         result = LandingResult()
         if collected.candidates:
             runner = self._runner(plugin)
-            result = land(
-                config.checkout, self._gate(runner), collected.candidates, sessions,
-                config.landing_branch, plugin.batch_max, config.state_dir / "cache",
-                self.state.strikes, remote=config.remote,
-                submodule_hosts=plugin.submodule_hosts,
-                deadline=time.monotonic() + MERGE_BUDGET, diagnostics=plugin.diagnostics,
-            ) if runner is not None else LandingResult()
-        self._report(result, collected.ineligible, sessions, landing_tip, entries, now, report)
+            if runner is not None:
+                result = land(
+                    config.checkout, self._gate(runner), collected.candidates, sessions,
+                    config.landing_branch, plugin.batch_max, config.state_dir / "cache",
+                    self.state.strikes, remote=config.remote,
+                    submodule_hosts=plugin.submodule_hosts, diagnostics=plugin.diagnostics,
+                    merge_budget=MERGE_BUDGET, tick=self.tick,
+                )
+        failed: set[tuple[str, str]] = set()
+        self._report(result, collected.ineligible, sessions, landing_tip, entries, now, report,
+                     failed=failed)
+        if not failed:
+            # Every landing of the round is recorded: nothing is in flight.
+            self.state.in_flight.clear()
 
     def _report(self, result: LandingResult, ineligible, sessions: Mapping[str, str],
                 landing_tip: str, entries: Sequence[BranchEntry], now: int,
-                report: RoundReport) -> None:
+                report: RoundReport, judge: bool = True,
+                failed: set[tuple[str, str]] | None = None) -> None:
         config, plugin = self.config, self.plugin
         self._phase("reporting", now)
+        self.tick()
         now_dt = datetime.fromtimestamp(now, timezone.utc)
-        to_bounce, postponed_alerts = judge_postponed(self.state, result.postponed, now)
+        to_bounce, postponed_alerts = (judge_postponed(self.state, result.postponed, now)
+                                       if judge else ([], []))
         extra: list[BounceRecord] = []
         for item, reason in to_bounce:
             extra.append(from_postponed(config.repo, item, reason, config.landing_branch,
                                         landing_tip, sessions.get(item.branch, ""), now_dt,
                                         POSTPONE_LIMIT))
+        failed = set() if failed is None else failed
         alerts = report_round(
             self.store, config.repo, config.checkout, config.landing_branch, sessions,
             landing_tip, list(ineligible), result, plugin.notify if plugin else None,
             plugin.diagnostics if plugin else (), now_dt, gate_host=self.host,
-            extra_records=extra,
+            extra_records=extra, failed=failed,
         )
         by_branch = {item.branch: item for item in entries}
-        for branch, snapshot in result.landed:
+        landed = [(b, s) for b, s in result.landed if (b, s) not in failed]
+        for branch, snapshot in landed:
             self._handled(by_branch, branch, snapshot)
-            report.landed.append((branch, snapshot))
-        if result.landed:
+        report.landed += landed
+        if landed:
             self.state.last_landing_at = now
-            self.state.count("landed", len(result.landed))
-        bounced = ([(b.candidate.branch, b.candidate.snapshot, b.reason) for b in result.bounces]
-                   + [(i.branch, i.snapshot, i.reason) for i in result.left_out]
-                   + [(i.branch, i.snapshot, i.rule) for i in ineligible]
-                   + [(r.branch, r.snapshot, r.reason) for r in extra])
+            self.state.count("landed", len(landed))
+        bounced = [item for item in
+                   ([(b.candidate.branch, b.candidate.snapshot, b.reason) for b in result.bounces]
+                    + [(i.branch, i.snapshot, i.reason) for i in result.left_out]
+                    + [(i.branch, i.snapshot, i.rule) for i in ineligible]
+                    + [(r.branch, r.snapshot, r.reason) for r in extra])
+                   if (item[0], item[1]) not in failed]
         for branch, snapshot, reason in bounced:
             self._handled(by_branch, branch, snapshot)
             self.state.count(f"bounces:{reason}")
@@ -585,31 +740,34 @@ class Queue:
         report.bounced += bounced
         lines = list(result.alerts) + list(alerts) + postponed_alerts
         report.alerts += lines
-        self._events("round:", lines)
+        if judge:
+            self._events("round:", lines)
+        else:
+            for line in lines:
+                self._alert("round:" + line, line)
         if self.runner is not None and self.runner.broken:
             self._alert("broken", f"the gate checkout cannot be trusted: {self.runner.broken}")
+        else:
+            self._clear("broken")
 
-        handled = {(b, s) for b, s in report.landed} | {(b, s) for b, s, _ in bounced}
         deferred = {(i.branch, i.snapshot) for i in result.deferred}
         postponed = {(i.branch, i.snapshot) for i in result.postponed}
-        waiting = [(branch, snapshot, arrived) for (branch, snapshot), arrived
-                   in sorted(self.state.arrivals.items(), key=lambda kv: kv[1])
-                   if (branch, snapshot) not in handled]
-        self._check_stall(waiting, deferred | postponed, now)
-        recent = self._status.get("landed", []) + [
+        self._waiting = [(branch, snapshot, arrived) for (branch, snapshot), arrived
+                         in sorted(self.state.arrivals.items(), key=lambda kv: kv[1])]
+        self._not_waiting_on_us = deferred | postponed
+        if judge:
+            self._check_stall(now)
+        self._status["landed"] = (self._status.get("landed", []) + [
             {"branch": b, "snapshot": s, "at": now, "merge": result.landed_tip}
-            for b, s in report.landed]
-        recent_bounces = self._status.get("bounces", []) + [
-            {"branch": b, "snapshot": s, "reason": r, "at": now} for b, s, r in bounced]
-        self._status["landed"] = recent[-RECENT:]
-        self._status["bounces"] = recent_bounces[-RECENT:]
+            for b, s in landed])[-RECENT:]
+        self._status["bounces"] = (self._status.get("bounces", []) + [
+            {"branch": b, "snapshot": s, "reason": r, "at": now} for b, s, r in bounced])[-RECENT:]
         self._status["waiting"] = [
             {"branch": b, "snapshot": s, "arrived_at": int(a.timestamp()),
              "state": ("deferred" if (b, s) in deferred else
                        "postponed" if (b, s) in postponed else "candidate")}
-            for b, s, a in waiting]
+            for b, s, a in self._waiting]
         self._phase("idle", now)
-        self._write_metrics(now, waiting)
 
     # --- pieces of a round ----------------------------------------------------
 
@@ -618,6 +776,14 @@ class Queue:
         if entry is not None:
             self.state.previous[(branch, entry.registered_at)] = snapshot
         self.state.arrivals.pop((branch, snapshot), None)
+
+    def _prune(self, entries: Sequence[BranchEntry]) -> None:
+        """Forget registrations the registry no longer holds."""
+        live = {(item.branch, item.registered_at) for item in entries}
+        branches = {item.branch for item in entries}
+        for key in [key for key in self.state.previous if key not in live]:
+            del self.state.previous[key]
+        self.state.unserved = {key for key in self.state.unserved if key[0] in branches}
 
     def _unserved(self, missing: Mapping[str, str], entries: Sequence[BranchEntry],
                   sessions: Mapping[str, str], plugin: Plugin) -> None:
@@ -646,42 +812,66 @@ class Queue:
             self._alert("plugin", f"{error}; the queue keeps the last valid plug-in"
                         if self.plugin else f"{error}; the queue cannot run without one")
             return self.plugin
-        if plugin.landing_branch != self.config.landing_branch:
-            self._alert("plugin", f"the plug-in names {plugin.landing_branch} as the landing "
-                        f"branch, but this instance lands {self.config.landing_branch}")
-            return None
         self._clear("plugin")
+        if plugin.landing_branch != self.config.landing_branch:
+            self._alert("plugin-branch", f"the plug-in names {plugin.landing_branch} as the "
+                        f"landing branch, but this instance lands {self.config.landing_branch}")
+            return None
+        self._clear("plugin-branch")
         self.plugin = plugin
         return plugin
 
-    def _read_plugin_locally(self) -> None:
+    def _read_plugin_at_start(self) -> None:
         """At start, the landing tip's plug-in (or, when the forge cannot be
         reached, the one last fetched), so start-up alerts can be delivered;
-        replaced by the landing tip's in each round."""
+        each round reads the landing tip's again."""
         config = self.config
         try:
             revision = fetch_landing_tip(config.checkout, config.remote, config.landing_branch)
         except LandingError:
             revision = f"refs/remotes/{config.remote}/{config.landing_branch}"
         try:
-            self.plugin = load_plugin(config.checkout, revision)
+            plugin = load_plugin(config.checkout, revision)
         except PluginError:
-            self.plugin = None
+            return
+        if plugin.landing_branch == config.landing_branch:
+            self.plugin = plugin
+
+    def _seed_status(self) -> None:
+        """Start from the status record's recent landings and bounces, so a
+        restart or a takeover does not empty them."""
+        try:
+            record = read_status(self.store, self.config.repo)
+        except (StatusError, StoreError):
+            return
+        if record:
+            for key in ("landed", "bounces"):
+                if isinstance(record.get(key), list):
+                    self._status[key] = record[key][-RECENT:]
+
+    def _check_restarts(self, now: int) -> None:
+        self.state.restarts = [t for t in self.state.restarts if now - t < 3600]
+        if len(self.state.restarts) > RESTART_LIMIT:
+            self._alert("restarts", f"the queue restarted {len(self.state.restarts)} times "
+                        "in the last hour")
+        else:
+            self._clear("restarts")
 
     def _runner(self, plugin: Plugin) -> GateRunner | None:
         config = self.config
         if self.keeper is None or self.keeper.settings != plugin.hold:
+            first = self.keeper is None
             if self.keeper is not None:
                 self.keeper.release(self._clock())
-            first = self.keeper is None
             self.keeper = HoldKeeper(config.checkout, config.remote, config.instance,
                                      plugin.hold, self._log)
             if first and self.lease is not None:
                 # Holds a previous run of this instance left (lease holder only).
                 self.keeper.release_leftovers()
-        if self.runner is None or self.runner.settings != plugin.gate:
-            if self.runner is not None and self.runner.broken:
-                return None  # a new runner only after the operator's repair: restart
+        if self.runner is not None and self.runner.broken:
+            return None  # a new runner only after the operator's repair: a restart
+        if self.runner is None or self.runner.settings != plugin.gate or \
+                self.runner.keeper is not self.keeper:
             self.runner = GateRunner(
                 config.checkout, config.remote, config.landing_branch, plugin.gate, self.keeper,
                 config.state_dir / "work", self._log, workspace_root=config.workspace_root,
@@ -691,37 +881,49 @@ class Queue:
     def _gate(self, runner: GateRunner) -> Callable[[str, str], GateOutcome]:
         def gate(tip: str, base: str) -> GateOutcome:
             now = self._clock()
-            self.state.in_flight = {"tip": tip, "base": base}
+            batch = {"tip": tip, "base": base}
+            self.state.in_flight.append(batch)
             self._save()
-            merged = _merges(self.config.checkout, base, tip)
+            try:
+                merged = _merges(self.config.checkout, base, tip)
+            except gitcmd.GitError:
+                merged = []
             self._status["gate"] = {"tip": tip, "base": base, "started_at": int(now),
                                     "candidates": [branch for branch, _ in merged]}
             self._phase("gating", int(now))
             before_unleased, before_steps = runner.unleased_total, runner.steps_total
             started = time.monotonic()
+            outcome: GateOutcome | None = None
             try:
-                return runner.run(tip, base)
+                outcome = runner.run(tip, base)
+                return outcome
             finally:
                 self.state.counters["gate_duration_seconds"] = int(time.monotonic() - started)
                 self.state.count("gate_unleased", runner.unleased_total - before_unleased)
                 self.state.count("gate_steps", runner.steps_total - before_steps)
-                self.state.in_flight = None
+                # A batch that landed stays in flight until its landing is
+                # recorded; one that did not land, or a gate that never
+                # finished, is no longer in flight (a restart re-checks).
+                if outcome is not None and outcome.kind != LANDED and batch in \
+                        self.state.in_flight:
+                    self.state.in_flight.remove(batch)
                 self._status["gate"] = None
                 self._save()
         return gate
 
-    def _check_stall(self, waiting: Sequence[tuple[str, str, datetime]],
-                     not_waiting_on_us: set[tuple[str, str]], now: int) -> None:
-        counted = [(b, s, a) for b, s, a in waiting if (b, s) not in not_waiting_on_us]
+    def _check_stall(self, now: int) -> None:
+        """Q9: a candidate waiting an hour with no landing."""
+        excluded = getattr(self, "_not_waiting_on_us", set())
+        counted = [(b, s, a) for b, s, a in self._waiting if (b, s) not in excluded]
         if not counted:
             self._clear("stalled")
             return
         branch, snapshot, arrived = counted[0]
         since = max(int(arrived.timestamp()), self.state.last_landing_at or 0)
         if now - since >= STALL_LIMIT:
-            self._alert("stalled", f"{branch} at {snapshot[:12]} has waited "
-                        f"{(now - int(arrived.timestamp())) // 60} min with no landing for "
-                        f"{(now - since) // 60} min")
+            # Worded without the minutes, so it is one alert until it clears.
+            self._alert("stalled", f"{branch} at {snapshot[:12]} has waited an hour or more "
+                        "with no landing")
         else:
             self._clear("stalled")
 
@@ -738,7 +940,7 @@ class Queue:
             delivery = send(notify, self.config.alert_to, line)
             if delivery.delivered_to is None:
                 self._log(f"the alert could not be delivered: {'; '.join(delivery.errors)}")
-                return  # retried next round
+                return  # tried again next round
         self.state.alerts[key] = int(self._clock())
 
     def _clear(self, key: str) -> None:
@@ -755,31 +957,42 @@ class Queue:
             self._clear(key)
 
     def _phase(self, phase: str, now: int) -> None:
+        """Write the status record when what it says changed (a gate starts
+        or ends, the waiting list, landings or bounces), and at least every
+        :data:`STATUS_REFRESH` seconds; not for every phase of an idle
+        round."""
         if self._status.get("phase") != phase:
             self._status["phase_since"] = now
-        self._status.update(instance=self.config.instance, host=self.host, written_at=now,
-                            phase=phase)
+        self._status.update(instance=self.config.instance, host=self.host, phase=phase)
         self._status.setdefault("gate", None)
         self._status.setdefault("waiting", [])
+        key = (phase == "gating", repr(self._status.get("gate")),
+               repr(self._status.get("waiting")), repr(self._status.get("landed")),
+               repr(self._status.get("bounces")))
+        if key == self._status_key and now - self._status_written < STATUS_REFRESH:
+            return
+        self._status["written_at"] = now
         try:
             write_status(self.store, self.config.repo, self._status)
+            self._status_key, self._status_written = key, now
         except StoreError as error:
             self._log(f"cannot write the status record: {error}")
 
-    def _write_metrics(self, now: int, waiting: Sequence[tuple[str, str, datetime]]) -> None:
-        """The policy's metrics, as a node_exporter textfile."""
+    def _write_metrics(self, now: int) -> None:
+        """The policy's metrics, as a node_exporter textfile; written every
+        round, whatever the round did."""
         path = self.config.metrics_file
         if path is None:
             return
-        repo = self.config.repo
-        label = f'repo="{repo}"'
-        oldest = min((int(a.timestamp()) for _, _, a in waiting), default=now)
+        label = f'repo="{self.config.repo}"'
+        counted = [(b, s, a) for b, s, a in self._waiting]
+        oldest = min((int(a.timestamp()) for _, _, a in counted), default=now)
         last = self.state.last_landing_at
-        lines = [
-            ("landing_queue_depth", "gauge", [(label, len(waiting))]),
+        metrics = [
+            ("landing_queue_depth", "gauge", [(label, len(counted))]),
             ("landing_oldest_candidate_age_seconds", "gauge", [(label, now - oldest)]),
             ("landing_last_landed_age_seconds", "gauge",
-             [(label, now - last if last is not None else -1)]),
+             [(label, now - last)] if last is not None else []),
             ("landing_gate_duration_seconds", "gauge",
              [(label, self.state.counters.get("gate_duration_seconds", 0))]),
             ("landing_bounces_total", "counter",
@@ -800,17 +1013,21 @@ class Queue:
              [(label, int(bool(self.keeper and self.keeper.active)))]),
         ]
         text = []
-        for name, kind, samples in lines:
+        for name, kind, samples in metrics:
             text.append(f"# TYPE {name} {kind}")
             text += [f"{name}{{{labels}}} {value}" for labels, value in samples]
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_name(f".{path.name}.{os.getpid()}")
-        temporary.write_text("\n".join(text) + "\n")
-        os.replace(temporary, path)  # node_exporter never reads half a file
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_name(f".{path.name}.{os.getpid()}")
+            temporary.write_text("\n".join(text) + "\n")
+            os.replace(temporary, path)  # node_exporter never reads half a file
+            self._clear("metrics")
+        except OSError as error:
+            self._alert("metrics", f"cannot write the metrics file {path}: {error}")
 
     def _save(self) -> None:
         save_state(self.state_path, self.state)
 
 
-__all__ = ["ConfigError", "InstanceConfig", "Queue", "RoundReport", "judge_postponed",
-           "sd_notify"]
+__all__ = ["ConfigError", "InstanceConfig", "MERGE_BUDGET", "MIN_LEASE_TTL", "Queue",
+           "RoundReport", "judge_postponed", "sd_notify"]

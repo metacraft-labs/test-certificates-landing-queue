@@ -205,13 +205,19 @@ def _status(args: argparse.Namespace) -> None:
     from landing_queue import lease
     from landing_queue.statusrec import StatusError, format_status, read_status
 
+    from landing_queue.registry import entries
+
     store = _store(args)
     try:
         record = read_status(store, args.repo)
-        held = lease.read(store, args.repo, 1800)
+        # The ttl only reads agent-harbor's format, which keeps a heartbeat.
+        held = lease.read(store, args.repo, lease.AGENT_HARBOR_LEASE_STALE)
+        found, _ = entries(store, args.repo)
     except (StatusError, lease.LeaseError) as error:
         raise CliError(str(error)) from error
-    print(format_status(record, lease=held), end="")
+    landed = {item.branch: (*item.last_landed, item.last_landed_at)
+              for item in found if item.last_landed is not None}
+    print(format_status(record, lease=held, last_landed=landed), end="")
 
 
 def _check_unit(args: argparse.Namespace) -> None:
