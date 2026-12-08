@@ -258,6 +258,26 @@ class CandidateChecks:
         raise CheckError(f"the candidate check {check.name!r} exited with status {status}, "
                          f"neither 0 (pass) nor {REFUSE_EXIT} (refuse)")
 
+    def run_at_revision(self, name: str, argv: list[str], timeout: float,
+                        limit: int) -> tuple[int, bytes, bytes]:
+        """Run another of the plug-in's commands (the fast path's verifier)
+        in the checks' work tree at the plug-in's revision, as a check is
+        run; its exit status, standard output and standard error, each at
+        most ``limit`` bytes.
+
+        Raises:
+            CheckError: the repository could not be prepared.
+            OSError: the command could not start.
+            subprocess.TimeoutExpired: it ran longer than ``timeout``.
+        """
+        what = CandidateCheck(name, tuple(argv))
+        self._tick()
+        self._at_revision(what)
+        try:
+            return run_capped(argv, self.repository, timeout, limit, separate=True)
+        finally:
+            self._at_revision(what)
+
     def _at_revision(self, check: CandidateCheck) -> None:
         """Check out the plug-in's revision in the checks' work tree, clean
         of everything, ignored files included.
@@ -330,7 +350,17 @@ _CONFIG = ("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = f
 def _run_capped(argv: list[str], cwd: Path, timeout: float) -> tuple[int, list[str]]:
     """Run ``argv`` in its own process group; its exit status and the first
     :data:`OUTPUT_BYTES` of its output (standard output and standard error,
-    interleaved), as lines.
+    interleaved), as lines (:func:`run_capped`)."""
+    status, output, _ = run_capped(argv, cwd, timeout, OUTPUT_BYTES)
+    return status, gitcmd.text(output).splitlines()
+
+
+def run_capped(argv: list[str], cwd: Path, timeout: float, limit: int,
+               separate: bool = False) -> tuple[int, bytes, bytes]:
+    """Run ``argv`` in its own process group; its exit status, and the
+    first ``limit`` bytes of its output. With ``separate``, standard output
+    and standard error each (the second value, then the third); otherwise
+    both interleaved, as the second value.
 
     The output is read from a pipe as it comes; the first bytes are kept
     and the rest is discarded, so a check that prints without end (a
@@ -343,31 +373,35 @@ def _run_capped(argv: list[str], cwd: Path, timeout: float) -> tuple[int, list[s
         subprocess.TimeoutExpired: it ran longer than ``timeout``.
     """
     process = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                               stderr=subprocess.STDOUT, env=gitcmd.git_env(cwd),
-                               start_new_session=True)
-    kept = bytearray()
+                               stderr=subprocess.PIPE if separate else subprocess.STDOUT,
+                               env=gitcmd.git_env(cwd), start_new_session=True)
+    streams = [process.stdout] + ([process.stderr] if separate else [])
+    kept = [bytearray() for _ in streams]
 
-    def drain() -> None:
-        stream = process.stdout
+    def drain(stream, into: bytearray) -> None:
         try:
             while chunk := stream.read1(65536):
-                if len(kept) < OUTPUT_BYTES:
-                    kept.extend(chunk[:OUTPUT_BYTES - len(kept)])
+                if len(into) < limit:
+                    into.extend(chunk[:limit - len(into)])
         except (OSError, ValueError):
             pass
 
-    reader = threading.Thread(target=drain, name="candidate-check-output", daemon=True)
-    reader.start()
+    readers = [threading.Thread(target=drain, args=(stream, into), daemon=True,
+                                name="candidate-check-output")
+               for stream, into in zip(streams, kept)]
+    for reader in readers:
+        reader.start()
     try:
         status = process.wait(timeout=timeout)
     finally:
         _end_group(process)
-        # The group is gone, so the pipe is at its end; a process that left
-        # the group could still hold it, and is not waited for.
-        reader.join(timeout=5.0)
-        if not reader.is_alive():
-            process.stdout.close()
-    return status, gitcmd.text(bytes(kept)).splitlines()
+        # The group is gone, so the pipes are at their end; a process that
+        # left the group could still hold one, and is not waited for.
+        for reader, stream in zip(readers, streams):
+            reader.join(timeout=5.0)
+            if not reader.is_alive():
+                stream.close()
+    return status, bytes(kept[0]), bytes(kept[1]) if separate else b""
 
 
 def _end_group(process: subprocess.Popen) -> None:

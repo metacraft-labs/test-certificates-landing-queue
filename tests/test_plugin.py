@@ -185,7 +185,10 @@ cap = "90m"
             ("red_exit = 2", "gate.red_exit"),
             ("red_patterns = ['(']", "not a regular expression"),
             ("infra_patterns = 'x'", "gate.infra_patterns"),
-            ("verify = ['x']", "unknown key 'gate.verify'"),
+            ("verify = ['x']", "gate.verify needs gate.certificate"),
+            ("audit_rate = 2", "gate.audit_rate"),
+            ("audit_rate = true", "gate.audit_rate"),
+            ("audit_rate = '1'", "gate.audit_rate"),
         ):
             with self.subTest(body=body):
                 self.assertRefused(MINIMAL + f"[gate]\n{body}\n", fragment)

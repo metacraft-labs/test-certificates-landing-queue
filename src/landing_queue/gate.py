@@ -162,6 +162,14 @@ REGENERATED = "regenerated"
 #: A repair step's command succeeded, or failed (:meth:`GateRunner.repair`).
 REPAIRED = "repaired"
 REPAIR_FAILED = "repair-failed"
+#: The certificate fast path's steps (:meth:`GateRunner.prepare`,
+#: :meth:`GateRunner.land_verified`, :meth:`GateRunner.audit`): a tip
+#: checked out with its siblings at its pins, ready to be verified; a
+#: verified tip refused the fast path (its derived paths are stale), and
+#: so left for a batch; a tip the audit's check passed.
+PREPARED = "prepared"
+NOT_FAST = "not-fast"
+CHECKED = "checked"
 
 #: The gate ceiling when the plug-in sets none and has no hold cap to
 #: follow; the plug-in loader uses the hold cap instead.
@@ -231,6 +239,11 @@ class GateSettings:
             a refusal as red; they win over every other pattern.
         infra_patterns: Ones that mark a refusal as environmental.
         transient_patterns: Ones that mark it as worth retrying.
+        verify: The certificate fast path's verifier, an argv with the
+            placeholders ``{base}``, ``{keys}`` and ``{checkout}``; ``None``
+            turns the fast path off (:mod:`landing_queue.fastpath`).
+        audit_rate: The share of fast-path landings the audit re-checks,
+            from 0 to 1.
     """
 
     step: tuple[str, ...] | None = None
@@ -241,6 +254,8 @@ class GateSettings:
     red_patterns: tuple[str, ...] = ()
     infra_patterns: tuple[str, ...] = ()
     transient_patterns: tuple[str, ...] = ()
+    verify: tuple[str, ...] | None = None
+    audit_rate: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -367,6 +382,14 @@ class StepRequest:
         repair_index: Only run the plug-in's repair rule with this index on
             the tip (the landing tip), and say whether it worked
             (:data:`REPAIRED`, :data:`REPAIR_FAILED`); no check, no push.
+        mode: The certificate fast path's modes, or ``None``:
+            ``prepare`` checks the tip out with its siblings at its pins and
+            stops (:data:`PREPARED`), so the queue can run the verifier on
+            it; ``verified`` lands a tip a verifier found covered: its
+            derived paths must regenerate to nothing new (else
+            :data:`NOT_FAST`), and it is pushed without the check and
+            without a local certificate; ``audit`` runs the check alone
+            (:data:`CHECKED` or ``red``), no certificate, no push.
     """
 
     checkout: Path
@@ -384,6 +407,11 @@ class StepRequest:
     plugin_revision: str | None = None
     regenerate_only: bool = False
     repair_index: int | None = None
+    mode: str | None = None
+
+
+#: The values of :attr:`StepRequest.mode`.
+STEP_MODES = ("prepare", "verified", "audit")
 
 
 class StatusWriter:
@@ -550,9 +578,13 @@ def _run_step(
     if request.repair_index is not None:
         return finish(_with(_repair(request, plugin, candidate_env, snapshot, remaining,
                                     status), tree=tree))
+    if request.mode == "prepare":
+        # The verifier runs on this checkout next, in the queue's process.
+        return finish(GateOutcome(PREPARED, "prepared", f"{request.tip[:12]} is checked out "
+                                  "with its siblings at its pins", tree=tree))
 
     regenerated = None
-    if plugin.derived.regenerate is not None:
+    if plugin.derived.regenerate is not None and request.mode != "audit":
         # Before the phase starts: a generator that cannot be found is the
         # tree's fault when it is a path in the tree (a candidate deleted
         # it), and the queue's own when it is a command on PATH; neither
@@ -566,6 +598,13 @@ def _run_step(
         result = _regenerate(request, plugin.derived, candidate_env, snapshot, remaining, status)
         if isinstance(result, GateOutcome):
             return finish(_with(result, tree=tree))
+        if result is not None and request.mode == "verified":
+            # The certified tree is what lands, or nothing: a tree whose
+            # derived paths are stale goes to a batch, which regenerates.
+            _reset(checkout, request.tip)
+            return finish(GateOutcome(NOT_FAST, "derived-stale",
+                                      "its derived paths do not match its sources", tree=tree,
+                                      lines=_log_tail(request.log)))
         if result is not None:
             # The amended tip is what is checked and pushed from here on.
             regenerated = result
@@ -583,10 +622,15 @@ def _run_step(
 
     content_id = certificates.tree_content_id(checkout, tree)
     accepted = _AcceptedCertificates(request.state_dir)
-    covering = accepted.covering(content_id, settings.certificate, env) if settings.certificate else None
+    covering = None
+    if settings.certificate and request.mode is None:
+        covering = accepted.covering(content_id, settings.certificate, env)
     reused = covering is not None
+    # A verified tip lands on the owner's certificate, which the queue's
+    # verifier judged; the check is what the fast path skips.
+    checking = request.mode != "verified"
 
-    if settings.step and not reused:
+    if settings.step and not reused and checking:
         status.write("phase", name="check")
         try:
             returncode = _run_logged(list(settings.step), checkout, request.log, remaining(),
@@ -634,7 +678,7 @@ def _run_step(
             return finish(GateOutcome(NO_VERDICT, "checkout-changed",
                                       "the check changed the gate checkout", tree=tree,
                                       lines=lines))
-        if settings.certificate:
+        if settings.certificate and request.mode is None:
             found = certificates.find_covering(content_id, settings.certificate, env)
             if found.path is None:
                 return finish(GateOutcome(
@@ -647,6 +691,10 @@ def _run_step(
             covering = str(found.path)
             accepted.record(content_id, settings.certificate, found.path)
 
+    if request.mode == "audit":
+        # Never pushed: the audit asks only whether the check passes.
+        return finish(GateOutcome(CHECKED, "check", f"the check passed on {tree[:12]}",
+                                  tree=tree, lines=_log_tail(request.log)))
     try:
         descends = gitcmd.run(checkout, "merge-base", "--is-ancestor", request.base,
                               request.tip, timeout=max(1.0, remaining())).returncode == 0
@@ -1780,6 +1828,7 @@ class GateRunner:
         self.derived: DerivedSettings = derived or DerivedSettings()
         self._regenerate_only = False
         self._repair_index: int | None = None
+        self._mode: str | None = None
         #: Set when a gate left the checkout's .git in a state that could
         #: not be restored: every later gate is refused (a queue error)
         #: until a new runner is made, after the operator's repair.
@@ -1828,6 +1877,33 @@ class GateRunner:
             return self.run(base, base)
         finally:
             self._repair_index = None
+
+    def prepare(self, tip: str, base: str) -> GateOutcome:
+        """Check ``tip`` out in the gate checkout with its siblings at its
+        pins, under the wrap, for the certificate fast path's verifier
+        (:data:`PREPARED`). Nothing is checked or pushed, and no hold is
+        taken. The checkout is left at ``tip`` for the verifier."""
+        return self._in_mode("prepare", tip, base)
+
+    def land_verified(self, tip: str, base: str) -> GateOutcome:
+        """Land ``tip``, a merge whose tree a verifier found covered by a
+        certificate, under the wrap and the hold: its derived paths must
+        regenerate to nothing new (else :data:`NOT_FAST`), and it is pushed
+        without the check, with the managed pre-push gate."""
+        return self._in_mode("verified", tip, base)
+
+    def audit(self, tip: str) -> GateOutcome:
+        """Run the check alone on ``tip``, a fast-path landing, under the
+        wrap (:data:`CHECKED`, or ``red``). Nothing is pushed, and no hold
+        is taken."""
+        return self._in_mode("audit", tip, tip)
+
+    def _in_mode(self, mode: str, tip: str, base: str) -> GateOutcome:
+        self._mode = mode
+        try:
+            return self.run(tip, base)
+        finally:
+            self._mode = None
 
     def _run_locked(self, tip: str, base: str) -> GateOutcome:
         if self._hold is not None and not self._hold.finish():
@@ -1883,7 +1959,11 @@ class GateRunner:
             argv.append("--regenerate-only")
         elif self._repair_index is not None:
             argv += ["--repair-index", str(self._repair_index)]
+        elif self._mode in ("prepare", "audit"):
+            argv.append("--prepare-only" if self._mode == "prepare" else "--check-only")
         else:
+            if self._mode == "verified":
+                argv.append("--verified")
             argv += ["--ack", str(ack_path)]
         env = gitcmd.git_env(self.checkout)
         # Inherited from a queue that itself runs under a lease, it would
@@ -1904,7 +1984,8 @@ class GateRunner:
         watched: list[str] = []
         self._note_oom(None, oom_before, watched)
         # A regenerate-only step pushes nothing, so it races no one: no hold.
-        pushes = not self._regenerate_only and self._repair_index is None
+        pushes = (not self._regenerate_only and self._repair_index is None
+                  and self._mode in (None, "verified"))
         hold = self._hold = _HoldThread(self.keeper if pushes else None, base, ack_path,
                                         self._log)
         try:
@@ -2077,7 +2158,8 @@ class GateRunner:
         # Its word is checked like any other: the amendment must keep the
         # tip's parents and change only derived paths.
         claimed = [e.get("tip") for e in events if e.get("event") == "regenerated"
-                   and not self._regenerate_only and self._repair_index is None]
+                   and not self._regenerate_only and self._repair_index is None
+                   and self._mode is None]
         if claimed and isinstance(claimed[-1], str) and self._amended(tip, claimed[-1]):
             tip = claimed[-1]
         # Anything else the step says about a tip is checked against the

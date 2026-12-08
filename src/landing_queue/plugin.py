@@ -70,7 +70,7 @@ _SCHEMA: dict[str, frozenset[str] | None] = {
     "candidate_check": None,
     "gate": frozenset({
         "step", "wrap", "timeout", "certificate", "red_exit",
-        "red_patterns", "infra_patterns", "transient_patterns",
+        "red_patterns", "infra_patterns", "transient_patterns", "verify", "audit_rate",
     }),
 }
 
@@ -447,9 +447,17 @@ def _gate_settings(table: dict[str, Any], hold_cap: int) -> GateSettings:
             except re.error as error:
                 raise PluginError(f"gate.{name}: {pattern!r} is not a regular expression: {error}")
         patterns[name] = tuple(value)
+    verify = _command("gate.verify", table["verify"]) if "verify" in table else None
+    if verify is not None and certificate is None:
+        raise PluginError("gate.verify needs gate.certificate, the target a covering "
+                          "certificate names")
+    audit_rate = table.get("audit_rate", 1.0)
+    if isinstance(audit_rate, bool) or not isinstance(audit_rate, (int, float)) or \
+            not 0 <= audit_rate <= 1:
+        raise PluginError("gate.audit_rate must be a number from 0 to 1")
     return GateSettings(
         step=step, wrap=wrap, timeout=timeout, certificate=certificate,
-        red_exit=frozenset(red_exit), **patterns,
+        red_exit=frozenset(red_exit), **patterns, verify=verify, audit_rate=float(audit_rate),
     )
 
 

@@ -66,12 +66,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from landing_queue import gitcmd
+from landing_queue import gitcmd, keystore
 from landing_queue.batch import Postponed
 from landing_queue.bounces import BounceRecord, from_postponed
 from landing_queue.checks import CandidateChecks
-from landing_queue.collect import collect, fetch_commits, fetch_tips
-from landing_queue.gate import LANDED, GateOutcome, GateRunner
+from landing_queue.collect import Candidate, collect, fetch_commits, fetch_tips
+from landing_queue.fastpath import FastLanding, audit_one, try_fast_path
+from landing_queue.gate import CHECKED, LANDED, RED, GateOutcome, GateRunner
 from landing_queue.hold import HoldKeeper
 from landing_queue.landing import LandingError, LandingResult, fetch_landing_tip, land
 from landing_queue.lease import (
@@ -153,6 +154,10 @@ class InstanceConfig:
             most every 10 minutes.
         max_staleness: R3's limit (``LANDING_MAX_STALENESS_HOURS``, 24).
         unit_file: The installed unit, for Q7's check (``LANDING_UNIT_FILE``).
+        keys: The queue's registered-key store for the certificate fast path
+            (``LANDING_KEYS``; ``registered-keys.toml`` in the state
+            directory). It must lie outside the gate checkout and the
+            workspace root, where a candidate could write it.
     """
 
     repo: str
@@ -171,6 +176,11 @@ class InstanceConfig:
     lease_ttl: int = 1800
     max_staleness: timedelta = timedelta(hours=24)
     unit_file: Path | None = None
+    keys: Path | None = None
+
+    @property
+    def keys_path(self) -> Path:
+        return self.keys or self.state_dir / "registered-keys.toml"
 
     @property
     def renew_every(self) -> int:
@@ -247,7 +257,26 @@ class InstanceConfig:
             lease_ttl=number("LANDING_LEASE_TTL", 1800, MIN_LEASE_TTL),
             max_staleness=timedelta(hours=number("LANDING_MAX_STALENESS_HOURS", 24, 1)),
             unit_file=path("LANDING_UNIT_FILE"),
+            keys=_outside("LANDING_KEYS", path("LANDING_KEYS"),
+                          Path(os.path.expanduser(required("LANDING_CHECKOUT"))),
+                          path("LANDING_WORKSPACE_ROOT")),
         )
+
+
+def _outside(name: str, value: Path | None, *roots: Path | None) -> Path | None:
+    """``value``, refused when it lies inside one of ``roots``.
+
+    Raises:
+        ConfigError: it does.
+    """
+    if value is None:
+        return None
+    resolved = value.resolve()
+    for root in roots:
+        if root is not None and resolved.is_relative_to(root.resolve()):
+            raise ConfigError(f"{name} {value} lies inside {root}, where a candidate could "
+                              "write it")
+    return value
 
 
 @dataclass
@@ -775,32 +804,50 @@ class Queue:
         for branch, snapshot in collected.already_landed.items():
             self._handled(by_branch, branch, snapshot)
 
+        self._enrol(entries, now_dt)
+
         before = {id(batch) for batch in self.state.in_flight}
         result = LandingResult()
-        if collected.candidates:
-            runner = self._runner(plugin)
+        fast_landed: FastLanding | None = None
+        candidates = list(collected.candidates)
+        # In the queue's own repository, at the plug-in's own revision: its
+        # commands are the landing tip's, never a candidate's (checks.py).
+        checks = CandidateChecks(config.checkout, config.state_dir / "checks",
+                                 self._plugin_revision or landing_tip,
+                                 plugin.candidate_checks, tick=self.tick)
+        runner = self._runner(plugin) if candidates or self.state.fast_pending else None
+        if candidates and runner is not None and plugin.gate.verify is not None:
+            fast_landed = self._fast_path(runner, plugin, candidates, sessions, checks)
+            if fast_landed is not None:
+                candidates = [c for c in candidates
+                              if (c.branch, c.snapshot) != (fast_landed.branch,
+                                                            fast_landed.snapshot)]
+        if not candidates and runner is not None and fast_landed is None:
+            self._audit(runner, plugin, now_dt)
+        if candidates:
             if runner is not None:
                 result = land(
-                    config.checkout, self._gate(runner), collected.candidates, sessions,
+                    config.checkout, self._gate(runner), candidates, sessions,
                     config.landing_branch, plugin.batch_max, config.state_dir / "cache",
                     self.state.strikes, remote=config.remote,
                     submodule_hosts=plugin.submodule_hosts, diagnostics=plugin.diagnostics,
                     merge_budget=MERGE_BUDGET, tick=self.tick, derived=plugin.derived,
                     regenerate_base=self._counted(runner, runner.regenerate),
                     repairs=plugin.repairs, repair=self._counted(runner, runner.repair),
-                    repairs_tried=self.state.repairs_tried,
-                    # In the queue's own repository, at the plug-in's own
-                    # revision: its commands are the landing tip's, never
-                    # a candidate's (checks.py).
-                    checks=CandidateChecks(config.checkout, config.state_dir / "checks",
-                                           self._plugin_revision or landing_tip,
-                                           plugin.candidate_checks, tick=self.tick),
+                    repairs_tried=self.state.repairs_tried, checks=checks,
                 )
                 for _, kind in result.repairs:
                     self.state.count(f"repairs:{kind}")
+        fast: dict[tuple[str, str], str] = {}
+        if fast_landed is not None:
+            key = (fast_landed.branch, fast_landed.snapshot)
+            fast[key] = fast_landed.key_class
+            result.landed.insert(0, key)
+            if result.landed_tip is None:
+                result.landed_tip = fast_landed.merge
         failed: set[tuple[str, str]] = set()
         self._report(result, collected.ineligible, sessions, landing_tip, entries, now, report,
-                     failed=failed)
+                     failed=failed, fast=fast)
         if not failed:
             # Every landing of this round is recorded: its own batches are no
             # longer in flight. Batches the settle left (it could not settle
@@ -811,7 +858,8 @@ class Queue:
     def _report(self, result: LandingResult, ineligible, sessions: Mapping[str, str],
                 landing_tip: str, entries: Sequence[BranchEntry], now: int,
                 report: RoundReport, judge: bool = True,
-                failed: set[tuple[str, str]] | None = None) -> None:
+                failed: set[tuple[str, str]] | None = None,
+                fast: Mapping[tuple[str, str], str] | None = None) -> None:
         config, plugin = self.config, self.plugin
         self._phase("reporting", now)
         self.tick()
@@ -835,7 +883,7 @@ class Queue:
             self.store, config.repo, config.checkout, config.landing_branch, sessions,
             landing_tip, list(ineligible), result, plugin.notify if plugin else None,
             plugin.diagnostics if plugin else (), now_dt, gate_host=self.host,
-            extra_records=extra, failed=failed,
+            extra_records=extra, failed=failed, fast=fast,
         )
         by_branch = {item.branch: item for item in entries}
         landed = [(b, s) for b, s in result.landed if (b, s) not in failed]
@@ -1007,6 +1055,72 @@ class Queue:
         self.runner.derived = plugin.derived
         return self.runner
 
+    def _enrol(self, entries: Sequence[BranchEntry], now: datetime) -> None:
+        """Enrol each registered branch's signing key in the queue's key
+        store, for the certificate fast path (N5 (c): session keys,
+        self-attested, audited). A revoked key stays revoked."""
+        problems = []
+        for item in entries:
+            if item.key_id is None or item.public_key is None or item.state != "active":
+                continue
+            try:
+                keystore.enrol(self.config.keys_path, item.key_id, item.public_key, item.branch,
+                               item.session, now)
+            except keystore.KeyStoreError as error:
+                problems.append(f"the signing key of {item.branch} is not enrolled: {error}")
+        self._events("key:", problems)
+
+    def _fast_path(self, runner: GateRunner, plugin: Plugin, candidates: Sequence[Candidate],
+                   sessions: Mapping[str, str], checks: CandidateChecks) -> FastLanding | None:
+        """Land at most one candidate on the certificate fast path."""
+        config = self.config
+        self._phase("fast-path", int(self._clock()))
+        fast = try_fast_path(
+            config.checkout, config.remote, config.landing_branch,
+            lambda: fetch_landing_tip(config.checkout, config.remote, config.landing_branch),
+            candidates, sessions, plugin.gate, config.keys_path, checks,
+            prepare=self._counted(runner, runner.prepare),
+            land=self._gate(runner, runner.land_verified),
+        )
+        self._events("fast:", fast.alerts)
+        for branch, why in fast.passed_over:
+            self._log(f"fast path: {branch} waits for a batch: {why}")
+        landed = fast.landed
+        if landed is None:
+            return None
+        self.state.strikes.landed([landed.snapshot])
+        self.state.count(f"fast_landings:{landed.key_class}")
+        if landed.sampled:
+            self.state.fast_pending.append({"merge": landed.merge, "branch": landed.branch,
+                                            "key_ids": list(landed.key_ids)})
+        self._save()
+        return landed
+
+    def _audit(self, runner: GateRunner, plugin: Plugin, now: datetime) -> None:
+        """In idle time, audit one sampled fast-path landing (N5): run the
+        check on it, and revoke the keys behind one that fails."""
+        if not self.state.fast_pending or plugin.gate.step is None:
+            return
+        self._phase("auditing", int(self._clock()))
+        try:
+            audited = audit_one(self.state.fast_pending, self._counted(runner, runner.audit),
+                                self.config.keys_path, now)
+        except keystore.KeyStoreError as error:
+            self._events("audit:", [f"the audit cannot revoke a key: {error}"])
+            return
+        self._events("audit:", [])
+        if audited is None:
+            return
+        kind = audited.outcome.kind
+        self.state.count("fast_audits:" + ("passed" if kind == CHECKED else
+                                            "failed" if kind == RED else "no-answer"))
+        if kind == RED:
+            self._alert(f"audit:{audited.merge}",
+                        f"the audit of the fast-path landing {audited.merge[:12]} failed its "
+                        f"check; revoked {', '.join(audited.revoked) or 'no key'}: "
+                        f"{audited.outcome.message}")
+        self._save()
+
     def _counted(self, runner: GateRunner, step: Callable) -> Callable:
         """``step`` (a regenerate-only or repair step), its steps and
         unleased steps counted into the metrics as a gate's are (Q13)."""
@@ -1020,7 +1134,13 @@ class Queue:
                 self._save()
         return counted
 
-    def _gate(self, runner: GateRunner) -> Callable[[str, str], GateOutcome]:
+    def _gate(self, runner: GateRunner,
+              step: Callable[[str, str], GateOutcome] | None = None
+              ) -> Callable[[str, str], GateOutcome]:
+        """A gate of ``tip`` on ``base`` by ``step`` (a batch's gate, or a
+        fast-path landing), kept in flight until its landing is recorded."""
+        step = step or runner.run
+
         def gate(tip: str, base: str) -> GateOutcome:
             now = self._clock()
             batch = {"tip": tip, "base": base}
@@ -1037,7 +1157,7 @@ class Queue:
             started = time.monotonic()
             outcome: GateOutcome | None = None
             try:
-                outcome = runner.run(tip, base)
+                outcome = step(tip, base)
                 if outcome.kind == LANDED and outcome.landed_tip:
                     # The derived paths were regenerated: the commit on the
                     # landing branch is the amended tip, which the settle
@@ -1156,6 +1276,14 @@ class Queue:
              [(f'{label},reason="{key.split(":", 1)[1]}"', value)
               for key, value in sorted(self.state.counters.items())
               if key.startswith("bounces:")]),
+            ("landing_fast_path_landings_total", "counter",
+             [(f'{label},key_class="{key.split(":", 1)[1]}"', value)
+              for key, value in sorted(self.state.counters.items())
+              if key.startswith("fast_landings:")]),
+            ("landing_fast_path_audits_total", "counter",
+             [(f'{label},result="{key.split(":", 1)[1]}"', value)
+              for key, value in sorted(self.state.counters.items())
+              if key.startswith("fast_audits:")]),
             ("landing_repairs_total", "counter",
              [(f'{label},result="{key.split(":", 1)[1]}"', value)
               for key, value in sorted(self.state.counters.items())

@@ -505,10 +505,23 @@ def _merge_one(
         refused = _refused(checkout, tip, branch, snapshot, tree, checks, deadline)
         if refused is not None:
             return refused
+    return Merged(branch, snapshot,
+                  merge_commit(checkout, tip, snapshot, tree, branch, landing_branch,
+                               sessions.get(branch)))
+
+
+def merge_commit(checkout: Path, tip: str, snapshot: str, tree: str, branch: str,
+                 landing_branch: str, session: str | None) -> str:
+    """Make the merge commit of ``snapshot`` onto ``tip`` with ``tree``, in
+    the object store; its id.
+
+    Raises:
+        gitcmd.GitError: git failed.
+    """
     message = (
         f"Merge branch '{branch}' into {landing_branch}\n\n"
         f"Snapshot: {snapshot}\n"
-        f"Session: {sessions.get(branch) or 'unknown'}\n"
+        f"Session: {session or 'unknown'}\n"
     )
     done = gitcmd.run(
         checkout, "commit-tree", "--no-gpg-sign", "-p", tip, "-p", snapshot, "-m", message,
@@ -518,7 +531,7 @@ def _merge_one(
     merge = gitcmd.text(done.stdout)
     if done.returncode != 0 or not _OBJECT_ID.fullmatch(merge):
         raise gitcmd.GitError(f"git commit-tree failed: {gitcmd.text(done.stderr)}")
-    return Merged(branch, snapshot, merge)
+    return merge
 
 
 def _require_commit(checkout: Path, commit: str, what: str) -> None:
