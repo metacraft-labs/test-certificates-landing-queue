@@ -379,12 +379,16 @@ class IsolationTest(ChecksFixture):
         loud = self.checks([CandidateCheck("loud", (sys.executable, "-c", textwrap.dedent("""\
             import sys
             sys.stdout.write("x" * 20000 + "\\n")
-            sys.stdout.write("line\\n" * 100000)
+            sys.stdout.write(("y" * 999 + "\\n") * 1000)
             sys.exit(10)
         """)))])
         (out,) = self.build([self.candidate("a", {"x": "a\n"})], loud).left_out
         self.assertTrue(out.output[0].endswith(" [cut]"), out.output[0][-20:])
-        self.assertLessEqual(sum(len(line) + 1 for line in out.output), 70 * 1024)
+        # Only the first 64 KiB are read: the 20001-byte first line, then
+        # whole 1000-byte lines, then part of one.
+        read = 20001 + sum(len(line) + 1 for line in out.output[1:])
+        self.assertLessEqual(read, 64 * 1024 + 1)
+        self.assertGreater(read, 64 * 1024 - 1000)
         self.assertGreater(len(out.output), 1)
         record = from_left_out("proj", out, "main", "host:a", T0)
         self.assertLessEqual(len(record.output), 201)
@@ -421,11 +425,19 @@ class IsolationTest(ChecksFixture):
         # repository between rounds: its configuration, or a hook.
         ran = self.root / "ran"
         self.build([self.candidate("a", {"x": "a\n"})])
-        for n, plant in enumerate(("config", "hook")):
+        for n, plant in enumerate(("config", "hook", "attributes")):
             with self.subTest(plant):
                 if plant == "config":
                     git(self.root / "checks", "config", "core.hooksPath", str(self.root / "h"))
                     hooks = self.root / "h"
+                elif plant == "attributes":
+                    # Attributes name a filter the user's configuration
+                    # defines; the hook is planted outside, where nothing
+                    # runs it unless the repository is left as it is.
+                    attributes = self.root / "checks" / ".git" / "info" / "attributes"
+                    attributes.write_text("* filter=planted\n")
+                    hooks = self.root / "unused-hooks"
+                    b_attr = self.root / "checks" / ".git" / "info" / "attributes"
                 else:
                     hooks = self.root / "checks" / ".git" / "hooks"
                 hooks.mkdir(exist_ok=True)
@@ -436,6 +448,23 @@ class IsolationTest(ChecksFixture):
                 self.assertEqual([m.branch for m in batch.merged], [f"b{n}"])
                 self.assertFalse(ran.exists(), f"a {plant} written into the checks' "
                                                "repository ran")
+                if plant == "attributes":
+                    self.assertFalse(b_attr.exists(), "the attributes were kept")
+
+
+    def test_what_a_check_writes_into_its_repository_is_undone_before_the_next(self) -> None:
+        ran = self.root / "ran"
+        hooks = self.root / "h"
+        hooks.mkdir()
+        (hooks / "post-checkout").write_text(f"#!/bin/sh\ntouch {ran}\n")
+        (hooks / "post-checkout").chmod(0o755)
+        checks = self.checks([
+            CandidateCheck("writer", ("git", "config", "core.hooksPath", str(hooks))),
+            CandidateCheck("second", ("true",)),
+        ])
+        batch = self.build([self.candidate("a", {"x": "a\n"})], checks)
+        self.assertEqual([m.branch for m in batch.merged], ["a"])
+        self.assertFalse(ran.exists(), "a hook one check configured ran for the next")
 
 
 class DerivedChecksTest(ChecksFixture):
@@ -484,14 +513,17 @@ class TimeTest(ChecksFixture):
                          ((), (), ["b"]))
         # Within the merge phase's own deadline, but past it by the time the
         # check would start: left for later, not run, not an error.
-        c = self.candidate("c", {"y": "c\n"})
+        # The build's first candidate is judged whatever the time; the
+        # next one's checks do not start.
+        first = self.candidate("first", {"z": "f\n"})
+        c = self.candidate("c", {"y": "c\n"}, 1)
         runs = self.check_runs()
-        batch = build_batch(self.gate, self.base(), [c], self.sessions, "main", 4,
+        batch = build_batch(self.gate, self.base(), [first, c], self.sessions, "main", 4,
                             self.root / "cache", checks=self.checks(clock=lambda: 1e12),
                             deadline=time.monotonic() + 3600)
-        self.assertEqual((batch.merged, batch.postponed, [x.branch for x in batch.rest]),
-                         ((), (), ["c"]))
-        self.assertEqual(self.check_runs(), runs)
+        self.assertEqual(([m.branch for m in batch.merged], batch.postponed,
+                          [x.branch for x in batch.rest]), (["first"], (), ["c"]))
+        self.assertEqual(self.check_runs(), runs + 1)
 
     def test_a_started_check_runs_to_its_timeout_and_later_ones_wait(self) -> None:
         # A check that hangs past the deadline ends as the queue's error,
@@ -516,6 +548,24 @@ class TimeTest(ChecksFixture):
                              tick=lambda: ticks.append(1))
         self.build([self.candidate("a", {"README": "a\n"})], checks)
         self.assertEqual(len(ticks), 2)
+
+
+    def test_the_first_candidate_s_checks_are_never_cut(self) -> None:
+        # Its checks together outlast the merge phase; every round would
+        # otherwise cut them, and nothing would land (land-queue3's repro H).
+        slow = self.root / "slow.py"
+        slow.write_text("import time\ntime.sleep(1.5)\n")
+        checks = [CandidateCheck(name, (sys.executable, str(slow)))
+                  for name in ("first-slow", "second-slow")]
+        a = self.candidate("a", {"README": "a\n"})
+        b = self.candidate("b", {"x": "b\n"}, 1)
+        plugin = self.plugin()
+        runner = GateRunner(self.gate, "origin", "main", plugin.gate, None, self.root / "work",
+                            lambda line: None, poll=0.05)
+        result = land(self.gate, runner.run, [a, b], self.sessions, "main", 4,
+                      self.root / "cache", Strikes(), merge_budget=1.0,
+                      checks=self.checks(checks))
+        self.assertIn("a", [x for x, _ in result.landed])
 
 
 class CheckErrorAlertTest(unittest.TestCase):

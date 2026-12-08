@@ -259,7 +259,8 @@ def build_batch(
             submodule fetches have only their own budget. No candidate check
             starts after it either (one already running gets its whole
             timeout), and a candidate whose checks it cut short goes to
-            ``rest``.
+            ``rest``; but it never cuts the checks of the build's first
+            candidate to be judged, so each build judges one.
         derived: The plug-in's derived paths: a candidate whose conflicts
             are all in them is merged, with the tip's content for them
             (:mod:`landing_queue.derived`).
@@ -299,15 +300,22 @@ def build_batch(
             rest.append(candidate)
             continue
         _require_commit(checkout, candidate.snapshot, f"the snapshot of {candidate.branch}")
+        # The deadline never cuts the checks of a build's first candidate
+        # to be judged: a candidate whose checks together outlast the
+        # merge phase would otherwise be cut, and everyone after it left,
+        # every round, and nothing would ever land (land-queue3's review).
+        # Each round therefore judges at least one candidate.
+        judged = merged or left_out or postponed or already_landed or carried
+        check_deadline = deadline if judged else None
         try:
             outcome = _merge_one(checkout, tip, candidate, sessions, landing_branch, publication,
-                                 derived, checks, deadline)
+                                 derived, checks, check_deadline)
             if outcome is None:
                 outcome = _classify_contained(checkout, base, merged, candidate)
             elif isinstance(outcome, LeftOut) and outcome.reason != "unpublished-submodule" \
                     and tip != base:
                 outcome = _conflict_with(checkout, base, outcome, merged, derived, checks,
-                                         deadline)
+                                         check_deadline)
         except OutOfTime:
             # Its checks could not answer within the merge phase: left for
             # a later round, as a candidate the deadline never reached.

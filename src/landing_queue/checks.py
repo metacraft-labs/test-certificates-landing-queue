@@ -192,7 +192,6 @@ class CandidateChecks:
         self.timeout = timeout
         self._tick = tick or (lambda: None)
         self._clock = clock
-        self._prepared = False
         self._results: dict[tuple[str, str, str], CheckFailure | CheckError | None] = {}
 
     def __bool__(self) -> bool:
@@ -269,9 +268,9 @@ class CandidateChecks:
         """
         repo = self.repository
         try:
-            if not self._prepared:
-                self._prepare()
-                self._prepared = True
+            # Before every check, not once a round: a check could write
+            # into it, and the next must not run what it wrote.
+            self._prepare()
             gitcmd.git(repo, "checkout", "--quiet", "--detach", "--force", self.revision)
             gitcmd.git(repo, "clean", "-ffdxq")
             head = gitcmd.git(repo, "rev-parse", "HEAD")
