@@ -424,6 +424,15 @@ def run_step(
             tempfile.mkdtemp(prefix="gate-scratch-", dir=request.state_dir)))
     try:
         return _run_step(request, status, environ, clock, sleep)
+    except StepStopped:
+        # The runner stopped the step (its ceiling, or the queue stopping),
+        # possibly in the middle of candidate code or of the step's own
+        # clean-up. Leave the checkout as the step found it, clean at the
+        # tip, so the next gate does not find "changes the queue did not
+        # make": its children first, so none writes after the reset.
+        reap_descendants()
+        _reset(request.checkout, request.tip)
+        raise
     finally:
         if own_scratch:
             shutil.rmtree(request.scratch, ignore_errors=True)
@@ -1950,6 +1959,10 @@ class GateRunner:
             self._log(f"gate step for {tip[:12]}: stopping it ({stopped})")
             grace = margin(self.settings.timeout) / 2 if stopped == "timeout" else 10.0
             self._stop_all(process, step_identity, children, grace)
+            # A step killed before it could clean up leaves its work in the
+            # checkout; the next gate would refuse that as changes the queue
+            # did not make. Everything of the step has ended now.
+            _reset(self.checkout, tip)
         else:
             # The step has exited; anything it left running goes now.
             self._read_events(status_path, offset, events)
