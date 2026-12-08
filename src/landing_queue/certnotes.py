@@ -153,7 +153,10 @@ def publish(checkout: Path, tree: str, records: tuple[str, ...]) -> None:
     if not records:
         return
     note = "".join(f"{DELIMITER}\n{record}" for record in records)
-    done = gitcmd.run(checkout, "notes", f"--ref={NOTES_REF}", "add", "--force", "-F", "-",
+    # --no-stripspace: the records' bytes are signed payloads, and git's
+    # default clean-up of a note's text would change them.
+    done = gitcmd.run(checkout, "notes", f"--ref={NOTES_REF}", "add", "--force",
+                      "--no-stripspace", "-F", "-",
                       tree, input_bytes=note.encode("utf-8"),
                       extra_env=gitcmd.commit_identity_env(checkout))
     if done.returncode != 0:

@@ -74,6 +74,18 @@ class KeyStoreTest(unittest.TestCase):
         self.assertEqual(find(self.path, "k").status, "revoked")
         self.assertIsNone(revoke(self.path, "absent", "x", NOW))
 
+    def test_a_revoked_key_cannot_return_under_another_id(self) -> None:
+        enrol(self.path, "k1", KEY, "a", "h:a", NOW)
+        revoke(self.path, "k1", "the audit failed", NOW)
+        with self.assertRaises(KeyStoreError) as caught:
+            enrol(self.path, "k2", KEY + " new comment", "a", "h:a", NOW)
+        self.assertIn("revoked", str(caught.exception))
+        self.assertIsNone(find(self.path, "k2"))
+        # Nor an active one under a second id.
+        enrol(self.path, "k3", OTHER, "b", "h:b", NOW)
+        with self.assertRaises(KeyStoreError):
+            enrol(self.path, "k4", OTHER, "b", "h:b", NOW)
+
     def test_unacceptable_keys_are_refused(self) -> None:
         for key_id, public_key in (("has space", KEY), ("ok", "not a key"),
                                    ('quo"te', KEY), ("ok", "ssh-ed25519 !!!")):

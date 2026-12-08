@@ -201,10 +201,17 @@ def enrol(path: Path, key_id: str, public_key: str, branch: str, session: str,
     is: enrolment is repeated each round for every registered branch, and
     never re-activates a revoked key.
 
+    Revocation is of the key, not of its id or its owner. A public key the
+    store holds under another id, revoked or not, is refused, so a revoked
+    key cannot return under a new id. A session whose key was revoked can
+    still register a new key pair: under option (c) the trust is
+    self-attestation, and the audit judges the new key's landings afresh.
+
     Raises:
         KeyStoreError: the id or the key is not acceptable, the id is
             enrolled with another public key (a key is never replaced under
-            the same id), or the store cannot be read or written.
+            the same id), the public key is enrolled under another id, or
+            the store cannot be read or written.
     """
     if not is_key_id(key_id):
         raise KeyStoreError(f"{key_id!r} is not an acceptable key id")
@@ -217,6 +224,10 @@ def enrol(path: Path, key_id: str, public_key: str, branch: str, session: str,
             if key.public_key != public_key:
                 raise KeyStoreError(f"the key id {key_id!r} is enrolled with another public key")
             return key
+    for key in keys:
+        if key.public_key == public_key:
+            raise KeyStoreError(f"this public key is enrolled as {key.key_id!r}"
+                                + (", and revoked" if key.status == "revoked" else ""))
     key = RegisteredKey(key_id, public_key, "active", key_class, branch, session,
                         utc_timestamp(now))
     save_keys(path, [*keys, key])

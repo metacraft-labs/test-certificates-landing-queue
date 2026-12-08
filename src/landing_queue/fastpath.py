@@ -27,8 +27,21 @@ How one round tries it (:func:`try_fast_path`), before it builds a batch:
   then makes the gate checkout's notes ref hold only the whole-tree
   records on ``B``'s tree (:mod:`landing_queue.certnotes`), and runs the
   verifier itself, from the plug-in's own revision, in the candidate
-  checks' repository (:mod:`landing_queue.checks`). The verifier is
-  therefore the landing tip's, never the candidate's.
+  checks' repository (:mod:`landing_queue.checks`). The verifier program
+  is therefore the landing tip's, never the candidate's. What it reads is
+  the candidate's checkout (``{checkout}``), so the contract a verifier
+  keeps is: treat the checkout as data, never run anything from it, and
+  take the policy that decides coverage from ``{base}``, the landing tip,
+  never from the candidate's tree. reprobuild's ``repro ci plan`` reads
+  the policy of its ``--base``.
+* Only records whose signatures verify against a key active in the
+  queue's store count (:mod:`landing_queue.signatures`): they are the
+  only ones the verifier is shown, and their keys are the landing's, the
+  ones a failed audit revokes. A record's ``key_id`` alone is a claim.
+* A candidate that changes the plug-in file, or a file in the repository
+  a plug-in command names, goes to a batch: a self-certified tree must not
+  change what judges the landings after it. A key behind a landing that
+  awaits its audit lands nothing more until it is audited.
 * The verifier prints JSON. The certificate target must be in its
   ``skip`` list: either a top-level ``skip``, or the ``skip`` of every
   entry of a ``platforms`` list (``reprobuild.ci-plan.v2`` has the latter).
@@ -50,6 +63,7 @@ check on a fast-path landing and revokes the keys behind one that fails.
 from __future__ import annotations
 
 import json
+import posixpath
 import random
 import subprocess
 import tomllib
@@ -58,7 +72,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from landing_queue import certnotes, gitcmd, keystore
+from landing_queue import certnotes, gitcmd, keystore, signatures
 from landing_queue.batch import merge_commit
 from landing_queue.checks import CandidateChecks, CheckError
 from landing_queue.collect import Candidate
@@ -72,6 +86,13 @@ VERIFY_OUTPUT = 4 * 1024 * 1024
 
 #: The verifier's placeholders.
 PLACEHOLDERS = ("base", "keys", "checkout")
+
+#: The plug-in file, which a fast-path candidate may never change.
+PLUGIN_FILE = ".landing-queue.toml"
+
+#: How many idle rounds an audit may end with no answer before the landing
+#: is given up on, with an alert.
+AUDIT_TRIES = 3
 
 
 @dataclass(frozen=True)
@@ -141,19 +162,6 @@ def covered(output: bytes, target: str) -> tuple[bool, str]:
     return True, ""
 
 
-def signing_keys(records: Sequence[str]) -> tuple[str, ...]:
-    """The ``key_id`` each record names, in order, once each."""
-    keys: list[str] = []
-    for record in records:
-        try:
-            key_id = tomllib.loads(record).get("certificate", {}).get("key_id")
-        except tomllib.TOMLDecodeError:
-            continue
-        if isinstance(key_id, str) and key_id not in keys:
-            keys.append(key_id)
-    return tuple(keys)
-
-
 def try_fast_path(
     checkout: Path,
     remote: str,
@@ -165,8 +173,10 @@ def try_fast_path(
     keys_path: Path,
     checks: CandidateChecks,
     prepare: Callable[[str, str], GateOutcome],
-    land: Callable[[str, str], GateOutcome],
+    land: Callable[[str, str, Mapping[str, str]], GateOutcome],
     sample: Callable[[], float] = random.random,
+    protected: frozenset[str] = frozenset({PLUGIN_FILE}),
+    held: frozenset[str] = frozenset(),
 ) -> FastResult:
     """Land at most one candidate on the fast path; see the module notes.
 
@@ -182,10 +192,22 @@ def try_fast_path(
         checks: The round's candidate checks' repository, at the plug-in's
             revision, where the verifier runs.
         prepare: Runs a prepare step, normally :meth:`gate.GateRunner.prepare`.
-        land: Runs a verified landing, normally
-            :meth:`gate.GateRunner.land_verified` (wrapped by the caller,
-            which keeps the batch in flight).
+        land: Runs a verified landing, ``land(merge, base, facts)``,
+            normally :meth:`gate.GateRunner.land_verified` wrapped by the
+            caller, which keeps the landing in flight with ``facts`` (its
+            branch, snapshot, keys, key class and whether it is sampled),
+            so a settle after a crash still records and audits it.
         sample: Draws a number in [0, 1) for the audit's sampling.
+        protected: Paths a fast-path candidate may not change: the plug-in
+            file, and the files in the repository its commands run
+            (:func:`plugin_paths`). A candidate changing one goes to a
+            batch, where the check runs: a self-certified tree must not
+            change the verifier, the audit or the check that judge the
+            landings after it.
+        held: Keys behind a fast-path landing that awaits its audit. They
+            land nothing more on the fast path until it is audited, so a
+            key whose claims are false cannot keep landing while the queue
+            is too busy to audit (land-queue3's review).
     """
     result = FastResult()
     if settings.verify is None or settings.certificate is None or not candidates:
@@ -204,8 +226,14 @@ def try_fast_path(
     except (gitcmd.GitError, LandingError) as error:
         result.alerts.append(f"the fast path cannot read the remote: {error}")
         return result
+    public = {key_id: key.public_key for key_id, key in active.items() if key_id not in held}
+    waiting = {key_id: key.public_key for key_id, key in active.items() if key_id in held}
     for candidate in candidates:
-        why = _ineligible(checkout, base, candidate, active)
+        try:
+            why = _ineligible(checkout, base, candidate, public, protected, waiting)
+        except signatures.SignatureError as error:
+            result.alerts.append(f"the fast path is off: {error}")
+            return result
         if isinstance(why, str):
             result.passed_over.append((candidate.branch, why))
             continue
@@ -223,43 +251,97 @@ def try_fast_path(
         except gitcmd.GitError as error:
             result.alerts.append(f"the fast path cannot merge {candidate.branch}: {error}")
             return result
+        key_class = "session" if any(active[k].key_class == "session" for k in keys) \
+            else "protected"
+        sampled = sample() < settings.audit_rate
+        facts = {"fast_branch": candidate.branch, "fast_snapshot": candidate.snapshot,
+                 "fast_key_class": key_class, "fast_key_ids": ",".join(keys),
+                 "fast_sampled": "1" if sampled else "0"}
         result.steps += 1
-        outcome = land(merge, base)
+        outcome = land(merge, base, facts)
         if outcome.kind != LANDED:
             result.passed_over.append(
                 (candidate.branch, f"its fast-path landing ended {outcome.kind} "
                                    f"{outcome.detail}: {outcome.message}"))
             return result  # one try a round: the tip, or the host, changed
-        key_class = "session" if any(active[k].key_class == "session" for k in keys) \
-            else "protected"
         result.landed = FastLanding(candidate.branch, candidate.snapshot,
-                                    outcome.landed_tip or merge, keys, key_class,
-                                    sample() < settings.audit_rate)
+                                    outcome.landed_tip or merge, keys, key_class, sampled)
         return result
     return result
 
 
-def _ineligible(checkout: Path, base: str, candidate: Candidate,
-                active: Mapping[str, keystore.RegisteredKey]
+def _ineligible(checkout: Path, base: str, candidate: Candidate, public: Mapping[str, str],
+                protected: frozenset[str], waiting: Mapping[str, str] | None = None
                 ) -> str | tuple[str, tuple[str, ...], tuple[str, ...]]:
     """Why the candidate cannot take the fast path, cheaply, before any
-    step runs; or its tree, its whole-tree records and the active keys
-    that signed them."""
+    step runs; or its tree, the whole-tree records on it whose signatures
+    verify against the queue's active keys, and those keys.
+
+    Only verified records count: a record's ``key_id`` is a claim, and the
+    keys behind a landing are the ones the audit revokes.
+
+    Raises:
+        signatures.SignatureError: signatures cannot be checked here.
+    """
     snapshot = candidate.snapshot
     try:
         if snapshot == base or gitcmd.run(checkout, "merge-base", "--is-ancestor", base,
                                           snapshot).returncode != 0:
             return f"it does not contain the landing tip {base[:12]}"
+        changed = set(gitcmd.git(checkout, "diff", "--name-only", "--no-renames", "-z",
+                                 base, snapshot).split("\0")) - {""}
         tree = gitcmd.git(checkout, "rev-parse", f"{snapshot}^{{tree}}")
         found = certnotes.whole_tree_records(checkout, tree)
     except gitcmd.GitError as error:
         return f"git failed on it: {error}"
+    touched = sorted(changed & protected)
+    if touched:
+        return (f"it changes {', '.join(touched)}, which the plug-in is or runs: only a "
+                "batch's check may land that")
     if not found.records:
         return "no whole-tree certificate is attached to its tree"
-    keys = tuple(key for key in signing_keys(found.records) if key in active)
-    if not keys:
-        return "no certificate on its tree is signed by a key active in the queue's store"
-    return tree, found.records, keys
+    records, keys = [], []
+    for record in found.records:
+        key_id = signatures.verified_key(record, public)
+        if key_id is not None:
+            records.append(record)
+            if key_id not in keys:
+                keys.append(key_id)
+    if not records:
+        if waiting and any(signatures.verified_key(record, waiting) for record in found.records):
+            return ("its key's earlier fast-path landing awaits its audit, which runs in an "
+                    "idle round")
+        return ("no certificate on its tree carries a signature that verifies with a key "
+                "active in the queue's store")
+    return tree, tuple(records), tuple(keys)
+
+
+def plugin_paths(checkout: Path, revision: str, commands: Sequence[Sequence[str]]
+                 ) -> frozenset[str]:
+    """The plug-in file, and every argument of the plug-in's commands that
+    names a file in the repository at ``revision``: what a fast-path
+    candidate may not change.
+
+    A command may run other files in the repository (a script that sources
+    another); those are not seen here. A project keeps its plug-in's
+    commands self-contained, or host-installed, for the fast path's sake.
+
+    Raises:
+        gitcmd.GitError: git failed.
+    """
+    found = {PLUGIN_FILE}
+    for command in commands:
+        for argument in command:
+            path = argument.strip()
+            if (not path or path.startswith("-") or "{" in path or "\0" in path
+                    or posixpath.isabs(path)):
+                continue
+            path = posixpath.normpath(path)
+            if path.startswith("..") or path == ".":
+                continue
+            if gitcmd.run(checkout, "cat-file", "-e", f"{revision}:{path}").returncode == 0:
+                found.add(path)
+    return frozenset(found)
 
 
 def _verify(checkout: Path, base: str, candidate: Candidate, tree: str,
@@ -312,13 +394,16 @@ class AuditResult:
     Attributes:
         merge: The fast-path landing audited.
         outcome: The check's outcome: :data:`gate.CHECKED`, ``red``, or no
-            answer (the landing stays to be audited).
+            answer (the landing is tried again later, after the others).
         revoked: The keys revoked for it.
+        given_up: The check gave no answer :data:`AUDIT_TRIES` times; the
+            landing is no longer audited, and the caller alerts.
     """
 
     merge: str
     outcome: GateOutcome
     revoked: tuple[str, ...] = ()
+    given_up: bool = False
 
 
 def audit_one(pending: list[dict], audit: Callable[[str], GateOutcome], keys_path: Path,
@@ -330,6 +415,11 @@ def audit_one(pending: list[dict], audit: Callable[[str], GateOutcome], keys_pat
     A red check revokes every key behind the landing in the queue's store:
     the landing rested on their claim, and that claim was false. A key so
     revoked stops every later fast-path landing that relies on it.
+
+    A check with no answer (a timeout, a kill, an exit status that is not
+    a verdict) leaves the landing pending behind the others, so one such
+    landing never stops the audit of the rest; after :data:`AUDIT_TRIES`
+    of them it is given up on.
 
     Raises:
         keystore.KeyStoreError: a key could not be revoked (the landing
@@ -343,6 +433,11 @@ def audit_one(pending: list[dict], audit: Callable[[str], GateOutcome], keys_pat
         pending.pop(0)
         return AuditResult(item["merge"], outcome)
     if outcome.kind != RED:
+        pending.pop(0)
+        item["tries"] = int(item.get("tries", 0)) + 1
+        if item["tries"] >= AUDIT_TRIES:
+            return AuditResult(item["merge"], outcome, given_up=True)
+        pending.append(item)
         return AuditResult(item["merge"], outcome)
     revoked = []
     for key_id in item.get("key_ids", []):
@@ -354,5 +449,5 @@ def audit_one(pending: list[dict], audit: Callable[[str], GateOutcome], keys_pat
     return AuditResult(item["merge"], outcome, tuple(revoked))
 
 
-__all__ = ["AuditResult", "FastLanding", "FastResult", "PLACEHOLDERS", "audit_one", "covered",
-           "signing_keys", "try_fast_path"]
+__all__ = ["AUDIT_TRIES", "AuditResult", "FastLanding", "FastResult", "PLACEHOLDERS",
+           "PLUGIN_FILE", "audit_one", "covered", "plugin_paths", "try_fast_path"]

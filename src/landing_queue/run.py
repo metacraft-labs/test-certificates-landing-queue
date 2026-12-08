@@ -71,7 +71,9 @@ from landing_queue.batch import Postponed
 from landing_queue.bounces import BounceRecord, from_postponed
 from landing_queue.checks import CandidateChecks
 from landing_queue.collect import Candidate, collect, fetch_commits, fetch_tips
-from landing_queue.fastpath import FastLanding, audit_one, try_fast_path
+from landing_queue.fastpath import (
+    AUDIT_TRIES, FastLanding, audit_one, plugin_paths, try_fast_path,
+)
 from landing_queue.gate import CHECKED, LANDED, RED, GateOutcome, GateRunner
 from landing_queue.hold import HoldKeeper
 from landing_queue.landing import LandingError, LandingResult, fetch_landing_tip, land
@@ -261,6 +263,22 @@ class InstanceConfig:
                           Path(os.path.expanduser(required("LANDING_CHECKOUT"))),
                           path("LANDING_WORKSPACE_ROOT")),
         )
+
+
+#: How long a sampled fast-path landing may wait for its audit before the
+#: queue alerts that it is never idle enough to audit.
+AUDIT_STARVED = 24 * 3600
+
+
+def _plugin_commands(plugin: Plugin) -> list[tuple[str, ...]]:
+    """Every command the plug-in names, for the files a fast-path candidate
+    may not change (:func:`fastpath.plugin_paths`)."""
+    gate = plugin.gate
+    commands = [gate.step, gate.wrap, gate.verify, plugin.derived.regenerate,
+                plugin.sibling_pins, plugin.notify.command if plugin.notify else None,
+                *(rule.command for rule in plugin.repairs),
+                *(check.command for check in plugin.candidate_checks)]
+    return [tuple(command) for command in commands if command]
 
 
 def _outside(name: str, value: Path | None, *roots: Path | None) -> Path | None:
@@ -751,12 +769,24 @@ class Queue:
                     # that must not be overwritten (land-queue3's review).
                     pending.append((branch, snapshot))
             failed: set[tuple[str, str]] = set()
+            fast = {}
+            if batch.get("fast_key_class"):
+                # A fast-path landing the round did not get to record: its
+                # record names its path, and its audit sample is kept.
+                fast[(batch.get("fast_branch", ""), batch.get("fast_snapshot", ""))] = \
+                    batch["fast_key_class"]
+                if batch.get("fast_sampled") == "1" and not any(
+                        item.get("merge") == tip for item in self.state.fast_pending):
+                    self.state.fast_pending.append({
+                        "merge": tip, "branch": batch.get("fast_branch", ""),
+                        "key_ids": [k for k in batch.get("fast_key_ids", "").split(",") if k],
+                        "at": now})
             if pending:
                 self._log(f"the batch {tip[:12]} landed; recording "
                           f"{', '.join(branch for branch, _ in pending)}")
                 self._report(LandingResult(landed=pending, landed_tip=tip), [], sessions,
                              landing_tip, entries, now, RoundReport(), judge=False,
-                             failed=failed)
+                             failed=failed, fast=fast)
             if not failed:
                 self.state.in_flight.remove(batch)
             else:
@@ -824,6 +854,11 @@ class Queue:
                                                             fast_landed.snapshot)]
         if not candidates and runner is not None and fast_landed is None:
             self._audit(runner, plugin, now_dt)
+        oldest = min((int(item.get("at", now)) for item in self.state.fast_pending),
+                     default=now)
+        self._events("audit-starved:", [
+            f"a fast-path landing has waited {(now - oldest) // 3600} hours for its audit, "
+            "which runs only in idle rounds"] if now - oldest >= AUDIT_STARVED else [])
         if candidates:
             if runner is not None:
                 result = land(
@@ -1075,12 +1110,23 @@ class Queue:
         """Land at most one candidate on the certificate fast path."""
         config = self.config
         self._phase("fast-path", int(self._clock()))
+        try:
+            protected = plugin_paths(config.checkout, self._plugin_revision or checks.revision,
+                                     _plugin_commands(plugin))
+        except gitcmd.GitError as error:
+            self._events("fast:", [f"the fast path is off: cannot read the plug-in's files: "
+                                   f"{error}"])
+            return None
         fast = try_fast_path(
             config.checkout, config.remote, config.landing_branch,
             lambda: fetch_landing_tip(config.checkout, config.remote, config.landing_branch),
             candidates, sessions, plugin.gate, config.keys_path, checks,
             prepare=self._counted(runner, runner.prepare),
-            land=self._gate(runner, runner.land_verified),
+            land=lambda tip, base, facts: self._gate(runner, runner.land_verified,
+                                                     facts)(tip, base),
+            protected=protected,
+            held=frozenset(key for item in self.state.fast_pending
+                           for key in item.get("key_ids", [])),
         )
         self._events("fast:", fast.alerts)
         for branch, why in fast.passed_over:
@@ -1092,7 +1138,8 @@ class Queue:
         self.state.count(f"fast_landings:{landed.key_class}")
         if landed.sampled:
             self.state.fast_pending.append({"merge": landed.merge, "branch": landed.branch,
-                                            "key_ids": list(landed.key_ids)})
+                                            "key_ids": list(landed.key_ids),
+                                            "at": int(self._clock())})
         self._save()
         return landed
 
@@ -1111,6 +1158,12 @@ class Queue:
         self._events("audit:", [])
         if audited is None:
             return
+        if audited.given_up:
+            self._alert(f"audit-given-up:{audited.merge}",
+                        f"the audit of the fast-path landing {audited.merge[:12]} gave no "
+                        f"answer {AUDIT_TRIES} times ({audited.outcome.kind} "
+                        f"{audited.outcome.detail}: {audited.outcome.message}); it is no "
+                        "longer audited, and the keys behind it stay active")
         kind = audited.outcome.kind
         self.state.count("fast_audits:" + ("passed" if kind == CHECKED else
                                             "failed" if kind == RED else "no-answer"))
@@ -1135,15 +1188,18 @@ class Queue:
         return counted
 
     def _gate(self, runner: GateRunner,
-              step: Callable[[str, str], GateOutcome] | None = None
+              step: Callable[[str, str], GateOutcome] | None = None,
+              extra: Mapping[str, str] | None = None,
               ) -> Callable[[str, str], GateOutcome]:
         """A gate of ``tip`` on ``base`` by ``step`` (a batch's gate, or a
-        fast-path landing), kept in flight until its landing is recorded."""
+        fast-path landing), kept in flight until its landing is recorded.
+        ``extra`` is kept with it (a fast-path landing's facts), so a
+        settle after a crash records the landing as it was."""
         step = step or runner.run
 
         def gate(tip: str, base: str) -> GateOutcome:
             now = self._clock()
-            batch = {"tip": tip, "base": base}
+            batch = {"tip": tip, "base": base, **(extra or {})}
             self.state.in_flight.append(batch)
             self._save()
             try:

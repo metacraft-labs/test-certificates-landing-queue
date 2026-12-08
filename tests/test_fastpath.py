@@ -38,6 +38,8 @@ import os, subprocess, sys
 open({steps!r}, "a").write("step\\n")
 if os.path.exists("BAD"):
     sys.exit(2)
+if os.path.exists("NOANSWER"):
+    sys.exit(3)  # not a verdict (red_exit is [2]): no answer
 tree = subprocess.run(["git", "rev-parse", "HEAD^{{tree}}"], capture_output=True,
                       text=True, check=True).stdout.strip()
 d = os.path.join(os.environ["TEST_CERTIFICATES_DIR"], "v1", "git-tree-sha1", tree)
@@ -57,6 +59,7 @@ untracked = false
 
 class FastPathFixture(LoopFixture):
     derived = ""
+    gate_extra = ""
 
     def setUp(self) -> None:
         super().setUp()
@@ -79,6 +82,7 @@ class FastPathFixture(LoopFixture):
             red_exit = [2]
             certificate = "pre-commit"
             verify = {json.dumps(verify)}
+            {self.gate_extra}
             [notify]
             command = {json.dumps([sys.executable, str(notify), "{to}", "{message}"])}
         """ + textwrap.dedent(self.derived))
@@ -304,6 +308,131 @@ class AuditTest(FastPathFixture):
         self.assertEqual(find(self.keys_path(), "session-a").status, "active")
         queue.round()
         self.assertEqual(self.steps_run(), 1, "an audited landing is not audited again")
+
+
+class ForgedKeyIdTest(FastPathFixture):
+    def test_only_keys_whose_signatures_verify_stand_behind_a_landing(self) -> None:
+        # A record claiming another session's key id, with a signature that
+        # does not verify for it, rides along with a valid one: the audit
+        # must revoke only the key that really signed (the separate review).
+        from landing_queue.keystore import enrol
+        victim, _ = self.key("victim")
+        enrol(self.keys_path(), "victim", victim, "v", "host:v", datetime.now(timezone.utc))
+        bad = self.fast_branch("a", {"BAD": "x"}, key_id=None, enrol="session-a")
+        tree = git(self.seed, "rev-parse", f"{bad}^{{tree}}")
+        valid = self.certificate(tree, "session-a")
+        forged = valid.replace('key_id = "session-a"', 'key_id = "victim"')
+        self.attach(tree, valid, forged)
+        queue = self.queue()
+        queue.start()
+        self.assertEqual(queue.round().landed, [("a", bad)])
+        queue.round()  # idle: the audit is red
+        self.assertEqual(find(self.keys_path(), "session-a").status, "revoked")
+        self.assertEqual(find(self.keys_path(), "victim").status, "active")
+
+    def test_a_record_whose_signature_does_not_verify_lands_nothing(self) -> None:
+        snapshot = self.fast_branch("x", key_id=None, enrol="session-a")
+        tree = git(self.seed, "rev-parse", f"{snapshot}^{{tree}}")
+        record = self.certificate(tree, "session-a")
+        # A changed payload (git's note clean-up would undo trailing space).
+        self.attach(tree, record.replace('result = "passed"', 'result =  "passed"'))
+        queue = self.queue()
+        queue.start()
+        self.assertEqual(queue.round().landed, [("x", snapshot)])
+        self.assertIsNone(entry(self.store, "proj", "x").last_landed_path)
+
+
+class AuditNoAnswerTest(FastPathFixture):
+    def test_a_landing_without_an_answer_does_not_stop_the_audit(self) -> None:
+        from landing_queue.fastpath import AUDIT_TRIES
+        quiet = self.fast_branch("a", {"NOANSWER": "x"})
+        queue = self.queue()
+        queue.start()
+        self.assertEqual(queue.round().landed, [("a", quiet)])
+        git(self.seed, "pull", "--quiet", "--ff-only", "origin", "main")
+        bad = self.fast_branch("b", {"BAD": "x"}, key_id="session-b")
+        self.assertEqual(queue.round().landed, [("b", bad)])
+        queue.round()  # idle: a gives no answer, and goes behind b
+        self.assertEqual(find(self.keys_path(), "session-b").status, "active")
+        queue.round()  # idle: b is red
+        self.assertEqual(find(self.keys_path(), "session-b").status, "revoked")
+        for _ in range(AUDIT_TRIES):
+            queue.round()
+        self.assertEqual(queue.state.fast_pending, [])
+        self.assertTrue(any("ALERT" in line and "gave no answer" in line
+                            for line in self.logged), self.logged)
+        self.assertEqual(find(self.keys_path(), "session-a").status, "active")
+
+
+class ProtectedPathsTest(FastPathFixture):
+    def test_a_candidate_changing_the_plug_in_goes_to_a_batch(self) -> None:
+        git(self.seed, "switch", "--quiet", "main")
+        text = (self.seed / ".landing-queue.toml").read_text()
+        snapshot = self.fast_branch(
+            "x", {".landing-queue.toml": text.replace("[gate]", "[gate]\naudit_rate = 0")})
+        queue = self.queue()
+        queue.start()
+        self.assertEqual(queue.round().landed, [("x", snapshot)])
+        self.assertIsNone(entry(self.store, "proj", "x").last_landed_path)
+        self.assertEqual(self.steps_run(), 1)
+        self.assertTrue(any(".landing-queue.toml" in line for line in self.logged))
+
+
+class NoSampleTest(FastPathFixture):
+    gate_extra = "audit_rate = 0"
+
+    def test_an_unsampled_landing_is_not_audited(self) -> None:
+        snapshot = self.fast_branch("a")
+        queue = self.queue()
+        queue.start()
+        self.assertEqual(queue.round().landed, [("a", snapshot)])
+        queue.round()
+        self.assertEqual((queue.state.fast_pending, self.steps_run()), ([], 0))
+
+
+class SettleTest(FastPathFixture):
+    def test_a_landing_a_crash_left_in_flight_keeps_its_record_and_sample(self) -> None:
+        snapshot = self.fast_branch("a")
+        queue = self.queue()
+        queue.start()
+        self.assertEqual(queue.round().landed, [("a", snapshot)])
+        merge = self.origin_main()
+        # As if the queue died after the push: the landing in flight, its
+        # sample and its record not written.
+        base = git(self.origin, "rev-parse", f"{merge}^1")
+        queue.state.fast_pending.clear()
+        queue.state.in_flight.append({
+            "tip": merge, "base": base, "fast_branch": "a", "fast_snapshot": snapshot,
+            "fast_key_class": "session", "fast_key_ids": "session-a", "fast_sampled": "1"})
+        queue._save()
+        restarted = self.queue()
+        restarted.start()
+        restarted.round()
+        self.assertEqual(restarted.state.in_flight, [])
+        # The sample came back with the settle, and this idle round
+        # audited it: the check ran once, on the landing.
+        self.assertEqual(self.steps_run(), 1)
+        self.assertEqual(restarted.state.fast_pending, [])
+
+
+class HeldKeyTest(FastPathFixture):
+    def test_a_key_lands_nothing_more_until_its_landing_is_audited(self) -> None:
+        first = self.fast_branch("a")
+        queue = self.queue()
+        queue.start()
+        self.assertEqual(queue.round().landed, [("a", first)])
+        git(self.seed, "pull", "--quiet", "--ff-only", "origin", "main")
+        second = self.fast_branch("b", enrol=None)
+        # Busy: b is a candidate, so no audit runs; its key is held.
+        self.assertEqual(queue.round().landed, [("b", second)])
+        self.assertIsNone(entry(self.store, "proj", "b").last_landed_path)
+        self.assertTrue(any("awaits its audit" in line for line in self.logged))
+        queue.round()  # idle: a is audited, and passes
+        self.assertEqual(queue.state.fast_pending, [])
+        git(self.seed, "pull", "--quiet", "--ff-only", "origin", "main")
+        third = self.fast_branch("c", enrol=None)
+        self.assertEqual(queue.round().landed, [("c", third)])
+        self.assertEqual(entry(self.store, "proj", "c").last_landed_path, "fast")
 
 
 class LandingTipVerifierTest(FastPathFixture):

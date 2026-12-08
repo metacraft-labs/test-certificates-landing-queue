@@ -67,6 +67,13 @@ class StateError(Exception):
     """The state file cannot be read."""
 
 
+#: The keys a batch in flight keeps: its tip and base, how many settles
+#: failed, and, for a certificate fast-path landing, what its record and
+#: the audit need (:mod:`landing_queue.fastpath`).
+IN_FLIGHT_KEYS = ("tip", "base", "tries", "fast_branch", "fast_snapshot", "fast_key_class",
+                  "fast_key_ids", "fast_sampled")
+
+
 @dataclass
 class QueueState:
     """The state file's content; see the module notes."""
@@ -132,7 +139,7 @@ def from_json(data: Any) -> QueueState:
             strikes=Strikes.from_json(data.get("strikes", {})),
             unserved={(str(a), str(b)) for a, b in data.get("unserved", [])},
             in_flight=[{key: str(value) for key, value in item.items()
-                        if key in ("tip", "base", "tries")} for item in in_flight],
+                        if key in IN_FLIGHT_KEYS} for item in in_flight],
             last_landing_at=(int(data["last_landing_at"])
                              if data.get("last_landing_at") is not None else None),
             restarts=[int(t) for t in data.get("restarts", [])],
@@ -142,7 +149,8 @@ def from_json(data: Any) -> QueueState:
             check_errors={(str(a), str(b)): str(v)
                           for a, b, v in data.get("check_errors", [])},
             fast_pending=[{"merge": str(item["merge"]), "branch": str(item.get("branch", "")),
-                           "key_ids": [str(k) for k in item.get("key_ids", [])]}
+                           "key_ids": [str(k) for k in item.get("key_ids", [])],
+                           "at": int(item.get("at", 0)), "tries": int(item.get("tries", 0))}
                           for item in data.get("fast_pending", [])],
         )
     except StateError:
