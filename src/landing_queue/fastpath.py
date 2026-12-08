@@ -58,15 +58,17 @@ Who may sign is the operator's decision of 2026-12-04 (option (c)):
 session keys, enrolled at registration (:mod:`landing_queue.keystore`),
 checked afterwards by a sampled audit (:func:`audit_one`) that runs the
 check on a fast-path landing and revokes the keys behind one that fails.
-The audit runs under the plug-in the landing carries, so a later plug-in
-cannot turn an honest key's tree into a failure. A landing the audit gave
+The audit runs the check of the plug-in the landing carries, so a later
+plug-in cannot turn an honest key's tree into a failure; the wrap that
+confines it is the current plug-in's. A landing the audit gave
 up on with the host failing (parked) keeps its keys held until the
 operator's ``landing-queue fast-release`` (:func:`request_release`).
 
 A fast-path landing is also the one tree on the landing tip no gate
 passed, so the run loop does not take the tip as green while it holds one:
-a red gate on it first checks the tip alone (:func:`landing.land`'s
-``red_base``), and a red tip bounces nobody and revokes the keys behind it.
+a red or timed-out gate on it first checks the tip alone
+(:func:`landing.land`'s ``red_base``). A red tip bounces nobody and revokes
+the keys behind it; one that times out judges nobody and holds them.
 """
 
 from __future__ import annotations
@@ -374,8 +376,9 @@ def _ineligible(checkout: Path, base: str, candidate: Candidate, public: Mapping
             signed.append((record, key_id))
     if not signed:
         if waiting and any(signatures.verified_key(record, waiting) for record in claims):
-            return ("its key's earlier fast-path landing awaits its audit, which runs in an "
-                    "idle round")
+            return ("its key is held: an earlier fast-path landing of it awaits its audit, "
+                    "which runs in an idle round, was parked, or left the landing tip red "
+                    "or timing out")
         return ("no certificate on its tree carries a signature that verifies with a key "
                 "active in the queue's store")
     return tree, tuple(signed)

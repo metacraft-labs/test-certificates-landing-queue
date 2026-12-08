@@ -57,6 +57,7 @@ program checkout runs, the target checkout is gated (:class:`InstanceConfig`).
 from __future__ import annotations
 
 import os
+import dataclasses
 import re
 import signal
 import socket
@@ -75,7 +76,9 @@ from landing_queue.fastpath import (
     AUDIT_TRIES, HOST_TRIES, FastLanding, audit_one, plugin_paths, read_releases,
     try_fast_path,
 )
-from landing_queue.gate import CHECKED, LANDED, QUEUE_ERROR, RED, GateOutcome, GateRunner
+from landing_queue.gate import (
+    CHECKED, LANDED, QUEUE_ERROR, RED, TIMEOUT, GateOutcome, GateRunner,
+)
 from landing_queue.hold import HoldKeeper
 from landing_queue.landing import LandingError, LandingResult, fetch_landing_tip, land
 from landing_queue.lease import (
@@ -876,6 +879,8 @@ class Queue:
         self._events("audit-starved:", [
             f"a fast-path landing has waited {(now - oldest) // 3600} hours for its audit, "
             "which runs only in idle rounds"] if now - oldest >= AUDIT_STARVED else [])
+        candidates = self._not_waiting(candidates, landing_tip if fast_landed is None
+                                       else fast_landed.merge)
         if candidates:
             if runner is not None:
                 result = land(
@@ -892,6 +897,12 @@ class Queue:
                 if result.landed_tip is not None:
                     # A gate passed on the landing tip and everything under it.
                     self._tip_confirmed()
+                elif self.state.fast_bad_tip is not None:
+                    bad_tip = self.state.fast_bad_tip["tip"]
+                    known = set(self.state.fast_waiting)
+                    self.state.fast_waiting += [
+                        (branch, snapshot) for branch, snapshot, tip in result.waiting
+                        if tip == bad_tip and (branch, snapshot) not in known]
                 for _, kind in result.repairs:
                     self.state.count(f"repairs:{kind}")
         fast: dict[tuple[str, str], str] = {}
@@ -1146,7 +1157,8 @@ class Queue:
             land=lambda tip, base, facts: self._gate(runner, runner.land_verified,
                                                      facts)(tip, base),
             protected=protected,
-            held=frozenset(key for item in [*self.state.fast_pending, *self.state.fast_held]
+            held=frozenset(key for item in [*self.state.fast_pending, *self.state.fast_held,
+                                            *self._bad_landing()]
                            for key in item.get("key_ids", [])),
         )
         self._events("fast:", fast.alerts)
@@ -1165,15 +1177,19 @@ class Queue:
         # gate on it checks the tip alone before bouncing anyone.
         self.state.fast_unconfirmed = {"merge": landed.merge, "branch": landed.branch,
                                        "key_ids": list(landed.key_ids)}
-        self.state.fast_red_tip = None
+        self.state.fast_bad_tip = None
+        self.state.fast_waiting = []
         self._save()
         return landed
 
     def _audit_at(self, runner: GateRunner, commit: str) -> GateOutcome:
         """The check alone on ``commit``, under the plug-in ``commit``
         carries: a landing is judged by the plug-in it landed under, never
-        by one a later batch changed (land-queue3's review). A plug-in that
-        cannot be read there is the queue's error, never the tree's."""
+        by one a later batch changed (land-queue3's review). What confines
+        it, the wrap, is the current plug-in's: the tree is untrusted, and
+        an operator who tightened the wrap since meant every step. A
+        plug-in that cannot be read there is the queue's error, never the
+        tree's."""
         try:
             plugin = load_plugin(self.config.checkout, commit)
         except PluginError as error:
@@ -1182,19 +1198,23 @@ class Queue:
         if plugin.gate.step is None:
             return GateOutcome(QUEUE_ERROR, "plugin",
                                f"the plug-in at {commit[:12]} has no gate step")
-        return runner.audit(commit, plugin.gate, plugin.derived)
+        judged = dataclasses.replace(plugin.gate, wrap=runner.settings.wrap)
+        return runner.audit(commit, judged, plugin.derived)
 
     def _red_base(self, runner: GateRunner) -> Callable[[str], GateOutcome | None]:
-        """For :func:`landing.land`: after a red gate on ``base``, ``None``
-        when ``base`` is known green; otherwise the check's outcome on it
-        alone.
+        """For :func:`landing.land`: after a red or timed-out gate on
+        ``base``, ``None`` when ``base`` is known green; otherwise the
+        check's outcome on it alone.
 
         ``base`` is not known green while it holds a fast-path landing no
         gate has passed since (``fast_unconfirmed``). A red outcome there is
         the fast-path landing's: when ``base`` is that landing itself, its
         claim was false, and its keys are revoked as a red audit would, so
         an unsampled landing is caught too. Either way the owner is alerted,
-        and nobody is bounced red on it until a landing passes its gate."""
+        and nobody is bounced red on it until a landing passes its gate.
+        A tip that times out alone is the fast-path landing's trouble, or
+        the host's: nobody is judged on it, and the keys behind the landing
+        are held, as for an audit the host failed, never revoked."""
         def red_base(base: str) -> GateOutcome | None:
             item = self.state.fast_unconfirmed
             config = self.config
@@ -1205,9 +1225,11 @@ class Queue:
                     return None
             except gitcmd.GitError:
                 pass  # unknown: check the tip
-            if self.state.fast_red_tip == base:
-                return GateOutcome(RED, "landing-tip",
-                                   f"{config.landing_branch} at {base[:12]} is red alone")
+            bad = self.state.fast_bad_tip
+            if bad is not None and bad["tip"] == base:
+                return GateOutcome(bad["kind"], "landing-tip",
+                                   f"{config.landing_branch} at {base[:12]} was found "
+                                   f"{bad['kind']} alone")
             self._phase("checking-tip", int(self._clock()))
             outcome = self._counted(runner, self._audit_at)(runner, base)
             if outcome.kind == CHECKED:
@@ -1216,10 +1238,21 @@ class Queue:
                 self._tip_confirmed()
                 self._save()
                 return outcome
+            if outcome.kind == TIMEOUT:
+                self.state.fast_bad_tip = {"tip": base, "kind": TIMEOUT}
+                self._alert(f"red-tip:{base}",
+                            f"{config.landing_branch} at {base[:12]} times out with no "
+                            f"candidate merged; it holds the fast-path landing "
+                            f"{item['merge'][:12]} of {item.get('branch') or 'an unknown branch'}"
+                            f", which no gate checked. Its keys "
+                            f"({', '.join(item.get('key_ids', [])) or 'none'}) are held, and "
+                            f"no candidate is judged on this tip: {outcome.message}")
+                self._save()
+                return outcome
             if outcome.kind != RED:
                 self._save()
                 return outcome
-            self.state.fast_red_tip = base
+            self.state.fast_bad_tip = {"tip": base, "kind": RED}
             revoked: list[str] = []
             problems = ""
             if base == item["merge"]:
@@ -1256,6 +1289,13 @@ class Queue:
         except gitcmd.GitError:
             return False
 
+    def _bad_landing(self) -> list[dict]:
+        """The unconfirmed fast-path landing, while the tip holding it was
+        found red or timing out: its keys land nothing more on the fast
+        path (revoked when red, held when it timed out)."""
+        item = self.state.fast_unconfirmed
+        return [item] if item is not None and self.state.fast_bad_tip is not None else []
+
     def _audited(self, merge: str) -> bool:
         """Drop ``merge``'s audit sample, if it has one: it was checked."""
         kept = [item for item in self.state.fast_pending if item.get("merge") != merge]
@@ -1266,9 +1306,29 @@ class Queue:
     def _tip_confirmed(self) -> None:
         """A gate passed on the landing tip: it is known green again."""
         self.state.fast_unconfirmed = None
-        self.state.fast_red_tip = None
+        self.state.fast_bad_tip = None
+        self.state.fast_waiting = []
         for key in [key for key in self.state.alerts if key.startswith("red-tip:")]:
             self._clear(key)
+
+    def _not_waiting(self, candidates: list[Candidate], tip: str) -> list[Candidate]:
+        """The candidates not already gated, with no verdict, on ``tip``
+        found red or timing out alone: gating them again there tells
+        nothing new, and a fix is gated sooner (land-queue3's review). They
+        are gated again once the tip changes."""
+        bad = self.state.fast_bad_tip
+        if bad is None or bad["tip"] != tip:
+            self.state.fast_waiting = []
+            return candidates
+        waiting = set(self.state.fast_waiting)
+        kept = [c for c in candidates if (c.branch, c.snapshot) not in waiting]
+        self.state.fast_waiting = [pair for pair in self.state.fast_waiting
+                                   if pair in {(c.branch, c.snapshot) for c in candidates}]
+        for c in candidates:
+            if (c.branch, c.snapshot) in waiting:
+                self._log(f"{c.branch} at {c.snapshot[:12]} waits: {self.config.landing_branch} "
+                          f"at {tip[:12]} is {bad['kind']} alone, and it was gated there")
+        return kept
 
     def _apply_releases(self, now: int) -> None:
         """Apply the operator's ``landing-queue fast-release`` requests: a

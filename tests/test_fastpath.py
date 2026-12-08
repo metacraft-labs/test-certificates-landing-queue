@@ -484,6 +484,7 @@ class SettleTest(FastPathFixture):
         # sample and its record not written.
         base = git(self.origin, "rev-parse", f"{merge}^1")
         queue.state.fast_pending.clear()
+        queue.state.fast_unconfirmed = None
         queue.state.in_flight.append({
             "tip": merge, "base": base, "fast_branch": "a", "fast_snapshot": snapshot,
             "fast_key_class": "session", "fast_key_ids": "session-a", "fast_sampled": "1"})
@@ -492,6 +493,8 @@ class SettleTest(FastPathFixture):
         restarted.start()
         restarted.round()
         self.assertEqual(restarted.state.in_flight, [])
+        self.assertEqual(restarted.state.fast_unconfirmed["merge"], merge,
+                         "the settle marks the landing unconfirmed")
         # The sample came back with the settle, and this idle round
         # audited it: the check ran once, on the landing.
         self.assertEqual(self.steps_run(), 1)
@@ -600,26 +603,39 @@ class RedFastLandingTest(FastPathFixture):
         self.assertEqual(find(self.keys_path(), "session-a").status, "revoked")
         self.assertTrue(any("ALERT" in line and "is red with no candidate merged" in line
                             for line in self.logged), self.logged)
-        self.assertEqual(queue.state.fast_red_tip, merge)
+        self.assertEqual(queue.state.fast_bad_tip, {"tip": merge, "kind": "red"})
         self.assertEqual(queue.state.fast_pending, [], "the tip check was its audit")
+        self.assertEqual(sorted(queue.state.fast_waiting), [("c", c), ("d", d)])
         from landing_queue.state import load_state
         saved = load_state(self.root / "state" / "state.json")
-        self.assertEqual((saved.fast_red_tip, saved.fast_unconfirmed["merge"]), (merge, merge))
+        self.assertEqual((saved.fast_bad_tip["tip"], saved.fast_unconfirmed["merge"],
+                          sorted(saved.fast_waiting)), (merge, merge, [("c", c), ("d", d)]))
         steps = self.steps_run()
-        # The same tip is not checked alone again: the next round's batch
-        # gate is red, and its candidates are gated one by one, unbounced.
-        report = queue.round()
-        self.assertEqual(report.bounced, [])
-        self.assertEqual(self.steps_run() - steps, 3, "a batch gate and two single gates")
-        # A fix lands; it confirms the tip, and the others land with it.
+        # Neither the tip nor c and d are checked again on the same tip
+        # (land-queue3's review, repro M).
+        for _ in range(2):
+            self.assertEqual(queue.round().bounced, [])
+        self.assertEqual(self.steps_run() - steps, 0)
+        # A new candidate on the same tip is gated, but the tip, known red,
+        # is not checked alone again.
+        e = self.branch("e", {"e.txt": "e"})
+        self.assertEqual(queue.round().bounced, [])
+        self.assertEqual(self.steps_run() - steps, 1, "e's gate only")
+        self.assertIn(("e", e), queue.state.fast_waiting)
+        steps = self.steps_run()
+        # A fix is gated alone, and lands; it confirms the tip, and the
+        # others are gated on the new tip, and land, in the next round.
         self.fix_branch()
         report = queue.round()
-        self.assertEqual(sorted(branch for branch, _ in report.landed), ["c", "d", "fix"])
-        self.assertEqual(report.bounced, [])
+        self.assertEqual([branch for branch, _ in report.landed], ["fix"])
+        self.assertEqual(self.steps_run() - steps, 1)
         self.assertIsNone(queue.state.fast_unconfirmed)
-        self.assertIsNone(queue.state.fast_red_tip)
+        self.assertIsNone(queue.state.fast_bad_tip)
+        self.assertEqual(queue.state.fast_waiting, [])
         self.assertFalse(any(key.startswith("red-tip:") for key in queue.state.alerts))
-        del c, d
+        report = queue.round()
+        self.assertEqual(sorted(branch for branch, _ in report.landed), ["c", "d", "e"])
+        self.assertEqual(report.bounced, [])
 
 
     def test_after_a_fix_lands_in_order_a_red_candidate_is_bounced(self) -> None:
@@ -632,12 +648,48 @@ class RedFastLandingTest(FastPathFixture):
         red = self.branch("r", {"RED": "x"})
         steps = self.steps_run()
         report = queue.round()
-        # The batch (c, d, fix, r) is red on the red tip: in order, c and
-        # d wait, fix lands, and r, red on the green tip fix left, is
-        # bounced, with no second check of a tip a gate just passed.
+        # c and d wait. The batch (fix, r) is red on the red tip: in order,
+        # fix lands, and r, red on the green tip fix left, is bounced,
+        # with no second check of a tip a gate just passed.
         self.assertEqual([branch for branch, _ in report.landed], ["fix"])
         self.assertEqual(report.bounced, [("r", red, "red")])
-        self.assertEqual(self.steps_run() - steps, 5, "the batch gate and four single gates")
+        self.assertEqual(self.steps_run() - steps, 3, "the batch gate and two single gates")
+
+
+class HangingFastLandingTest(FastPathFixture):
+    """A fast-path landing whose check times out makes every later gate
+    time out: nobody is struck or bounced for it, its keys are held, and
+    the same candidates are not gated again on that tip (repro J2). Not
+    sampled, so only the timed-out tip holds the key."""
+
+    gate_extra = 'timeout = "6s"\n            audit_rate = 0.0'
+
+    def test_innocent_candidates_are_not_bounced_for_a_hanging_fast_landing(self) -> None:
+        slow = self.fast_branch("a", {"HANG": "x"})
+        queue = self.queue()
+        queue.start()
+        self.assertEqual(queue.round().landed, [("a", slow)])
+        merge = self.origin_main()
+        git(self.seed, "pull", "--quiet", "--ff-only", "origin", "main")
+        c = self.branch("c", {"c.txt": "c"})
+        self.assertEqual(queue.round().bounced, [])
+        self.assertEqual(self.steps_run(), 2, "c's gate and the tip alone")
+        self.assertEqual(queue.state.fast_bad_tip, {"tip": merge, "kind": "timeout"})
+        self.assertEqual(queue.state.fast_waiting, [("c", c)])
+        self.assertNotIn(c, queue.state.strikes.timeouts, "no strike for the tip's timeout")
+        self.assertTrue(any("ALERT" in line and "times out with no candidate merged" in line
+                            for line in self.logged), self.logged)
+        for _ in range(3):
+            self.assertEqual(queue.round().bounced, [])
+        self.assertEqual(self.steps_run(), 2, "nothing more is gated on that tip")
+        self.assertEqual(find(self.keys_path(), "session-a").status, "active",
+                         "a timeout is never held against a key")
+        # Its key is held: another landing it signed takes no fast path.
+        held = self.fast_branch("e", key_id="session-a", enrol=None, start=merge)
+        queue.round()
+        self.assertIsNone(entry(self.store, "proj", "e").last_landed_path)
+        self.assertTrue(any("its key is held" in line for line in self.logged), self.logged)
+        del held
 
 
 class UnsampledRedFastLandingTest(RedFastLandingTest):
@@ -711,6 +763,37 @@ class AuditUnderItsOwnPlugInTest(FastPathFixture):
             queue.round()
         self.assertEqual(find(self.keys_path(), "session-a").status, "active")
         self.assertEqual(queue.state.fast_pending, [], "audited, and passed, under its own")
+
+    def test_the_audit_takes_the_check_from_the_landing_and_the_wrap_from_now(self) -> None:
+        good = self.fast_branch("a")
+        queue = self.queue()
+        queue.start()
+        self.assertEqual(queue.round().landed, [("a", good)])
+        git(self.seed, "pull", "--quiet", "--ff-only", "origin", "main")
+        plugin = (self.seed / ".landing-queue.toml").read_text()
+        line = next(l for l in plugin.splitlines() if l.startswith("step = "))
+        old = json.loads(line[len("step = "):])
+        step_mark, wrap_mark = self.root / "step.mark", self.root / "wrap.mark"
+        new = ["sh", "-c", f'echo step >> {step_mark}; exec "$@"', "step", *old]
+        wrap = ["sh", "-c", f'echo wrap >> {wrap_mark}; exec "$@"', "wrap"]
+        text = plugin.replace(line, "step = " + json.dumps(new) + "\nwrap = "
+                              + json.dumps(wrap)).rstrip("\n")
+        b = self.branch("b", {".landing-queue.toml": text})
+        self.assertEqual(queue.round().landed, [("b", b)])  # gated under the old plug-in
+        self.assertFalse(wrap_mark.exists() or step_mark.exists())
+        queue.round()  # idle: the audit of a
+        self.assertEqual(queue.state.fast_pending, [])
+        self.assertEqual(wrap_mark.read_text().splitlines(), ["wrap"],
+                         "the audit ran under the current wrap")
+        self.assertFalse(step_mark.exists(), "the audit ran the landing's own step")
+        self.assertEqual((queue.runner.settings, queue.runner.plugin_revision),
+                         (queue.plugin.gate, queue._plugin_revision),
+                         "the runner is back on the current plug-in")
+        # The runner is back on the current plug-in: the next gate runs its step.
+        git(self.seed, "pull", "--quiet", "--ff-only", "origin", "main")
+        self.branch("e", {"e.txt": "e"})
+        self.assertEqual([branch for branch, _ in queue.round().landed], ["e"])
+        self.assertEqual(step_mark.read_text().splitlines(), ["step"])
 
     def test_a_tree_red_under_its_own_plug_in_is_still_revoked(self) -> None:
         bad = self.fast_branch("a", {"BAD": "x"})

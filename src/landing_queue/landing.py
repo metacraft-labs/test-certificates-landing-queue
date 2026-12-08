@@ -43,11 +43,14 @@ together for one round:
 
 A red gate of one candidate bounces that candidate, while the landing tip
 is known green: every tree on it passed a gate. A certificate fast-path
-landing puts a tree on it no gate checked, so a red gate on a landing tip
-that holds one the queue has not confirmed first checks the landing tip
-alone (``red_base``). When that is red too, nobody is bounced red on it:
-the batch lands in order, and a candidate that is green there (one that
-fixes the tip) lands, while the red ones wait. A landing confirms the tip.
+landing puts a tree on it no gate checked, so a red or timed-out gate on a
+landing tip that holds one the queue has not confirmed first checks the
+landing tip alone (``red_base``). When that is red too, nobody is bounced
+red on it: the batch lands in order, and a candidate that is green there
+(one that fixes the tip) lands, while the red ones wait. When it times out
+alone, nobody is judged on it and the round ends. Either way the
+candidates gated on that tip are reported (``waiting``), so the caller
+need not gate them again on the same tip. A landing confirms the tip.
 """
 
 from __future__ import annotations
@@ -143,6 +146,9 @@ class LandingResult:
         landed_tip: The tip of the last batch that landed, or ``None``.
         repairs: The repairs run (Q12), each its rule's pattern and how it
             ended (:data:`gate.REPAIRED`, :data:`gate.REPAIR_FAILED`, ...).
+        waiting: Candidates gated on a landing tip found red, or timing
+            out, alone (``red_base``), with that tip: no verdict on them,
+            and gating them again on the same tip would tell nothing new.
     """
 
     batch: Batch | None = None
@@ -159,6 +165,7 @@ class LandingResult:
     gates: int = 0
     landed_tip: str | None = None
     repairs: list[tuple[str, str]] = field(default_factory=list)
+    waiting: list[tuple[str, str, str]] = field(default_factory=list)
 
     def take(self, batch: Batch) -> None:
         """Gather what a newly built batch says about its candidates.
@@ -335,14 +342,14 @@ def land(
         checks: The plug-in's candidate checks (Q14), run on each merge
             (:func:`batch.build_batch`) and on the round's end judgement of
             what a candidate's batch-mates did.
-        red_base: Checks a landing tip alone after a red gate on it:
-            ``red_base(base)`` is ``None`` when the tip is known green (it
-            holds no fast-path landing the queue has not confirmed), and
-            otherwise the check's outcome on the tip (normally the fast
-            path's audit). Asked at most once per tip a round, and never
-            after a landing in the round: that tip passed its gate. A red
-            tip bounces nobody red; no answer ends the round, bouncing no
-            one.
+        red_base: Checks a landing tip alone after a red or timed-out gate
+            on it: ``red_base(base)`` is ``None`` when the tip is known
+            green (it holds no fast-path landing the queue has not
+            confirmed), and otherwise the check's outcome on the tip
+            (normally the fast path's audit). Asked at most once per tip a
+            round, and never after a landing in the round: that tip passed
+            its gate. A red tip bounces nobody red; a tip that times out,
+            or gives no answer, ends the round, bouncing no one.
         Others: as :func:`batch.build_batch`.
 
     Raises:
@@ -449,8 +456,9 @@ def _land(
     tip_green = False
 
     def tip_is_red(base: str) -> GateOutcome | None:
-        """After a red gate on ``base``: ``None`` when ``base`` is known
-        green, or is green alone; the outcome on it alone otherwise."""
+        """After a red or timed-out gate on ``base``: ``None`` when
+        ``base`` is known green, or is green alone; the outcome on it alone
+        otherwise."""
         if red_base is None or tip_green:
             return None
         if base not in red_tips:
@@ -654,13 +662,23 @@ def _land(
                 continue
             in_order = groups_of(batch)
             continue
-        alone = tip_is_red(base) if outcome.kind == RED else None
+        alone = tip_is_red(base) if outcome.kind in (RED, TIMEOUT) else None
+
+        def wait_on_tip() -> None:
+            for group in groups_of(batch):
+                result.waiting += [(c.branch, c.snapshot, base) for c in group]
+
+        if alone is not None and alone.kind == TIMEOUT:
+            # The landing tip times out alone: every gate on it would. No
+            # verdict, and no strike, on anyone; the round ends.
+            wait_on_tip()
+            return
         if alone is not None and alone.kind != RED:
             # Whether the landing tip is red alone is unknown: nobody is
             # judged on it this round.
             result.alerts.append(
-                f"a gate was red on {landing_branch} at {base[:12]}, which holds a fast-path "
-                f"landing no gate has passed, and checking it alone gave no answer "
+                f"a gate was {outcome.kind} on {landing_branch} at {base[:12]}, which holds a "
+                f"fast-path landing no gate has passed, and checking it alone gave no answer "
                 f"({alone.kind} {alone.detail}: {alone.message}); nobody is bounced")
             return
         if alone is not None:
@@ -670,6 +688,7 @@ def _land(
             if len(merged) > 1:
                 in_order = groups_of(batch)
                 continue
+            wait_on_tip()
             if in_order is None:
                 return
             in_order.pop(0)

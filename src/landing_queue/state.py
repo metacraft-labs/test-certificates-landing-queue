@@ -48,12 +48,15 @@ every round and at each gate, so a restart resumes where the queue was
 ``fast_unconfirmed``
     The newest fast-path landing no gate has passed since: its merge,
     branch and signing keys. While the landing tip holds it, the tip is
-    not known green, so a red gate checks the tip alone before bouncing
-    anyone (:func:`landing.land`'s ``red_base``). A landing that passes a
-    gate, or that check passing, clears it.
-``fast_red_tip``
-    A landing tip that check found red, so the next rounds on the same tip
-    do not check it again.
+    not known green, so a red or timed-out gate checks the tip alone
+    before judging anyone (:func:`landing.land`'s ``red_base``). A landing
+    that passes a gate, or that check passing, clears it.
+``fast_bad_tip``
+    A landing tip that check found red, or timing out (its ``tip`` and
+    ``kind``), so the next rounds on the same tip do not check it again.
+``fast_waiting``
+    The candidates (branch, snapshot) gated on that tip with no verdict:
+    they are not gated again until the tip changes.
 ``last_landing_at``, ``restarts``, ``alerts``, ``counters``
     For the alerts and metrics: the last landing, the restarts of the last
     hour, each raised alert with when it was raised, and the counters the
@@ -108,7 +111,8 @@ class QueueState:
     fast_pending: list[dict] = field(default_factory=list)
     fast_held: list[dict] = field(default_factory=list)
     fast_unconfirmed: dict | None = None
-    fast_red_tip: str | None = None
+    fast_bad_tip: dict | None = None
+    fast_waiting: list[tuple[str, str]] = field(default_factory=list)
 
     def count(self, name: str, by: int = 1) -> None:
         """Add to a counter the metrics report."""
@@ -138,7 +142,9 @@ def to_json(state: QueueState) -> dict:
         "fast_held": [dict(item) for item in state.fast_held],
         "fast_unconfirmed": (dict(state.fast_unconfirmed)
                              if state.fast_unconfirmed is not None else None),
-        "fast_red_tip": state.fast_red_tip,
+        "fast_bad_tip": (dict(state.fast_bad_tip)
+                         if state.fast_bad_tip is not None else None),
+        "fast_waiting": sorted([a, b] for a, b in state.fast_waiting),
     }
 
 
@@ -179,7 +185,10 @@ def from_json(data: Any) -> QueueState:
                         "key_ids": [str(k) for k in item.get("key_ids", [])]}
                        for item in data.get("fast_held", [])],
             fast_unconfirmed=_unconfirmed(data.get("fast_unconfirmed")),
-            fast_red_tip=(str(data["fast_red_tip"]) if data.get("fast_red_tip") else None),
+            fast_bad_tip=({"tip": str(data["fast_bad_tip"]["tip"]),
+                           "kind": str(data["fast_bad_tip"]["kind"])}
+                          if data.get("fast_bad_tip") else None),
+            fast_waiting=[(str(a), str(b)) for a, b in data.get("fast_waiting", [])],
         )
     except StateError:
         raise
