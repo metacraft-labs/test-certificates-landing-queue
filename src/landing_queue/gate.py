@@ -122,6 +122,7 @@ See git-push(1), ``--porcelain`` and ``--force-with-lease``.
 
 from __future__ import annotations
 
+import dataclasses
 import fcntl
 import itertools
 import json
@@ -142,7 +143,9 @@ from pathlib import Path
 
 import landing_queue
 from landing_queue import certificates, gitcmd, processes
+from landing_queue.derived import DerivedSettings
 from landing_queue.hold import HoldKeeper
+from landing_queue.refnames import is_commit_id
 
 #: Outcome kinds.
 LANDED = "landed"
@@ -151,6 +154,11 @@ LOST_RACE = "lost-race"
 NO_VERDICT = "no-verdict"
 TIMEOUT = "timeout"
 QUEUE_ERROR = "queue-error"
+#: The derived paths could not be regenerated on the tip (Q2): the
+#: generator failed, or wrote a path that is not derived.
+REGEN_FAILED = "regeneration-failed"
+#: A regenerate-only step ended well (:meth:`GateRunner.regenerate`).
+REGENERATED = "regenerated"
 
 #: The gate ceiling when the plug-in sets none and has no hold cap to
 #: follow; the plug-in loader uses the hold cap instead.
@@ -238,7 +246,9 @@ class GateOutcome:
 
     Attributes:
         kind: One of :data:`LANDED`, :data:`RED`, :data:`LOST_RACE`,
-            :data:`NO_VERDICT`, :data:`TIMEOUT`, :data:`QUEUE_ERROR`.
+            :data:`NO_VERDICT`, :data:`TIMEOUT`, :data:`QUEUE_ERROR`,
+            :data:`REGEN_FAILED`, or :data:`REGENERATED` for a
+            regenerate-only step.
         detail: What, within the kind: ``check``, ``pins``, ``pre-push``,
             ``killed``, ``environment``, ``checkout-changed``,
             ``certificate``, ``remote-rejected``, ``transient``,
@@ -257,6 +267,8 @@ class GateOutcome:
             accepted, so the check did not run.
         leased: Whether the step ran under a lease; ``None`` if unknown.
         waited: Seconds the step waited for admission.
+        landed_tip: The commit that landed: the tip, or the tip with its
+            derived paths regenerated and amended in (Q2).
     """
 
     kind: str
@@ -271,6 +283,7 @@ class GateOutcome:
     reused: bool = False
     leased: bool | None = None
     waited: float = 0.0
+    landed_tip: str | None = None
 
     def to_json(self) -> dict:
         data = asdict(self)
@@ -342,6 +355,8 @@ class StepRequest:
             queue last read a valid plug-in at. ``None``: ``base``. An
             invalid plug-in that landed must not stop every gate after it
             (the queue keeps the last valid plug-in it ran).
+        regenerate_only: Only regenerate the derived paths on the tip and
+            say whether that worked (:data:`REGENERATED`); no check, no push.
     """
 
     checkout: Path
@@ -357,6 +372,7 @@ class StepRequest:
     ack: Path | None = None
     scratch: Path | None = None
     plugin_revision: str | None = None
+    regenerate_only: bool = False
 
 
 class StatusWriter:
@@ -511,6 +527,27 @@ def _run_step(
                 lines=_tail(str(error)),
             ))
 
+    regenerated = None
+    if plugin.derived.regenerate is not None:
+        status.write("phase", name="regenerate")
+        result = _regenerate(request, plugin.derived, candidate_env, snapshot, remaining, status)
+        if isinstance(result, GateOutcome):
+            return finish(_with(result, tree=tree))
+        if result is not None:
+            # The amended tip is what is checked and pushed from here on.
+            regenerated = result
+            request = dataclasses.replace(request, tip=result)
+            status.write("regenerated", tip=result)
+            try:
+                tree = _git(checkout, remaining(), "rev-parse", f"{result}^{{tree}}")
+            except gitcmd.GitError as error:
+                _reset(checkout, request.tip)
+                return finish(GateOutcome(NO_VERDICT, "regenerate", str(error), tree=tree))
+    if request.regenerate_only:
+        return finish(GateOutcome(REGENERATED, "changed" if regenerated else "unchanged",
+                                  f"regenerated at {request.tip[:12]}", tree=tree,
+                                  landed_tip=regenerated, lines=_log_tail(request.log)))
+
     content_id = certificates.tree_content_id(checkout, tree)
     accepted = _AcceptedCertificates(request.state_dir)
     covering = accepted.covering(content_id, settings.certificate, env) if settings.certificate else None
@@ -598,7 +635,97 @@ def _run_step(
                                   f"cannot make the push's git configuration: {error}",
                                   tree=tree, certificate=covering, reused=reused))
     outcome = _push(request, settings, hooks, remaining, sleep, push_env)
-    return finish(_with(outcome, tree=tree, certificate=covering, reused=reused))
+    return finish(_with(outcome, tree=tree, certificate=covering, reused=reused,
+                        landed_tip=request.tip if outcome.kind == LANDED else None))
+
+
+def _changed_paths(checkout: Path, timeout: float) -> list[str]:
+    """Every path the work tree changes against HEAD, untracked ones
+    included and ignored ones not (git-status(1), ``--porcelain -z``)."""
+    done = gitcmd.run(checkout, "-c", "status.renames=false", "status", "--porcelain=v1", "-z",
+                      "--untracked-files=all", "--ignore-submodules=none",
+                      timeout=max(1.0, timeout))
+    if done.returncode != 0:
+        raise gitcmd.GitError(f"git status failed: {gitcmd.text(done.stderr)}")
+    return [os.fsdecode(record[3:]) for record in done.stdout.split(b"\0") if len(record) > 3]
+
+
+def _regenerate(
+    request: StepRequest,
+    derived: DerivedSettings,
+    extra_env: dict[str, str],
+    snapshot: "_GitDirSnapshot",
+    remaining: Callable[[], float],
+    status: StatusWriter,
+) -> str | None | GateOutcome:
+    """Regenerate the derived paths on the checked-out tip (Q2).
+
+    Returns ``None`` when nothing changed, the amended tip's id when the
+    derived paths changed (the tip's parents and message, the regenerated
+    tree, checked out), or the outcome that ends the gate: the generator
+    failed or wrote a path that is not derived (:data:`REGEN_FAILED`, with
+    its output), or ran past the ceiling. The checkout is clean at the tip
+    again whenever the gate ends here. The generator is candidate code (it
+    is in the merged tree), so it runs as the check does: under the gate's
+    throwaway git configuration, with ``.git`` restored after it.
+    """
+    checkout, tip = request.checkout, request.tip
+    try:
+        returncode = _run_logged(list(derived.regenerate), checkout, request.log, remaining(),
+                                 extra_env=extra_env, status=status)
+    except gitcmd.CommandTimeout as error:
+        snapshot.restore()
+        _reset(checkout, tip)
+        return GateOutcome(TIMEOUT, "regenerate", str(error), lines=_log_tail(request.log))
+    except OSError as error:
+        return GateOutcome(QUEUE_ERROR, "regenerate",
+                           f"cannot run derived.regenerate {derived.regenerate[0]!r}: {error}")
+    restored, intact = snapshot.restore()
+    if restored:
+        status.write("restored", paths=restored)
+    if not intact:
+        return GateOutcome(QUEUE_ERROR, "git-dir",
+                           "the regeneration changed .git in a way that cannot be undone",
+                           lines=tuple(restored))
+    if returncode != 0:
+        _reset(checkout, tip)
+        return GateOutcome(REGEN_FAILED, "regenerate",
+                           f"the regeneration failed (exit status {returncode})",
+                           lines=_log_tail(request.log))
+    try:
+        changed = _changed_paths(checkout, remaining())
+    except gitcmd.GitError as error:
+        _reset(checkout, tip)
+        return GateOutcome(NO_VERDICT, "regenerate", str(error))
+    stray = [path for path in changed if not derived.covers(path)]
+    if stray:
+        _reset(checkout, tip)
+        return GateOutcome(
+            REGEN_FAILED, "regenerate",
+            "the regeneration changed paths that are not derived: "
+            + ", ".join(stray[:10]) + (" ..." if len(stray) > 10 else ""),
+            lines=(*(f"changed {path}" for path in stray[:50]), *_log_tail(request.log)))
+    if not changed:
+        return None
+    try:
+        timeout = max(1.0, remaining())
+        _git(checkout, timeout, "add", "-A", "--", *changed)
+        tree = _git(checkout, timeout, "write-tree")
+        parents = _git(checkout, timeout, "rev-parse", f"{tip}^@").split()
+        message = gitcmd.run(checkout, "show", "-s", "--format=%B", tip, timeout=timeout)
+        args = ["commit-tree", "--no-gpg-sign", tree]
+        for parent in parents:
+            args += ["-p", parent]
+        done = gitcmd.run(checkout, *args, "-F", "-", input_bytes=message.stdout,
+                          timeout=timeout, extra_env=gitcmd.commit_identity_env(checkout))
+        amended = gitcmd.text(done.stdout)
+        if done.returncode != 0 or not is_commit_id(amended):
+            raise gitcmd.GitError(f"git commit-tree failed: {gitcmd.text(done.stderr)}")
+        _git(checkout, timeout, "checkout", "--quiet", "--detach", amended)
+    except gitcmd.GitError as error:
+        _reset(checkout, tip)
+        return GateOutcome(NO_VERDICT, "regenerate", f"cannot amend the tip: {error}")
+    return amended
 
 
 def _push(
@@ -1411,6 +1538,10 @@ class GateRunner:
             caller can renew its lease and ping its watchdog.
         admission_limit: How long the step may wait for admission before
             the runner gives up (no verdict, ``admission``).
+        derived: The plug-in's derived paths (Q2). The step regenerates them
+            on the tip and pushes the amended tip; the runner accepts that
+            tip only when it keeps the tip's parents and changes only
+            derived paths.
         cgroup_of, oom_kills: How the runner reads OOM kills: the cgroup of
             a process (``None``: this one) and the kills counted in it.
             A check whose process the kernel killed for memory often fails
@@ -1439,6 +1570,7 @@ class GateRunner:
         wait_report: float = WAIT_REPORT,
         admission_limit: float = DEFAULT_ADMISSION_LIMIT,
         poll: float = 0.5,
+        derived: DerivedSettings | None = None,
         cgroup_of: Callable[[int | None], str | None] = cgroup_of,
         oom_kills: Callable[[str], int | None] = oom_kills,
     ) -> None:
@@ -1470,6 +1602,11 @@ class GateRunner:
         #: StepRequest.plugin_revision); the queue sets it to where it last
         #: read a valid plug-in. ``None``: the batch's base.
         self.plugin_revision: str | None = None
+        #: The plug-in's derived paths: a tip the step amended is accepted
+        #: only when it changes nothing else (see _amended). The queue sets
+        #: it with plugin_revision.
+        self.derived: DerivedSettings = derived or DerivedSettings()
+        self._regenerate_only = False
         #: Set when a gate left the checkout's .git in a state that could
         #: not be restored: every later gate is refused (a queue error)
         #: until a new runner is made, after the operator's repair.
@@ -1495,6 +1632,18 @@ class GateRunner:
             return self._run_locked(tip, base)
         finally:
             lock.close()
+
+    def regenerate(self, commit: str) -> GateOutcome:
+        """Regenerate the derived paths on ``commit`` alone, under the wrap,
+        and say whether that works (:data:`REGENERATED`, or
+        :data:`REGEN_FAILED` with the generator's output). Nothing is
+        checked or pushed, and no hold is taken: it tells a generator a
+        candidate broke from one broken on the landing tip (Q2)."""
+        self._regenerate_only = True
+        try:
+            return self.run(commit, commit)
+        finally:
+            self._regenerate_only = False
 
     def _run_locked(self, tip: str, base: str) -> GateOutcome:
         if self._hold is not None and not self._hold.finish():
@@ -1540,8 +1689,11 @@ class GateRunner:
 
     def _run(self, tip: str, base: str, url: str, status_path: Path, ack_path: Path,
              log_path: Path) -> GateOutcome:
-        argv = [*self.settings.wrap,
-                *self._step_argv(tip, base, url, status_path, log_path), "--ack", str(ack_path)]
+        argv = [*self.settings.wrap, *self._step_argv(tip, base, url, status_path, log_path)]
+        if self._regenerate_only:
+            argv.append("--regenerate-only")
+        else:
+            argv += ["--ack", str(ack_path)]
         env = gitcmd.git_env(self.checkout)
         # Inherited from a queue that itself runs under a lease, it would
         # make an unleased step look leased.
@@ -1560,7 +1712,9 @@ class GateRunner:
         oom_before: dict[str, int] = {}
         watched: list[str] = []
         self._note_oom(None, oom_before, watched)
-        hold = self._hold = _HoldThread(self.keeper, base, ack_path, self._log)
+        # A regenerate-only step pushes nothing, so it races no one: no hold.
+        hold = self._hold = _HoldThread(None if self._regenerate_only else self.keeper, base,
+                                        ack_path, self._log)
         try:
             with open(log_path.with_suffix(".wrap.log"), "ab") as wrap_log:
                 process = subprocess.Popen(
@@ -1714,6 +1868,22 @@ class GateRunner:
         """
         phases = {e.get("name") for e in events if e.get("event") == "phase"}
         pushed = "push" in phases
+        # A step that regenerated the derived paths pushes the amended tip.
+        # Its word is checked like any other: the amendment must keep the
+        # tip's parents and change only derived paths.
+        claimed = [e.get("tip") for e in events if e.get("event") == "regenerated"
+                   and not self._regenerate_only]
+        if claimed and isinstance(claimed[-1], str) and self._amended(tip, claimed[-1]):
+            tip = claimed[-1]
+        elif claimed:
+            return _with(outcome, kind=NO_VERDICT, detail="unconfirmed",
+                         message=f"the step reported a regenerated tip {str(claimed[-1])[:12]} "
+                                 f"that is not {tip[:12]} with its derived paths regenerated",
+                         landed_tip=None)
+        if outcome.kind == LANDED and outcome.landed_tip not in (None, tip):
+            return _with(outcome, kind=QUEUE_ERROR, detail="step", landed_tip=None,
+                         message=f"the step reported landing {str(outcome.landed_tip)[:12]}, "
+                                 f"not {tip[:12]}")
         if outcome.kind == QUEUE_ERROR and phases & {"siblings", "check", "push"}:
             # After candidate code ran, a queue error may have been written
             # by it; it must not stop the queue, so it counts as no verdict.
@@ -1727,8 +1897,8 @@ class GateRunner:
         if outcome.kind == LANDED or pushed:
             state = remote_state(self.checkout, url, self.branch, tip, base)
             if state == "landed":
-                return outcome if outcome.kind == LANDED else _with(
-                    outcome, kind=LANDED, detail="",
+                return _with(outcome, landed_tip=tip) if outcome.kind == LANDED else _with(
+                    outcome, kind=LANDED, detail="", landed_tip=tip,
                     message=f"landed {tip[:12]} ({outcome.kind} {outcome.detail} at the end)",
                 )
             if outcome.kind == LANDED:
@@ -1745,6 +1915,27 @@ class GateRunner:
                              message=f"a lost race, but {self.branch} on the remote is "
                                      f"{state or 'unreadable'}")
         return outcome
+
+    def _amended(self, tip: str, candidate: str) -> bool:
+        """Whether ``candidate`` is ``tip`` with only derived paths changed:
+        the same parents, and every changed path derived."""
+        if not is_commit_id(candidate) or not self.derived.paths:
+            return False
+        try:
+            parents = gitcmd.run(self.checkout, "rev-parse", f"{tip}^@", f"{candidate}^@",
+                                 timeout=60)
+            changed = gitcmd.run(self.checkout, "diff-tree", "-r", "--no-commit-id",
+                                 "--name-only", "--no-renames", "-z", tip, candidate, timeout=60)
+        except gitcmd.GitError:
+            return False
+        if parents.returncode != 0 or changed.returncode != 0:
+            return False
+        ids = gitcmd.text(parents.stdout).split()
+        half = len(ids) // 2
+        if len(ids) % 2 or ids[:half] != ids[half:]:
+            return False
+        paths = [os.fsdecode(name) for name in changed.stdout.split(b"\0") if name]
+        return all(self.derived.covers(path) for path in paths)
 
     @staticmethod
     def _note_children(events: list[dict], step: processes.ProcessIdentity | None,

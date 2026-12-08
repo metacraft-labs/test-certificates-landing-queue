@@ -55,8 +55,10 @@ from landing_queue import gitcmd
 from landing_queue.attribution import diagnostic_paths, find_culprit, read_log
 from landing_queue.batch import Batch, LeftOut, Merged, Postponed, build_batch, conflict_against
 from landing_queue.collect import Candidate
+from landing_queue.derived import DerivedSettings
 from landing_queue.gate import (
-    LANDED, LOST_RACE, NO_VERDICT, QUEUE_ERROR, RED, TIMEOUT, GateOutcome, Strikes,
+    LANDED, LOST_RACE, NO_VERDICT, QUEUE_ERROR, RED, REGEN_FAILED, REGENERATED, TIMEOUT,
+    GateOutcome, Strikes,
 )
 
 #: The bounce reason of a snapshot struck out after two no-verdict gates.
@@ -78,8 +80,8 @@ class Bounce:
     """A candidate to bounce, and why.
 
     Attributes:
-        reason: ``red``, ``gate-timeout``, or ``no-verdict`` (struck out
-            after two gates gave no verdict).
+        reason: ``red``, ``gate-timeout``, ``no-verdict`` (struck out
+            after two gates gave no verdict), or ``regeneration-failed``.
         outcome: The gate outcome behind it, for the bounce record.
         paths: For a candidate blamed by its diagnostics, the failing
             paths that only it changed.
@@ -162,7 +164,8 @@ class LandingResult:
         self.postponed = kept(self.postponed) + list(batch.postponed)
         self.already_landed = kept(self.already_landed) + list(batch.already_landed)
 
-    def settle(self, checkout: Path, strikes: Strikes, candidates: Iterable[Candidate]) -> None:
+    def settle(self, checkout: Path, strikes: Strikes, candidates: Iterable[Candidate],
+               derived: DerivedSettings | None = None) -> None:
         """At the end of the round: a candidate the last landed tip
         contains has landed, whatever was said about it before, and also
         when no batch said anything (one carried by a merge that landed
@@ -196,7 +199,7 @@ class LandingResult:
             if self.landed_tip is not None:
                 try:
                     conflict = conflict_against(checkout, self.landed_tip, item.branch,
-                                                item.snapshot)
+                                                item.snapshot, derived)
                 except gitcmd.GitError:
                     conflict = None
             if conflict is None:
@@ -262,6 +265,8 @@ def land(
     diagnostics: Sequence[str] = (),
     merge_budget: float | None = None,
     tick: Callable[[], None] | None = None,
+    derived: DerivedSettings | None = None,
+    regenerate_base: Callable[[str], GateOutcome] | None = None,
 ) -> LandingResult:
     """Build a batch of ``candidates`` on the landing tip, gate it, land it.
 
@@ -279,6 +284,15 @@ def land(
             of ``deadline`` when given.
         tick: Called before each merge phase and after each gate, for the
             caller's watchdog and lease.
+        derived: The plug-in's derived paths (Q2): a candidate whose
+            conflicts are all in them is merged (:func:`batch.build_batch`).
+        regenerate_base: Regenerates the derived paths on a commit alone,
+            normally :meth:`gate.GateRunner.regenerate`. When a gate fails
+            to regenerate a batch, the landing tip is regenerated alone
+            with it: a failure there is the queue's error, an alert that
+            bounces no one; otherwise the batch lands in order, and the
+            candidate whose own regeneration fails is bounced as
+            ``regeneration-failed``.
         Others: as :func:`batch.build_batch`.
 
     Raises:
@@ -290,9 +304,9 @@ def land(
     try:
         _land(result, checkout, gate, list(candidates), sessions, landing_branch, batch_max,
               cache_dir, strikes, remote, submodule_hosts, allow_file_urls, deadline,
-              diagnostics, merge_budget, tick or (lambda: None))
+              diagnostics, merge_budget, tick or (lambda: None), derived, regenerate_base)
     finally:
-        result.settle(checkout, strikes, candidates)
+        result.settle(checkout, strikes, candidates, derived)
     return result
 
 
@@ -313,6 +327,8 @@ def _land(
     diagnostics: Sequence[str],
     merge_budget: float | None,
     tick: Callable[[], None],
+    derived: DerivedSettings | None,
+    regenerate_base: Callable[[str], GateOutcome] | None,
 ) -> None:
     limit = batch_max
     # A candidate that got no verdict alone is never batched with others
@@ -369,6 +385,21 @@ def _land(
         except gitcmd.GitError:
             return True  # unknown: keep it out of the re-gate, for the next round
 
+    base_checked: dict[str, bool] = {}
+
+    def base_regenerates(base: str) -> bool:
+        """Whether the derived paths regenerate on ``base`` alone (once per
+        base and round). Without a way to tell, a failure counts as the
+        candidates'."""
+        if regenerate_base is None:
+            return True
+        if base not in base_checked:
+            tick()
+            alone = regenerate_base(base)
+            base_checked[base] = alone.kind == REGENERATED
+            tick()
+        return base_checked[base]
+
     while True:
         if in_order is not None:
             if not in_order:
@@ -380,6 +411,7 @@ def _land(
             checkout, base, candidates, sessions, landing_branch, limit, cache_dir,
             remote=remote, submodule_hosts=submodule_hosts, allow_file_urls=allow_file_urls,
             deadline=(time.monotonic() + merge_budget) if merge_budget is not None else deadline,
+            derived=derived,
         )
         result.take(batch)
         if in_order is not None and not batch.merged:
@@ -415,7 +447,9 @@ def _land(
         if outcome.kind == LANDED:
             snapshots = [m.snapshot for m in merged] + [c.snapshot for c in batch.carried]
             strikes.landed(snapshots)
-            result.landed_tip = batch.tip
+            # The tip that landed: the batch tip, or the batch tip with its
+            # derived paths regenerated (Q2).
+            result.landed_tip = outcome.landed_tip or batch.tip
             result.landed += [(m.branch, m.snapshot) for m in merged] + [
                 (c.branch, c.snapshot) for c in batch.carried
             ]
@@ -461,6 +495,28 @@ def _land(
             # Give the others their turn, one by one.
             limit = 1
             candidates = singles_order()
+            continue
+        if outcome.kind == REGEN_FAILED:
+            # The generator is in the merged tree, so a candidate may have
+            # broken it; or it fails on the landing tip already.
+            if not base_regenerates(base):
+                result.outcome = GateOutcome(
+                    QUEUE_ERROR, "regenerate",
+                    f"the derived paths cannot be regenerated on {landing_branch} "
+                    f"({base[:12]}) itself", lines=outcome.lines)
+                result.alerts.append(
+                    f"the derived paths cannot be regenerated on {landing_branch} at "
+                    f"{base[:12]}, with no candidate merged: {outcome.message}; nobody is "
+                    "bounced")
+                return
+            if len(merged) == 1:
+                result.bounces.append(Bounce(merged[0], REGEN_FAILED, outcome, tip=batch.tip,
+                                             base=base))
+                if in_order is None:
+                    return
+                in_order.pop(0)
+                continue
+            in_order = groups_of(batch)
             continue
         if outcome.kind in (RED, TIMEOUT) and len(merged) == 1:
             single = merged[0]

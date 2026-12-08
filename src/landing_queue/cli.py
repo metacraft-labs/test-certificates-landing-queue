@@ -105,6 +105,8 @@ def _parser() -> argparse.ArgumentParser:
     step.add_argument("--scratch", type=Path, help="this gate's own scratch directory")
     step.add_argument("--plugin-revision",
                       help="the commit to read the plug-in from (default: --base)")
+    step.add_argument("--regenerate-only", action="store_true",
+                      help="only regenerate the derived paths on the tip; no check, no push")
     step.set_defaults(run=_step)
 
     hook = commands.add_parser(
@@ -269,7 +271,9 @@ def _close(args: argparse.Namespace) -> None:
 
 def _step(args: argparse.Namespace) -> None:
     # Imported here: the other subcommands need none of it.
-    from landing_queue.gate import LANDED, StatusWriter, StepRequest, StepStopped, run_step
+    from landing_queue.gate import (
+        LANDED, REGENERATED, StatusWriter, StepRequest, StepStopped, run_step,
+    )
 
     def stop(signum, frame):
         raise StepStopped()
@@ -288,6 +292,7 @@ def _step(args: argparse.Namespace) -> None:
         url=args.url, log=args.log, state_dir=args.state_dir, workspace_root=args.workspace_root,
         protected=tuple(args.protect), allow_file_urls=args.allow_file_urls, ack=args.ack,
         scratch=args.scratch, plugin_revision=args.plugin_revision,
+        regenerate_only=args.regenerate_only,
     )
     status = StatusWriter(args.status)
     try:
@@ -301,7 +306,7 @@ def _step(args: argparse.Namespace) -> None:
                                         "message": f"the gate step failed: {error!r}"})
         raise SystemExit(3)
     print(f"landing-queue step: {outcome.kind} {outcome.detail}: {outcome.message}".rstrip())
-    if outcome.kind != LANDED:
+    if outcome.kind not in (LANDED, REGENERATED):
         raise SystemExit(3)
 
 

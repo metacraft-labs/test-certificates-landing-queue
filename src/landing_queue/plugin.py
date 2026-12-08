@@ -44,6 +44,7 @@ from typing import Any
 from landing_queue import gitcmd
 from landing_queue.gate import GateSettings
 from landing_queue.hold import HoldError, HoldSettings
+from landing_queue.derived import DerivedSettings
 from landing_queue.notices import PLACEHOLDERS, NotifySettings
 from landing_queue.refnames import is_branch_name
 
@@ -62,6 +63,7 @@ _SCHEMA: dict[str, frozenset[str] | None] = {
     "hold": frozenset({"cap", "gap", "ttl", "renew", "refuse"}),
     "diagnostics": frozenset({"patterns"}),
     "notify": frozenset({"command", "timeout"}),
+    "derived": frozenset({"paths", "regenerate", "inputs"}),
     "gate": frozenset({
         "step", "wrap", "timeout", "certificate", "red_exit",
         "red_patterns", "infra_patterns", "transient_patterns",
@@ -107,6 +109,8 @@ class Plugin:
         gate: The gate settings (``[gate]``). See :mod:`landing_queue.gate`.
             ``hold.cap`` is never shorter than ``gate.timeout``, so a
             hold cannot lapse while the first gate of a streak runs.
+        derived: The derived paths and their regenerate command
+            (``[derived]``). See :mod:`landing_queue.derived`.
         notify: How landing and bounce notices reach a session
             (``[notify]``), or ``None`` when the project sends none; the
             records are written either way. See :mod:`landing_queue.notices`.
@@ -121,6 +125,7 @@ class Plugin:
     gate: GateSettings = field(default_factory=GateSettings)
     diagnostics: tuple[str, ...] = ()
     notify: NotifySettings | None = None
+    derived: DerivedSettings = field(default_factory=DerivedSettings)
 
 
 def load_plugin(repo: Path, revision: str) -> Plugin:
@@ -235,6 +240,7 @@ def parse_plugin(text: str) -> Plugin:
     return Plugin(
         diagnostics=_diagnostics(data.get("diagnostics", {})),
         notify=_notify(data.get("notify")),
+        derived=_derived(data.get("derived", {})),
         landing_branch=landing_branch,
         batch_max=batch_max,
         submodule_hosts=tuple(hosts),
@@ -260,6 +266,39 @@ def _diagnostics(table: dict[str, Any]) -> tuple[str, ...]:
         if "path" not in compiled.groupindex:
             raise PluginError(f"diagnostics.patterns: {pattern!r} needs a 'path' group")
     return tuple(patterns)
+
+
+def _path_list(name: str, value: Any) -> tuple[str, ...]:
+    """A list of exact paths: relative, normalised, no glob, no repeats; a
+    directory ends with ``/``."""
+    if not isinstance(value, list) or not all(isinstance(p, str) and p for p in value):
+        raise PluginError(f"{name} must be a list of paths")
+    for path in value:
+        if set(path) & set("*?[]{}"):
+            raise PluginError(f"{name}: {path!r} is a glob; list exact paths, or a whole "
+                              "directory ending with '/'")
+        parts = path.rstrip("/").split("/")
+        if path.startswith("/") or "" in parts or any(p in (".", "..") for p in parts) \
+                or "\\" in path:
+            raise PluginError(f"{name}: {path!r} must be a relative path inside the tree, "
+                              "with no '.', '..' or empty component")
+    if len(set(value)) != len(value):
+        raise PluginError(f"{name} names a path twice")
+    return tuple(value)
+
+
+def _derived(table: dict[str, Any]) -> DerivedSettings:
+    """The ``[derived]`` table: paths and their regenerate command go
+    together (stale derived paths would otherwise land unchecked)."""
+    paths = _path_list("derived.paths", table["paths"]) if "paths" in table else ()
+    regenerate = (_command("derived.regenerate", table["regenerate"])
+                  if "regenerate" in table else None)
+    inputs = _path_list("derived.inputs", table["inputs"]) if "inputs" in table else ()
+    if paths and regenerate is None:
+        raise PluginError("derived.regenerate is required with derived.paths")
+    if regenerate is not None and not paths:
+        raise PluginError("derived.paths is required with derived.regenerate")
+    return DerivedSettings(paths, regenerate, inputs)
 
 
 def _notify(table: dict[str, Any] | None) -> NotifySettings | None:

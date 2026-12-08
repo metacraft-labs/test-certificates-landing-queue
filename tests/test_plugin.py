@@ -250,6 +250,50 @@ timeout = "30s"
             self.assertIn(fragment, str(caught.exception))
 
 
+class DerivedTableTest(unittest.TestCase):
+    def test_no_derived_paths_by_default(self) -> None:
+        derived = parse_plugin(MINIMAL).derived
+        self.assertEqual((derived.paths, derived.regenerate, derived.inputs), ((), None, ()))
+
+    def test_paths_regenerate_and_inputs(self) -> None:
+        plugin = parse_plugin(MINIMAL + """
+[derived]
+paths = ["repro_tests.nim", "scripts/counts.tsv", "generated/"]
+regenerate = ["just", "regen"]
+inputs = ["tests/"]
+""")
+        derived = plugin.derived
+        self.assertEqual(derived.paths, ("repro_tests.nim", "scripts/counts.tsv", "generated/"))
+        self.assertEqual(derived.regenerate, ("just", "regen"))
+        self.assertEqual(derived.inputs, ("tests/",))
+        self.assertTrue(derived.covers("scripts/counts.tsv"))
+        self.assertTrue(derived.covers("generated/a/b.json"))
+        self.assertFalse(derived.covers("scripts/counts.tsv.bak"))
+        self.assertFalse(derived.covers("generated"))
+        self.assertFalse(derived.covers("repro_tests.nim/x"))
+
+    def test_derived_is_validated(self) -> None:
+        for body, fragment in (
+            ('paths = ["src/*.nim"]\nregenerate = ["g"]', "glob"),
+            ('paths = ["a?.txt"]\nregenerate = ["g"]', "glob"),
+            ('paths = ["[ab].txt"]\nregenerate = ["g"]', "glob"),
+            ('paths = ["/abs"]\nregenerate = ["g"]', "relative"),
+            ('paths = ["../up"]\nregenerate = ["g"]', "relative"),
+            ('paths = ["a//b"]\nregenerate = ["g"]', "relative"),
+            ('paths = [""]\nregenerate = ["g"]', "derived.paths"),
+            ('paths = "x"\nregenerate = ["g"]', "derived.paths"),
+            ('paths = ["x"]', "derived.regenerate is required"),
+            ('regenerate = ["g"]', "derived.paths"),
+            ('paths = ["x"]\nregenerate = []', "derived.regenerate"),
+            ('paths = ["x", "x"]\nregenerate = ["g"]', "twice"),
+            ('paths = ["x"]\nregenerate = ["g"]\ninputs = ["*.md"]', "glob"),
+            ('colour = 1', "unknown key 'derived.colour'"),
+        ):
+            with self.subTest(body=body), self.assertRaises(PluginError) as caught:
+                parse_plugin(MINIMAL + f"[derived]\n{body}\n")
+            self.assertIn(fragment, str(caught.exception))
+
+
 class DurationTest(unittest.TestCase):
     def test_accepted_forms(self) -> None:
         for value, seconds in ((90, 90), (0, 0), ("45s", 45), ("90m", 5400), ("2h", 7200),

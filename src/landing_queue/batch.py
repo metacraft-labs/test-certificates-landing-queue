@@ -60,6 +60,7 @@ import fcntl
 import hashlib
 import os
 import re
+import tempfile
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -67,6 +68,7 @@ from pathlib import Path
 
 from landing_queue import gitcmd
 from landing_queue.collect import Candidate
+from landing_queue.derived import DerivedSettings
 from landing_queue.refnames import is_commit_id
 
 #: How long one git step of a merge (merge-tree, commit-tree) may take, and
@@ -219,6 +221,7 @@ def build_batch(
     submodule_hosts: Iterable[str] = (),
     allow_file_urls: bool = False,
     deadline: float | None = None,
+    derived: DerivedSettings | None = None,
 ) -> Batch:
     """Merge ``candidates`` onto ``base``, in order.
 
@@ -246,6 +249,9 @@ def build_batch(
             candidate is started; those left go to ``rest``. It bounds the
             merge phase of a round as a whole, since each candidate's
             submodule fetches have only their own budget.
+        derived: The plug-in's derived paths: a candidate whose conflicts
+            are all in them is merged, with the tip's content for them
+            (:mod:`landing_queue.derived`).
 
     Raises:
         BatchError: ``batch_max`` is not positive, ``base`` or a snapshot is
@@ -276,11 +282,12 @@ def build_batch(
             continue
         _require_commit(checkout, candidate.snapshot, f"the snapshot of {candidate.branch}")
         try:
-            outcome = _merge_one(checkout, tip, candidate, sessions, landing_branch, publication)
+            outcome = _merge_one(checkout, tip, candidate, sessions, landing_branch, publication,
+                                 derived)
             if outcome is None:
                 outcome = _classify_contained(checkout, base, merged, candidate)
             elif isinstance(outcome, LeftOut) and outcome.reason == "conflict" and tip != base:
-                outcome = _conflict_with(checkout, base, outcome, merged)
+                outcome = _conflict_with(checkout, base, outcome, merged, derived)
         except gitcmd.GitError as error:
             # A timeout or a git failure is no verdict on the candidate.
             outcome = Postponed(candidate.branch, candidate.snapshot, str(error), "git-failure")
@@ -302,7 +309,8 @@ def build_batch(
 
 
 def _conflict_with(
-    checkout: Path, base: str, conflict: LeftOut, merged: Sequence[Merged]
+    checkout: Path, base: str, conflict: LeftOut, merged: Sequence[Merged],
+    derived: DerivedSettings | None = None,
 ) -> LeftOut:
     """Whom a candidate that conflicted with the batch's earlier merges
     conflicts with.
@@ -316,22 +324,23 @@ def _conflict_with(
     Raises:
         gitcmd.GitError: a git step failed or timed out.
     """
-    against_tip = conflict_against(checkout, base, conflict.branch, conflict.snapshot)
+    against_tip = conflict_against(checkout, base, conflict.branch, conflict.snapshot, derived)
     if against_tip is not None:
         return against_tip
     return replace(conflict, with_candidates=tuple(m.branch for m in merged))
 
 
-def conflict_against(checkout: Path, tip: str, branch: str, snapshot: str) -> LeftOut | None:
+def conflict_against(checkout: Path, tip: str, branch: str, snapshot: str,
+                     derived: DerivedSettings | None = None) -> LeftOut | None:
     """The conflict of ``snapshot`` merged onto ``tip``, as a left-out
     candidate with its paths, merge base and hunks, or ``None`` when it
-    merges cleanly.
+    merges cleanly, or conflicts only in ``derived`` paths.
 
     Raises:
         gitcmd.GitError: a git step failed or timed out.
     """
     merged = _merge_tree(checkout, tip, snapshot)
-    if not merged.conflicts:
+    if not merged.conflicts or (derived is not None and derived.covers_all(merged.conflicts)):
         return None
     return LeftOut(
         branch, snapshot, "conflict", merged.conflicts,
@@ -366,6 +375,7 @@ def _merge_one(
     sessions: Mapping[str, str],
     landing_branch: str,
     publication: _Publication,
+    derived: DerivedSettings | None = None,
 ) -> Merged | LeftOut | Postponed | None:
     """Merge one candidate onto ``tip``; ``None`` when ``tip`` contains it.
 
@@ -382,6 +392,8 @@ def _merge_one(
             f"{branch} at {snapshot[:12]} shares no history with {tip[:12]}", tip=tip,
         )
     merged = _merge_tree(checkout, tip, snapshot)
+    if merged.conflicts and derived is not None and derived.covers_all(merged.conflicts):
+        merged = _MergeTree(_complete_derived(checkout, tip, merged))
     if merged.conflicts:
         return LeftOut(
             branch, snapshot, "conflict", merged.conflicts,
@@ -519,6 +531,37 @@ def _merge_tree(checkout: Path, ours: str, theirs: str) -> _MergeTree:
         return _MergeTree(tree, ("(no path named)",), tuple(dict.fromkeys(messages)))
     return _MergeTree(tree, paths, tuple(dict.fromkeys(messages)),
                       tuple(os.fsdecode(name) for name in raw))
+
+
+def _complete_derived(checkout: Path, tip: str, merged: _MergeTree) -> str:
+    """The merged tree with each conflicted (derived) path set to ``tip``'s
+    content, or removed where ``tip`` has none: stale but coherent, until
+    the batch tip is regenerated. Built in a private index; no work tree,
+    no hook.
+
+    Raises:
+        gitcmd.GitError: a git step failed.
+    """
+    with tempfile.TemporaryDirectory(prefix="landing-queue-derived-") as directory:
+        env = {"GIT_INDEX_FILE": str(Path(directory) / "index")}
+        gitcmd.git(checkout, "read-tree", merged.tree, extra_env=env)
+        for name in merged.names:
+            listing = gitcmd.run(checkout, "ls-tree", "-z", "--full-tree", tip, "--", name,
+                                 timeout=STEP_TIMEOUT)
+            if listing.returncode != 0:
+                raise gitcmd.GitError(f"cannot read {name} at {tip[:12]}")
+            entry = next((record for record in listing.stdout.split(b"\0")
+                          if record and os.fsdecode(record.split(b"\t", 1)[1]) == name), None)
+            if entry is None:
+                done = gitcmd.run(checkout, "update-index", "--force-remove", "--", name,
+                                  extra_env=env, timeout=STEP_TIMEOUT)
+            else:
+                mode, _, blob = entry.split(b"\t", 1)[0].decode("ascii").split()
+                done = gitcmd.run(checkout, "update-index", "--add", "--cacheinfo",
+                                  f"{mode},{blob},{name}", extra_env=env, timeout=STEP_TIMEOUT)
+            if done.returncode != 0:
+                raise gitcmd.GitError(f"cannot complete {name}: {gitcmd.text(done.stderr)}")
+        return gitcmd.git(checkout, "write-tree", extra_env=env)
 
 
 #: The cap on a conflict report (Q5), in lines and in bytes (UTF-8).

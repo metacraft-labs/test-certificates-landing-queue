@@ -758,7 +758,8 @@ class Queue:
                     config.landing_branch, plugin.batch_max, config.state_dir / "cache",
                     self.state.strikes, remote=config.remote,
                     submodule_hosts=plugin.submodule_hosts, diagnostics=plugin.diagnostics,
-                    merge_budget=MERGE_BUDGET, tick=self.tick,
+                    merge_budget=MERGE_BUDGET, tick=self.tick, derived=plugin.derived,
+                    regenerate_base=runner.regenerate,
                 )
         failed: set[tuple[str, str]] = set()
         self._report(result, collected.ineligible, sessions, landing_tip, entries, now, report,
@@ -954,6 +955,7 @@ class Queue:
                 config.state_dir / "work", self._log, workspace_root=config.workspace_root,
                 tick=self.tick, poll=self._poll)
         self.runner.plugin_revision = self._plugin_revision
+        self.runner.derived = plugin.derived
         return self.runner
 
     def _gate(self, runner: GateRunner) -> Callable[[str, str], GateOutcome]:
