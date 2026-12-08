@@ -976,6 +976,11 @@ class Queue:
             outcome: GateOutcome | None = None
             try:
                 outcome = runner.run(tip, base)
+                if outcome.kind == LANDED and outcome.landed_tip:
+                    # The derived paths were regenerated: the commit on the
+                    # landing branch is the amended tip, which the settle
+                    # looks for.
+                    batch["tip"] = outcome.landed_tip
                 return outcome
             finally:
                 self.state.counters["gate_duration_seconds"] = int(time.monotonic() - started)

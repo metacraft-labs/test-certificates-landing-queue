@@ -661,13 +661,20 @@ def _regenerate(
     """Regenerate the derived paths on the checked-out tip (Q2).
 
     Returns ``None`` when nothing changed, the amended tip's id when the
-    derived paths changed (the tip's parents and message, the regenerated
-    tree, checked out), or the outcome that ends the gate: the generator
-    failed or wrote a path that is not derived (:data:`REGEN_FAILED`, with
-    its output), or ran past the ceiling. The checkout is clean at the tip
-    again whenever the gate ends here. The generator is candidate code (it
-    is in the merged tree), so it runs as the check does: under the gate's
-    throwaway git configuration, with ``.git`` restored after it.
+    derived paths changed, or the outcome that ends the gate: the generator
+    failed or wrote anything that is not a derived regular file
+    (:data:`REGEN_FAILED`, with its output), it was killed (no verdict), or
+    it ran past the ceiling. The checkout is clean at the tip again
+    whenever the gate ends here.
+
+    The generator is candidate code (it is in the merged tree), so it runs
+    as the check does, under the gate's throwaway git configuration, with
+    ``.git`` restored after it; and nothing it does to the repository is
+    trusted. HEAD must still be the tip; the changes are read against the
+    tip's tree; and the amended commit is built in a private index from the
+    tip's tree, taking only derived paths from the work tree, each as a
+    regular file (a symbolic link, a nested repository or a gitlink in a
+    derived directory is refused). Its parents and message are the tip's.
     """
     checkout, tip = request.checkout, request.tip
     try:
@@ -687,41 +694,92 @@ def _regenerate(
         return GateOutcome(QUEUE_ERROR, "git-dir",
                            "the regeneration changed .git in a way that cannot be undone",
                            lines=tuple(restored))
-    if returncode != 0:
+
+    def fail(message: str, lines: tuple[str, ...] = ()) -> GateOutcome:
         _reset(checkout, tip)
-        return GateOutcome(REGEN_FAILED, "regenerate",
-                           f"the regeneration failed (exit status {returncode})",
-                           lines=_log_tail(request.log))
+        return GateOutcome(REGEN_FAILED, "regenerate", message,
+                           lines=(*lines, *_log_tail(request.log)))
+
+    if returncode != 0:
+        if is_signal_exit(returncode):
+            # Killed (for memory, most often): no verdict on the candidate.
+            _reset(checkout, tip)
+            return GateOutcome(NO_VERDICT, "killed",
+                               f"the regeneration was killed ({_describe(returncode)})",
+                               lines=_log_tail(request.log))
+        return fail(f"the regeneration failed (exit status {returncode})")
     try:
-        changed = _changed_paths(checkout, remaining())
+        timeout = max(1.0, remaining())
+        moved = _not_at(checkout, tip, timeout)
+        if moved:
+            return fail(f"the regeneration moved HEAD: {moved}")
+        changed = _changed_paths(checkout, timeout)
     except gitcmd.GitError as error:
         _reset(checkout, tip)
         return GateOutcome(NO_VERDICT, "regenerate", str(error))
     stray = [path for path in changed if not derived.covers(path)]
     if stray:
-        _reset(checkout, tip)
-        return GateOutcome(
-            REGEN_FAILED, "regenerate",
-            "the regeneration changed paths that are not derived: "
-            + ", ".join(stray[:10]) + (" ..." if len(stray) > 10 else ""),
-            lines=(*(f"changed {path}" for path in stray[:50]), *_log_tail(request.log)))
+        return fail("the regeneration changed paths that are not derived: "
+                    + ", ".join(stray[:10]) + (" ..." if len(stray) > 10 else ""),
+                    tuple(f"changed {path}" for path in stray[:50]))
     if not changed:
         return None
+    entries: list[tuple[str, str | None, str | None]] = []  # path, mode, blob
+    for path in changed:
+        full = checkout / path
+        try:
+            info = os.lstat(full)
+        except FileNotFoundError:
+            entries.append((path, None, None))
+            continue
+        except OSError as error:
+            return fail(f"cannot read {path} after the regeneration: {error}")
+        if path.endswith("/") or not stat.S_ISREG(info.st_mode):
+            return fail(f"the regeneration left {path} as something other than a regular file "
+                        "(a symbolic link, a directory or a repository)")
+        mode = "100755" if info.st_mode & 0o111 else "100644"
+        try:
+            content = full.read_bytes()
+        except OSError as error:
+            return fail(f"cannot read {path} after the regeneration: {error}")
+        # --path applies the tree's attributes (filters), as git add would;
+        # the name is an option value, never a pathspec.
+        done = gitcmd.run(checkout, "hash-object", "-w", "--stdin", f"--path={path}",
+                          input_bytes=content, timeout=max(1.0, remaining()))
+        blob = gitcmd.text(done.stdout)
+        if done.returncode != 0 or not is_commit_id(blob):
+            return fail(f"cannot store {path}: {gitcmd.text(done.stderr)}")
+        entries.append((path, mode, blob))
     try:
         timeout = max(1.0, remaining())
-        _git(checkout, timeout, "add", "-A", "--", *changed)
-        tree = _git(checkout, timeout, "write-tree")
+        raw = gitcmd.run(checkout, "cat-file", "commit", tip, timeout=timeout)
+        if raw.returncode != 0:
+            raise gitcmd.GitError(f"cannot read {tip[:12]}: {gitcmd.text(raw.stderr)}")
+        # The tip's own message, byte for byte: what follows the headers.
+        message = raw.stdout.split(b"\n\n", 1)[1] if b"\n\n" in raw.stdout else b""
         parents = _git(checkout, timeout, "rev-parse", f"{tip}^@").split()
-        message = gitcmd.run(checkout, "show", "-s", "--format=%B", tip, timeout=timeout)
+        with tempfile.TemporaryDirectory(prefix="landing-queue-regen-") as directory:
+            env = {"GIT_INDEX_FILE": str(Path(directory) / "index")}
+            gitcmd.git(checkout, "read-tree", f"{tip}^{{tree}}", extra_env=env)
+            for path, mode, blob in entries:
+                args = (["update-index", "--force-remove", "--", path] if blob is None else
+                        ["update-index", "--add", "--cacheinfo", f"{mode},{blob},{path}"])
+                done = gitcmd.run(checkout, *args, extra_env=env, timeout=timeout)
+                if done.returncode != 0:
+                    raise gitcmd.GitError(f"cannot stage {path}: {gitcmd.text(done.stderr)}")
+            tree = gitcmd.git(checkout, "write-tree", extra_env=env)
         args = ["commit-tree", "--no-gpg-sign", tree]
         for parent in parents:
             args += ["-p", parent]
-        done = gitcmd.run(checkout, *args, "-F", "-", input_bytes=message.stdout,
-                          timeout=timeout, extra_env=gitcmd.commit_identity_env(checkout))
+        done = gitcmd.run(checkout, *args, "-F", "-", input_bytes=message, timeout=timeout,
+                          extra_env=gitcmd.commit_identity_env(checkout))
         amended = gitcmd.text(done.stdout)
         if done.returncode != 0 or not is_commit_id(amended):
             raise gitcmd.GitError(f"git commit-tree failed: {gitcmd.text(done.stderr)}")
-        _git(checkout, timeout, "checkout", "--quiet", "--detach", amended)
+        _reset(checkout, amended)
+        problem = _not_at(checkout, amended, timeout) or _dirt(checkout, timeout)
+        if problem:
+            raise gitcmd.GitError(f"the amended tip did not check out cleanly: {problem}")
     except gitcmd.GitError as error:
         _reset(checkout, tip)
         return GateOutcome(NO_VERDICT, "regenerate", f"cannot amend the tip: {error}")
@@ -1785,7 +1843,8 @@ class GateRunner:
         outcome = self._outcome(process, events, stopped, started_at, log_path, waited)
         outcome = self._confirm(outcome, events, url, tip, base)
         killed = [path for path in watched if self._oom_rose(path, oom_before)]
-        if killed and outcome.kind in (RED, NO_VERDICT) and outcome.detail != "killed":
+        if killed and outcome.kind in (RED, NO_VERDICT, REGEN_FAILED) and \
+                outcome.detail != "killed":
             return _with(outcome, kind=NO_VERDICT, detail="killed",
                          message=f"the kernel killed a process for memory during the gate "
                                  f"(was: {outcome.kind} {outcome.detail}: {outcome.message})")
@@ -1875,16 +1934,11 @@ class GateRunner:
                    and not self._regenerate_only]
         if claimed and isinstance(claimed[-1], str) and self._amended(tip, claimed[-1]):
             tip = claimed[-1]
-        elif claimed:
-            return _with(outcome, kind=NO_VERDICT, detail="unconfirmed",
-                         message=f"the step reported a regenerated tip {str(claimed[-1])[:12]} "
-                                 f"that is not {tip[:12]} with its derived paths regenerated",
-                         landed_tip=None)
-        if outcome.kind == LANDED and outcome.landed_tip not in (None, tip):
-            return _with(outcome, kind=QUEUE_ERROR, detail="step", landed_tip=None,
-                         message=f"the step reported landing {str(outcome.landed_tip)[:12]}, "
-                                 f"not {tip[:12]}")
-        if outcome.kind == QUEUE_ERROR and phases & {"siblings", "check", "push"}:
+        # Anything else the step says about a tip is checked against the
+        # remote below, never taken as said: a false claim is either
+        # refuted there or gives no verdict.
+        outcome = _with(outcome, landed_tip=None)
+        if outcome.kind == QUEUE_ERROR and phases & {"siblings", "regenerate", "check", "push"}:
             # After candidate code ran, a queue error may have been written
             # by it; it must not stop the queue, so it counts as no verdict.
             outcome = _with(outcome, kind=NO_VERDICT,

@@ -340,7 +340,8 @@ def conflict_against(checkout: Path, tip: str, branch: str, snapshot: str,
         gitcmd.GitError: a git step failed or timed out.
     """
     merged = _merge_tree(checkout, tip, snapshot)
-    if not merged.conflicts or (derived is not None and derived.covers_all(merged.conflicts)):
+    if not merged.conflicts or _derived_merge(checkout, tip, snapshot, merged,
+                                              derived) is not None:
         return None
     return LeftOut(
         branch, snapshot, "conflict", merged.conflicts,
@@ -392,8 +393,9 @@ def _merge_one(
             f"{branch} at {snapshot[:12]} shares no history with {tip[:12]}", tip=tip,
         )
     merged = _merge_tree(checkout, tip, snapshot)
-    if merged.conflicts and derived is not None and derived.covers_all(merged.conflicts):
-        merged = _MergeTree(_complete_derived(checkout, tip, merged))
+    completed = _derived_merge(checkout, tip, snapshot, merged, derived)
+    if completed is not None:
+        merged = completed
     if merged.conflicts:
         return LeftOut(
             branch, snapshot, "conflict", merged.conflicts,
@@ -486,7 +488,7 @@ class _MergeTree:
     names: tuple[str, ...] = ()
 
 
-def _merge_tree(checkout: Path, ours: str, theirs: str) -> _MergeTree:
+def _merge_tree(checkout: Path, ours: str, theirs: str, renames: bool = True) -> _MergeTree:
     """Merge ``theirs`` onto ``ours`` in the object store.
 
     ``git merge-tree --write-tree`` exits 0 for a clean merge and 1 for a
@@ -499,8 +501,11 @@ def _merge_tree(checkout: Path, ours: str, theirs: str) -> _MergeTree:
     Raises:
         gitcmd.GitError: merge-tree failed, timed out, or printed no tree.
     """
+    # merge.renames=false turns rename detection off (git-config(1)): see
+    # _derived_merge.
     done = gitcmd.run(
-        checkout, f"--attr-source={ours}", "merge-tree", "--write-tree", "-z", "--name-only",
+        checkout, *(() if renames else ("-c", "merge.renames=false")),
+        f"--attr-source={ours}", "merge-tree", "--write-tree", "-z", "--name-only",
         "--end-of-options", ours, theirs,
         timeout=STEP_TIMEOUT,
     )
@@ -533,11 +538,36 @@ def _merge_tree(checkout: Path, ours: str, theirs: str) -> _MergeTree:
                       tuple(os.fsdecode(name) for name in raw))
 
 
-def _complete_derived(checkout: Path, tip: str, merged: _MergeTree) -> str:
+def _derived_merge(checkout: Path, tip: str, snapshot: str, merged: _MergeTree,
+                   derived: DerivedSettings | None) -> _MergeTree | None:
+    """The merge completed with the tip's content for its conflicted
+    derived paths, or ``None`` when some conflict is not in them.
+
+    The merge is redone without rename detection first: a rename can carry
+    a conflict on a file that is not derived into a derived directory
+    (``x.nim`` renamed to ``gen/x.nim`` by one side and edited by the
+    other), where completing it would drop the edit. Without renames such
+    a conflict stays on ``x.nim``, which is not derived, and bounces.
+
+    Raises:
+        gitcmd.GitError: a git step failed.
+    """
+    if derived is None or not merged.conflicts or not derived.covers_all(merged.conflicts):
+        return None
+    plain = _merge_tree(checkout, tip, snapshot, renames=False)
+    if plain.conflicts and not derived.covers_all(plain.conflicts):
+        return None
+    if not plain.conflicts:
+        return plain
+    tree = _complete_derived(checkout, tip, plain)
+    return None if tree is None else _MergeTree(tree)
+
+
+def _complete_derived(checkout: Path, tip: str, merged: _MergeTree) -> str | None:
     """The merged tree with each conflicted (derived) path set to ``tip``'s
     content, or removed where ``tip`` has none: stale but coherent, until
-    the batch tip is regenerated. Built in a private index; no work tree,
-    no hook.
+    the batch tip is regenerated. ``None`` when ``tip`` has something other
+    than a file there. Built in a private index; no work tree, no hook.
 
     Raises:
         gitcmd.GitError: a git step failed.
@@ -556,7 +586,9 @@ def _complete_derived(checkout: Path, tip: str, merged: _MergeTree) -> str:
                 done = gitcmd.run(checkout, "update-index", "--force-remove", "--", name,
                                   extra_env=env, timeout=STEP_TIMEOUT)
             else:
-                mode, _, blob = entry.split(b"\t", 1)[0].decode("ascii").split()
+                mode, kind, blob = entry.split(b"\t", 1)[0].decode("ascii").split()
+                if kind != "blob":
+                    return None  # a directory or a gitlink at a derived path: a conflict
                 done = gitcmd.run(checkout, "update-index", "--add", "--cacheinfo",
                                   f"{mode},{blob},{name}", extra_env=env, timeout=STEP_TIMEOUT)
             if done.returncode != 0:

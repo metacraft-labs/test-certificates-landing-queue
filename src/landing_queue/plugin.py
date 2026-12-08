@@ -284,6 +284,11 @@ def _path_list(name: str, value: Any) -> tuple[str, ...]:
                               "with no '.', '..' or empty component")
     if len(set(value)) != len(value):
         raise PluginError(f"{name} names a path twice")
+    for path in value:
+        top = path.split("/", 1)[0]
+        if top == ".git" or path in (PLUGIN_FILE, ".gitmodules"):
+            raise PluginError(f"{name}: {path!r} cannot be derived: it is git's own, the "
+                              "plug-in, or the submodule list")
     return tuple(value)
 
 

@@ -287,6 +287,9 @@ inputs = ["tests/"]
             ('paths = ["x"]\nregenerate = []', "derived.regenerate"),
             ('paths = ["x", "x"]\nregenerate = ["g"]', "twice"),
             ('paths = ["x"]\nregenerate = ["g"]\ninputs = ["*.md"]', "glob"),
+            ('paths = [".git/config"]\nregenerate = ["g"]', "cannot be derived"),
+            ('paths = [".gitmodules"]\nregenerate = ["g"]', "cannot be derived"),
+            ('paths = [".landing-queue.toml"]\nregenerate = ["g"]', "cannot be derived"),
             ('colour = 1', "unknown key 'derived.colour'"),
         ):
             with self.subTest(body=body), self.assertRaises(PluginError) as caught:

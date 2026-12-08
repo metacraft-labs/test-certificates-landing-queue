@@ -385,19 +385,21 @@ def _land(
         except gitcmd.GitError:
             return True  # unknown: keep it out of the re-gate, for the next round
 
-    base_checked: dict[str, bool] = {}
+    base_checked: dict[str, GateOutcome] = {}
 
-    def base_regenerates(base: str) -> bool:
-        """Whether the derived paths regenerate on ``base`` alone (once per
-        base and round). Without a way to tell, a failure counts as the
-        candidates'."""
+    def base_check(base: str) -> GateOutcome | None:
+        """How regenerating ``base`` alone went (once per base and round),
+        or ``None`` when the caller gave no way to tell, and a failure
+        counts as the candidates'. Only a definite answer is kept."""
         if regenerate_base is None:
-            return True
+            return None
         if base not in base_checked:
             tick()
             alone = regenerate_base(base)
-            base_checked[base] = alone.kind == REGENERATED
             tick()
+            if alone.kind not in (REGENERATED, REGEN_FAILED):
+                return alone
+            base_checked[base] = alone
         return base_checked[base]
 
     while True:
@@ -499,15 +501,25 @@ def _land(
         if outcome.kind == REGEN_FAILED:
             # The generator is in the merged tree, so a candidate may have
             # broken it; or it fails on the landing tip already.
-            if not base_regenerates(base):
+            alone = base_check(base)
+            if alone is not None and alone.kind == REGEN_FAILED:
                 result.outcome = GateOutcome(
                     QUEUE_ERROR, "regenerate",
                     f"the derived paths cannot be regenerated on {landing_branch} "
-                    f"({base[:12]}) itself", lines=outcome.lines)
+                    f"({base[:12]}) itself", lines=alone.lines)
                 result.alerts.append(
                     f"the derived paths cannot be regenerated on {landing_branch} at "
-                    f"{base[:12]}, with no candidate merged: {outcome.message}; nobody is "
+                    f"{base[:12]}, with no candidate merged: {alone.message}; nobody is "
                     "bounced")
+                return
+            if alone is not None and alone.kind != REGENERATED:
+                # No answer (killed, timed out, no admission): nobody is
+                # judged on it; the next round tries again.
+                result.outcome = alone
+                result.alerts.append(
+                    f"a regeneration failed on the batch, and regenerating {landing_branch} "
+                    f"at {base[:12]} alone gave no answer ({alone.kind} {alone.detail}: "
+                    f"{alone.message}); nobody is bounced")
                 return
             if len(merged) == 1:
                 result.bounces.append(Bounce(merged[0], REGEN_FAILED, outcome, tip=batch.tip,
