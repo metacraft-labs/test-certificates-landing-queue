@@ -1094,6 +1094,40 @@ class LandQueue3ProbeTest(LoopFixture):
         standby.start()
         self.assertEqual(entry(self.store, "proj", "a").last_landed, (a, tip))
 
+    def test_a_retried_settle_keeps_the_newer_landing(self) -> None:
+        a1 = self.branch("a")
+        self.branch("b")
+        queue = self.queue()
+        queue.start()
+        real = report_module.record_landing
+
+        def broken_b(store, repo, branch, *rest, **kwargs):
+            if branch == "b":
+                raise report_module.RegistryError("proj b cannot be written")
+            return real(store, repo, branch, *rest, **kwargs)
+
+        with mock.patch.object(report_module, "record_landing", broken_b):
+            queue.round()  # a and b land; b's record fails: the batch stays in flight
+            self.assertEqual(entry(self.store, "proj", "a").last_landed[0], a1)
+            # a pushes a new snapshot, which lands in the next round.
+            git(self.seed, "switch", "--quiet", "a")
+            git(self.seed, "fetch", "--quiet", "origin")
+            git(self.seed, "merge", "--quiet", "--no-edit", "origin/main")
+            (self.seed / "a2.txt").write_text("a2\n")
+            git(self.seed, "add", "a2.txt")
+            git(self.seed, "commit", "--quiet", "-m", "a2")
+            git(self.seed, "push", "--quiet", "origin", "a")
+            git(self.seed, "switch", "--quiet", "main")
+            a2 = git(self.seed, "rev-parse", "a")
+            queue.round()
+            self.assertEqual(entry(self.store, "proj", "a").last_landed[0], a2,
+                             "\n".join(self.logged[-25:]) + repr(self.deliveries()))
+            queue.round()  # the settle retries the first batch
+        self.assertEqual(entry(self.store, "proj", "a").last_landed[0], a2,
+                         "the retried settle recorded a's older landing over its newer one")
+        notices = [d[1] for d in self.deliveries() if d[0] == "host:a" and " landed on " in d[1]]
+        self.assertEqual(len(notices), 2, notices)
+
 
 class AbstractSocketTest(unittest.TestCase):
     def test_sd_notify_reaches_an_abstract_socket(self) -> None:

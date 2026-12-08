@@ -688,7 +688,11 @@ class Queue:
                 if item is None:
                     self._log(f"{branch} at {snapshot[:12]} landed in {tip[:12]}, but is not "
                               "registered: nothing to record")
-                elif item.last_landed is None or item.last_landed[0] != snapshot:
+                elif item.last_landed is None or not _contains(
+                        config.checkout, item.last_landed[0], snapshot):
+                    # Not recorded yet. One the entry's landing already
+                    # contains is recorded, or superseded by a newer landing
+                    # that must not be overwritten (land-queue3's review).
                     pending.append((branch, snapshot))
             failed: set[tuple[str, str]] = set()
             if pending:
