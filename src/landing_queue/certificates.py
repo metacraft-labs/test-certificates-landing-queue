@@ -167,22 +167,33 @@ def _covers(path: Path, content_id: str, target: str) -> bool | str:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
         return f"cannot read certificate {path}: {error}"
+    # Transport §2.4: a record whose content does not match its directory
+    # is reported and ignored.
+    verdict = whole_tree_claim(data, content_id, f"certificate {path}", "its directory's")
+    if verdict is not True:
+        return verdict
+    cert = data["certificate"]
+    return target in cert["targets"] and cert.get("result") == "passed"
+
+
+def whole_tree_claim(data: Mapping, content_id: str, what: str,
+                     where: str | None = None) -> bool | str:
+    """Whether a parsed record is a ``test-certificate.v1`` that claims
+    exactly ``content_id`` as a whole: no ``paths`` scope, and no untracked
+    files (Standard §3.2). False when it is another record or another
+    claim; a problem line when it is malformed, or names other content
+    than the place it was found under (Transport §2.4, §3), which
+    ``where`` names in that line.
+    """
     if data.get("schema") != SCHEMA:
         return False
     cert = data.get("certificate")
     if not isinstance(cert, dict):
-        return f"certificate {path} has no [certificate] table"
+        return f"{what} has no [certificate] table"
     vcs = cert.get("vcs")
     targets = cert.get("targets")
     if not isinstance(vcs, dict) or not isinstance(targets, list):
-        return f"certificate {path} lacks targets or [certificate.vcs]"
+        return f"{what} lacks targets or [certificate.vcs]"
     if vcs.get("content") != content_id:
-        # Transport §2.4: a record whose content does not match its
-        # directory is reported and ignored.
-        return f"certificate {path} names content {vcs.get('content')!r}, not its directory's"
-    return (
-        target in targets
-        and cert.get("result") == "passed"
-        and not vcs.get("paths")
-        and vcs.get("untracked") is False
-    )
+        return f"{what} names content {vcs.get('content')!r}, not {where or repr(content_id)}"
+    return not vcs.get("paths") and vcs.get("untracked") is False
