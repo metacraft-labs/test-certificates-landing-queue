@@ -67,6 +67,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from landing_queue import gitcmd
+from landing_queue.checks import CandidateChecks, CheckError
 from landing_queue.collect import Candidate
 from landing_queue.derived import DerivedSettings
 from landing_queue.refnames import is_commit_id
@@ -114,7 +115,8 @@ class LeftOut:
     """A candidate left out of the batch, to be bounced.
 
     Attributes:
-        reason: ``conflict`` or ``unpublished-submodule``.
+        reason: ``conflict``, ``unpublished-submodule``, or the name of the
+            candidate check that refused it (Q14).
         paths: The conflicting paths, or the submodule paths at fault.
         detail: A sentence for the bounce.
         tip: The tip it was merged onto: the landing tip, or the merge of
@@ -125,11 +127,13 @@ class LeftOut:
             hunk of the merged files, capped at :data:`HUNK_LINES` lines
             and :data:`HUNK_BYTES` bytes (Q5): the session reads them in
             the bounce record, with no access to the gate host.
-        with_candidates: For a conflict only with the batch's earlier
-            candidates (onto the landing tip alone it merges cleanly), their
-            branches. What landed decides whether it is bounced
+        with_candidates: For a conflict or a check's refusal only with
+            the batch's earlier candidates (onto the landing tip alone it
+            merges cleanly and passes the checks), their branches. What
+            landed decides whether it is bounced
             (:meth:`landing.LandingResult.settle`): what it conflicted with
             may never reach the landing branch.
+        output: For a check's refusal, the check's output.
     """
 
     branch: str
@@ -141,6 +145,7 @@ class LeftOut:
     merge_base: str | None = None
     hunks: tuple[str, ...] = ()
     with_candidates: tuple[str, ...] = ()
+    output: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -156,8 +161,10 @@ class Postponed:
         kind: ``unreadable`` (a submodule remote could not be read) or
             ``git-failure`` (a git step failed or timed out on this
             candidate), or ``queue-config`` (the candidate adds a relative
-            submodule url, and the gate's remote cannot be fetched), for
-            the wording of an eventual bounce or alert.
+            submodule url, and the gate's remote cannot be fetched), or
+            ``check-error`` (a candidate check gave no answer: the queue's
+            error, alerted at once and never bounced), for the wording of
+            an eventual bounce or alert.
     """
 
     branch: str
@@ -222,13 +229,14 @@ def build_batch(
     allow_file_urls: bool = False,
     deadline: float | None = None,
     derived: DerivedSettings | None = None,
+    checks: CandidateChecks | None = None,
 ) -> Batch:
     """Merge ``candidates`` onto ``base``, in order.
 
     Args:
         checkout: The gate checkout. It must hold ``base`` and every
             snapshot (``collect`` fetches them); only its object store is
-            written.
+            written, and its work tree when there are ``checks``.
         base: The landing tip ``A``, as a full commit id.
         candidates: The round's candidates, oldest arrival first.
         sessions: The registered session of each branch, for the merge
@@ -252,6 +260,14 @@ def build_batch(
         derived: The plug-in's derived paths: a candidate whose conflicts
             are all in them is merged, with the tip's content for them
             (:mod:`landing_queue.derived`).
+        checks: The plug-in's candidate checks (Q14), run on each
+            candidate that merges cleanly, before its merge commit is made.
+            A refusal leaves it out with the check's name as the reason,
+            or, when it passes onto the landing tip alone, marks it as
+            refused only with the batch's earlier candidates. A check that
+            gives no answer postpones it (``check-error``). When there are
+            checks, the checkout's work tree is moved (to the plug-in's
+            revision, clean); otherwise only its object store is written.
 
     Raises:
         BatchError: ``batch_max`` is not positive, ``base`` or a snapshot is
@@ -283,14 +299,18 @@ def build_batch(
         _require_commit(checkout, candidate.snapshot, f"the snapshot of {candidate.branch}")
         try:
             outcome = _merge_one(checkout, tip, candidate, sessions, landing_branch, publication,
-                                 derived)
+                                 derived, checks)
             if outcome is None:
                 outcome = _classify_contained(checkout, base, merged, candidate)
-            elif isinstance(outcome, LeftOut) and outcome.reason == "conflict" and tip != base:
-                outcome = _conflict_with(checkout, base, outcome, merged, derived)
+            elif isinstance(outcome, LeftOut) and outcome.reason != "unpublished-submodule" \
+                    and tip != base:
+                outcome = _conflict_with(checkout, base, outcome, merged, derived, checks)
         except gitcmd.GitError as error:
             # A timeout or a git failure is no verdict on the candidate.
             outcome = Postponed(candidate.branch, candidate.snapshot, str(error), "git-failure")
+        except CheckError as error:
+            # Neither is a check that gives no answer: the queue's error.
+            outcome = Postponed(candidate.branch, candidate.snapshot, str(error), "check-error")
         if isinstance(outcome, Merged):
             merged.append(outcome)
             tip = outcome.merge
@@ -310,24 +330,68 @@ def build_batch(
 
 def _conflict_with(
     checkout: Path, base: str, conflict: LeftOut, merged: Sequence[Merged],
-    derived: DerivedSettings | None = None,
+    derived: DerivedSettings | None = None, checks: CandidateChecks | None = None,
 ) -> LeftOut:
-    """Whom a candidate that conflicted with the batch's earlier merges
-    conflicts with.
+    """Whom a candidate that conflicted with the batch's earlier merges, or
+    that a check refused on them, conflicts with.
 
-    When it conflicts with the landing tip alone too, that is the conflict
-    its author must resolve, reported against the landing tip. When it
-    merges cleanly onto the landing tip, it conflicts only with candidates
-    that have not landed: it is marked with them, and the round's end
-    judges it against what landed (:meth:`landing.LandingResult.settle`).
+    When it is left out onto the landing tip alone too, that is what its
+    author must resolve, reported against the landing tip. When it merges
+    cleanly onto the landing tip and passes the checks there, it conflicts
+    only with candidates that have not landed: it is marked with them, and
+    the round's end judges it against what landed
+    (:meth:`landing.LandingResult.settle`).
 
     Raises:
         gitcmd.GitError: a git step failed or timed out.
+        CheckError: a check gave no answer.
     """
-    against_tip = conflict_against(checkout, base, conflict.branch, conflict.snapshot, derived)
+    against_tip = judge_against(checkout, base, conflict.branch, conflict.snapshot, derived,
+                                checks)
     if against_tip is not None:
         return against_tip
     return replace(conflict, with_candidates=tuple(m.branch for m in merged))
+
+
+def judge_against(checkout: Path, tip: str, branch: str, snapshot: str,
+                  derived: DerivedSettings | None = None,
+                  checks: CandidateChecks | None = None) -> LeftOut | None:
+    """Why ``snapshot`` merged onto ``tip`` alone is left out: its conflict
+    (:func:`conflict_against`), else the first check that refuses the
+    merge; ``None`` when it merges cleanly and passes them all.
+
+    Raises:
+        gitcmd.GitError: a git step failed or timed out.
+        CheckError: a check gave no answer.
+    """
+    conflict = conflict_against(checkout, tip, branch, snapshot, derived)
+    if conflict is not None or not checks or _is_ancestor(checkout, snapshot, tip):
+        return conflict
+    merged = _merge_tree(checkout, tip, snapshot)
+    completed = _derived_merge(checkout, tip, snapshot, merged, derived)
+    tree = (completed or merged).tree
+    return _refused(checkout, tip, branch, snapshot, tree, checks)
+
+
+def _refused(checkout: Path, tip: str, branch: str, snapshot: str, tree: str,
+             checks: CandidateChecks) -> LeftOut | None:
+    """The left-out candidate for the first check that refuses ``snapshot``
+    merged onto ``tip`` as ``tree``, or ``None``.
+
+    Raises:
+        gitcmd.GitError: a git step failed or timed out.
+        CheckError: a check gave no answer.
+    """
+    failure = checks.first_failure(tip, snapshot, tree)
+    if failure is None:
+        return None
+    first = next((line.strip() for line in failure.output if line.strip()), "")
+    return LeftOut(
+        branch, snapshot, failure.name, (),
+        f"the candidate check {failure.name!r} refused {branch} at {snapshot[:12]} merged "
+        f"onto {tip[:12]}" + (f": {first}" if first else ""),
+        tip=tip, merge_base=_merge_base(checkout, tip, snapshot), output=failure.output,
+    )
 
 
 def conflict_against(checkout: Path, tip: str, branch: str, snapshot: str,
@@ -377,11 +441,13 @@ def _merge_one(
     landing_branch: str,
     publication: _Publication,
     derived: DerivedSettings | None = None,
+    checks: CandidateChecks | None = None,
 ) -> Merged | LeftOut | Postponed | None:
     """Merge one candidate onto ``tip``; ``None`` when ``tip`` contains it.
 
     Raises:
         gitcmd.GitError: a git step failed or timed out.
+        CheckError: a candidate check gave no answer.
     """
     branch, snapshot = candidate.branch, candidate.snapshot
     if _is_ancestor(checkout, snapshot, tip):
@@ -411,6 +477,10 @@ def _merge_one(
             return LeftOut(branch, snapshot, "unpublished-submodule", paths, detail, tip=tip,
                            merge_base=base)
         return Postponed(branch, snapshot, detail, kind)
+    if checks:
+        refused = _refused(checkout, tip, branch, snapshot, tree, checks)
+        if refused is not None:
+            return refused
     message = (
         f"Merge branch '{branch}' into {landing_branch}\n\n"
         f"Snapshot: {snapshot}\n"

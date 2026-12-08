@@ -121,12 +121,12 @@ class RecordTest(StoreFixture):
     def test_what_could_not_be_read_back_is_never_written(self) -> None:
         blank = parse_record(serialize_record(self.record(detail=" \n ")))
         self.assertEqual(blank.detail, "bounced (conflict)")
-        for bad in (self.record(reason="whim"), self.record(merge_base="nope"),
+        for bad in (self.record(reason="Whim!"), self.record(merge_base="nope"),
                     self.record(snapshot="abc")):
             with self.subTest(bad=bad), self.assertRaises(BounceError):
                 serialize_record(bad)
         with self.assertRaises(BounceError):
-            write_record(self.store, self.record(reason="whim"))
+            write_record(self.store, self.record(reason="Whim!"))
         self.assertEqual(read_records(self.store, "proj", "feat/x"), [])
 
     def test_control_characters_are_escaped_in_every_text(self) -> None:
@@ -139,7 +139,7 @@ class RecordTest(StoreFixture):
         good = serialize_record(self.record())
         for text, fragment in (
             ("not toml [", "not valid TOML"),
-            (good.replace('reason = "conflict"', 'reason = "whim"'), "reason"),
+            (good.replace('reason = "conflict"', 'reason = "Whim!"'), "reason"),
             (good.replace(A, "zz"), "snapshot"),
             (good.replace("landing-queue.bounce.v1", "other.v9"), "schema"),
             (good.replace('detail = ', 'detail = 3 #'), "detail"),

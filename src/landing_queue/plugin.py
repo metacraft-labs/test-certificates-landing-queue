@@ -42,6 +42,8 @@ from pathlib import Path
 from typing import Any
 
 from landing_queue import gitcmd
+from landing_queue.checks import NAME_CHARS, CandidateCheck, is_check_name, placeholders_in
+from landing_queue.checks import PLACEHOLDERS as CHECK_PLACEHOLDERS
 from landing_queue.gate import GateSettings
 from landing_queue.hold import HoldError, HoldSettings
 from landing_queue.derived import DerivedSettings
@@ -64,8 +66,9 @@ _SCHEMA: dict[str, frozenset[str] | None] = {
     "diagnostics": frozenset({"patterns"}),
     "notify": frozenset({"command", "timeout"}),
     "derived": frozenset({"paths", "regenerate", "inputs"}),
-    # An array of tables, validated in _repairs.
+    # Arrays of tables, validated in _repairs and _candidate_checks.
     "repair": None,
+    "candidate_check": None,
     "gate": frozenset({
         "step", "wrap", "timeout", "certificate", "red_exit",
         "red_patterns", "infra_patterns", "transient_patterns",
@@ -135,6 +138,8 @@ class Plugin:
         notify: How landing and bounce notices reach a session
             (``[notify]``), or ``None`` when the project sends none; the
             records are written either way. See :mod:`landing_queue.notices`.
+        candidate_checks: The candidate checks (``[[candidate_check]]``),
+            in the file's order (Q14). See :mod:`landing_queue.checks`.
     """
 
     landing_branch: str
@@ -148,6 +153,7 @@ class Plugin:
     notify: NotifySettings | None = None
     derived: DerivedSettings = field(default_factory=DerivedSettings)
     repairs: tuple[RepairRule, ...] = ()
+    candidate_checks: tuple[CandidateCheck, ...] = ()
 
 
 def load_plugin(repo: Path, revision: str) -> Plugin:
@@ -264,6 +270,7 @@ def parse_plugin(text: str) -> Plugin:
         notify=_notify(data.get("notify")),
         derived=_derived(data.get("derived", {})),
         repairs=_repairs(data.get("repair", [])),
+        candidate_checks=_candidate_checks(data.get("candidate_check", [])),
         landing_branch=landing_branch,
         batch_max=batch_max,
         submodule_hosts=tuple(hosts),
@@ -336,6 +343,42 @@ def _repairs(value: Any) -> tuple[RepairRule, ...]:
             raise PluginError("repair.command is required")
         rules.append(RepairRule(pattern, _command("repair.command", item["command"])))
     return tuple(rules)
+
+
+def _candidate_checks(value: Any) -> tuple[CandidateCheck, ...]:
+    """The ``[[candidate_check]]`` array of tables, each a name and a
+    command (Q14; :mod:`landing_queue.checks`)."""
+    from landing_queue.bounces import REASONS  # bounces imports the gate, as this does
+
+    if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+        raise PluginError("candidate_check must be an array of tables ([[candidate_check]])")
+    checks: list[CandidateCheck] = []
+    for item in value:
+        for key in item:
+            if key not in ("name", "command"):
+                raise PluginError(f"unknown key 'candidate_check.{key}'")
+        name = item.get("name")
+        if not isinstance(name, str) or not is_check_name(name):
+            raise PluginError(
+                f"candidate_check.name {name!r} must be lower-case words joined by hyphens, "
+                f"at most {NAME_CHARS} characters: it is the reason its bounces give")
+        if name in REASONS:
+            raise PluginError(f"candidate_check.name {name!r} is one of the queue's own "
+                              "bounce reasons")
+        if any(check.name == name for check in checks):
+            raise PluginError(f"candidate_check.name {name!r} is given twice")
+        if "command" not in item:
+            raise PluginError(f"candidate_check.command is required ({name})")
+        command = _command(f"candidate_check.command ({name})", item["command"])
+        for argument in command:
+            for placeholder in placeholders_in(argument):
+                if placeholder not in CHECK_PLACEHOLDERS:
+                    raise PluginError(
+                        f"candidate_check.command ({name}): unknown placeholder "
+                        f"{{{placeholder}}}; known: "
+                        + ", ".join(f"{{{known}}}" for known in CHECK_PLACEHOLDERS))
+        checks.append(CandidateCheck(name, command))
+    return tuple(checks)
 
 
 def _derived(table: dict[str, Any]) -> DerivedSettings:

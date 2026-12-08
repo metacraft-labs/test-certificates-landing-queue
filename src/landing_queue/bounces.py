@@ -53,6 +53,7 @@ from typing import Any
 
 from landing_queue.attribution import read_log
 from landing_queue.batch import LeftOut, Postponed, cap_lines
+from landing_queue.checks import is_check_name
 from landing_queue.collect import Ineligible
 from landing_queue.gate import GateOutcome
 from landing_queue.landing import Bounce
@@ -63,7 +64,8 @@ from landing_queue.tomltext import toml_string, utc_timestamp
 
 SCHEMA = "landing-queue.bounce.v1"
 
-#: Every reason a record may give.
+#: Every reason the queue itself gives. A record may also give the name of
+#: a plug-in's candidate check (Q14; :func:`checks.is_check_name`).
 REASONS = (
     "conflict", "red", "gate-timeout", "no-verdict", "R1", "R2", "R3",
     "unpublished-submodule", "submodule-unreadable", "gate-error", "regeneration-failed",
@@ -91,7 +93,7 @@ class BounceRecord:
 
     Attributes:
         repo, branch, snapshot: The bounced snapshot.
-        reason: One of :data:`REASONS`.
+        reason: One of :data:`REASONS`, or a candidate check's name.
         detail: One line saying what went wrong.
         tried_against: The tip the snapshot was merged onto or checked
             against (the landing tip, or the batch merge before it).
@@ -105,7 +107,7 @@ class BounceRecord:
         hunks: For a conflict: git's messages and the conflict hunks.
         diagnostics: For a gate's bounce: the log lines the plug-in's
             diagnostic patterns match.
-        output: The end of the gate's output.
+        output: The end of the gate's output, or a candidate check's output.
         remote_output: The remote's ``remote:`` lines.
         hook: The refusing hook, when the plug-in's patterns named it.
         log: The gate log's path on ``gate_host``.
@@ -176,7 +178,9 @@ def instruction(reason: str, landing_branch: str) -> str:
         "gate-error": f"git failed on this snapshot: check it, {merge}, and push again",
         "regeneration-failed": f"{merge}, run the project's generator, fix what breaks it, "
                                "and push again",
-    }.get(reason, f"{merge}, fix, and push again")
+    }.get(reason, f"the project's candidate check {reason!r} refused it: fix what its output "
+                  f"in this record reports ({merge} first if it names code from "
+                  f"{landing_branch}), and push again")
 
 
 def from_ineligible(
@@ -201,7 +205,7 @@ def from_left_out(
         repo=repo, branch=item.branch, snapshot=item.snapshot, reason=item.reason,
         detail=item.detail, tried_against=item.tip or None, bounced_at=utc_timestamp(now),
         session=session, merge_base=item.merge_base, paths=item.paths, hunks=item.hunks,
-        instruction=instruction(item.reason, landing_branch),
+        output=item.output, instruction=instruction(item.reason, landing_branch),
     ))
 
 
@@ -335,8 +339,9 @@ def parse_record(text: str) -> BounceRecord:
         values[name] = value
     if not is_commit_id(values["snapshot"]):
         raise BounceError("snapshot must be a full commit id")
-    if values["reason"] not in REASONS:
-        raise BounceError(f"reason {values['reason']!r} is not one of {', '.join(REASONS)}")
+    if values["reason"] not in REASONS and not is_check_name(values["reason"]):
+        raise BounceError(f"reason {values['reason']!r} is not one of {', '.join(REASONS)}, "
+                          "nor a candidate check's name")
     for name in ("session", "instruction"):
         value = data.get(name, "")
         if not isinstance(value, str):

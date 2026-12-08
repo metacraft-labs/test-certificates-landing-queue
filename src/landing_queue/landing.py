@@ -55,7 +55,8 @@ from typing import TYPE_CHECKING
 
 from landing_queue import gitcmd
 from landing_queue.attribution import diagnostic_paths, find_culprit, read_log
-from landing_queue.batch import Batch, LeftOut, Merged, Postponed, build_batch, conflict_against
+from landing_queue.batch import Batch, LeftOut, Merged, Postponed, build_batch, judge_against
+from landing_queue.checks import CandidateChecks, CheckError
 from landing_queue.collect import Candidate
 from landing_queue.derived import DerivedSettings
 from landing_queue.gate import (
@@ -173,18 +174,21 @@ class LandingResult:
         self.already_landed = kept(self.already_landed) + list(batch.already_landed)
 
     def settle(self, checkout: Path, strikes: Strikes, candidates: Iterable[Candidate],
-               derived: DerivedSettings | None = None) -> None:
+               derived: DerivedSettings | None = None,
+               checks: CandidateChecks | None = None) -> None:
         """At the end of the round: a candidate the last landed tip
         contains has landed, whatever was said about it before, and also
         when no batch said anything (one carried by a merge that landed
         alone). One already on the landing branch before is not counted
         again.
 
-        A candidate left out for a conflict only with other candidates is
-        judged against what landed: merged onto the last landed tip, a
-        conflict bounces it, with that tip and the hunks against it, which
-        is what its author merges; a clean merge, a git failure, or no
-        landing at all defers it, not bounced. Deciding by whether the
+        A candidate left out for a conflict, or a check's refusal, only with
+        other candidates is judged against what landed: merged onto the last
+        landed tip, a conflict bounces it, with that tip and the hunks
+        against it, which is what its author merges, and so does a check
+        that refuses that merge (Q14); a clean merge that passes the
+        checks, a git failure, a check that gives no answer, or no landing
+        at all defers it, not bounced. Deciding by whether the
         batch's own merge commit landed would depend on whether git rebuilt
         it identically (only within the same second, land-queue3's
         review)."""
@@ -206,9 +210,9 @@ class LandingResult:
             conflict = None
             if self.landed_tip is not None:
                 try:
-                    conflict = conflict_against(checkout, self.landed_tip, item.branch,
-                                                item.snapshot, derived)
-                except gitcmd.GitError:
+                    conflict = judge_against(checkout, self.landed_tip, item.branch,
+                                             item.snapshot, derived, checks)
+                except (gitcmd.GitError, CheckError):
                     conflict = None
             if conflict is None:
                 self.deferred.append(item)
@@ -278,6 +282,7 @@ def land(
     repairs: Sequence[RepairRule] = (),
     repair: Callable[[str, int], GateOutcome] | None = None,
     repairs_tried: dict[str, str] | None = None,
+    checks: CandidateChecks | None = None,
 ) -> LandingResult:
     """Build a batch of ``candidates`` on the landing tip, gate it, land it.
 
@@ -320,6 +325,9 @@ def land(
         repairs_tried: Each rule's pattern and the landing tip its repair
             last ran on; the caller keeps it across rounds, so a repair that
             does not help runs again only once the landing tip has moved.
+        checks: The plug-in's candidate checks (Q14), run on each merge
+            (:func:`batch.build_batch`) and on the round's end judgement of
+            what a candidate's batch-mates did.
         Others: as :func:`batch.build_batch`.
 
     Raises:
@@ -332,9 +340,9 @@ def land(
         _land(result, checkout, gate, list(candidates), sessions, landing_branch, batch_max,
               cache_dir, strikes, remote, submodule_hosts, allow_file_urls, deadline,
               diagnostics, merge_budget, tick or (lambda: None), derived, regenerate_base,
-              tuple(repairs), repair, {} if repairs_tried is None else repairs_tried)
+              tuple(repairs), repair, {} if repairs_tried is None else repairs_tried, checks)
     finally:
-        result.settle(checkout, strikes, candidates, derived)
+        result.settle(checkout, strikes, candidates, derived, checks)
     return result
 
 
@@ -360,6 +368,7 @@ def _land(
     repairs: tuple[RepairRule, ...],
     repair: Callable[[str, int], GateOutcome] | None,
     repairs_tried: dict[str, str],
+    checks: CandidateChecks | None,
 ) -> None:
     limit = batch_max
     # A candidate that got no verdict alone is never batched with others
@@ -454,7 +463,7 @@ def _land(
             checkout, base, candidates, sessions, landing_branch, limit, cache_dir,
             remote=remote, submodule_hosts=submodule_hosts, allow_file_urls=allow_file_urls,
             deadline=(time.monotonic() + merge_budget) if merge_budget is not None else deadline,
-            derived=derived,
+            derived=derived, checks=checks,
         )
         result.take(batch)
         if in_order is not None and not batch.merged:

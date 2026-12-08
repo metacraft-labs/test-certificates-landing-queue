@@ -69,6 +69,7 @@ from pathlib import Path
 from landing_queue import gitcmd
 from landing_queue.batch import Postponed
 from landing_queue.bounces import BounceRecord, from_postponed
+from landing_queue.checks import CandidateChecks
 from landing_queue.collect import collect, fetch_commits, fetch_tips
 from landing_queue.gate import LANDED, GateOutcome, GateRunner
 from landing_queue.hold import HoldKeeper
@@ -293,7 +294,9 @@ def judge_postponed(
     one postponed for :data:`POSTPONE_LIMIT` seconds is bounced, as
     ``submodule-unreadable`` (a submodule remote that cannot be read) or
     ``gate-error`` (a git failure on it). A ``queue-config`` postponement is
-    the queue's configuration at fault, so it alerts instead. A snapshot
+    the queue's configuration at fault, so it alerts instead. A
+    ``check-error`` one (a candidate check that gave no answer, Q14) is the
+    queue's error too: it alerts at once, every round, and never bounces. A snapshot
     keeps its first postponement while it is still requested (in
     ``state.arrivals``), even in a round that did not reach it (it was
     left for a later batch); one no longer requested is forgotten.
@@ -309,6 +312,11 @@ def judge_postponed(
     alerts: list[str] = []
     for key, item in current.items():
         since = state.postponed_since.setdefault(key, now)
+        if item.kind == "check-error":
+            # Worded the same each round (no output, no times), so it is
+            # one alert until it clears.
+            alerts.append(f"{item.branch} at {item.snapshot[:12]} waits: {item.detail}")
+            continue
         if now - since < POSTPONE_LIMIT:
             continue
         if item.kind == "queue-config":
@@ -762,6 +770,10 @@ class Queue:
                     regenerate_base=self._counted(runner, runner.regenerate),
                     repairs=plugin.repairs, repair=self._counted(runner, runner.repair),
                     repairs_tried=self.state.repairs_tried,
+                    # From the plug-in's own revision: its commands are
+                    # the landing tip's, never a candidate's (checks.py).
+                    checks=CandidateChecks(config.checkout, self._plugin_revision or landing_tip,
+                                           plugin.candidate_checks),
                 )
                 for _, kind in result.repairs:
                     self.state.count(f"repairs:{kind}")

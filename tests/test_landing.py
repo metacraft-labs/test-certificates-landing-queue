@@ -541,8 +541,9 @@ class OneVerdictTest(LandingFixture):
         # As test_a_conflict_with_a_candidate_that_landed_in_order_is_bounced,
         # but the merge onto the landed tip fails. A git that fails on
         # demand at exactly that step cannot be arranged with real
-        # repositories, so conflict_against alone is replaced, for that
-        # call only: a failure there must not bounce anyone.
+        # repositories, so judge_against (the conflict, then the
+        # candidate checks) alone is replaced, for that call only: a
+        # failure there must not bounce anyone.
         from landing_queue import gitcmd, landing as landing_module
         base = git(self.seed, "rev-parse", "main")
         a = self.commit_on("a", base, {"x.txt": "from a\n"})
@@ -552,7 +553,7 @@ class OneVerdictTest(LandingFixture):
         def failing(*args, **kwargs):
             raise gitcmd.GitError("git merge-tree timed out")
 
-        with mock.patch.object(landing_module, "conflict_against", failing):
+        with mock.patch.object(landing_module, "judge_against", failing):
             result = self.land(Scripted(GateOutcome(LANDED), push=self.gate_dir), cands)
         self.assertEqual([x for x, _ in result.landed], ["a"])
         self.assertEqual(result.left_out, [])

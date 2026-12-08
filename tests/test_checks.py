@@ -1,0 +1,429 @@
+"""Candidate checks (Q14): a plug-in command judges each candidate before
+its merge is made, and can bounce it with a reason the plug-in names.
+
+Real repositories, and a real check: ``tools/migration-order.py``,
+committed in the project, refuses a candidate that adds a migration
+(``migrations/NNNN_*.sql``) no newer than the newest on what it is merged
+onto. That is the rule agent-harbor's plug-in carries over (written from
+the rule, not from any code). Gates run through the real step and
+GateRunner with a check that always passes, so nothing here is scripted.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import textwrap
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+from gitfixture import Scratch, git, pin_git_environment
+
+from landing_queue.batch import LeftOut, Postponed, build_batch
+from landing_queue.bounces import from_left_out, parse_record, serialize_record
+from landing_queue.checks import CandidateCheck, CandidateChecks, CheckError
+from landing_queue.collect import Candidate
+from landing_queue.gate import GateRunner, Strikes
+from landing_queue.landing import land
+from landing_queue.plugin import PluginError, load_plugin
+from landing_queue.run import judge_postponed
+from landing_queue.state import QueueState
+
+T0 = datetime(2026, 12, 8, tzinfo=timezone.utc)
+
+MIGRATION_ORDER = textwrap.dedent("""\
+    import os, re, subprocess, sys
+    base, tree = sys.argv[1], sys.argv[2]
+    log = os.environ.get("CHECK_LOG")
+    if log:
+        open(log, "a").write(f"{base} {tree}\\n")
+    if os.path.exists(os.path.join(os.environ.get("CHECK_FLAGS", "/nonexistent"), "BROKEN")):
+        sys.exit(3)
+    if os.path.exists(os.path.join(os.environ.get("CHECK_FLAGS", "/nonexistent"), "SLOW")):
+        import time; time.sleep(30)
+    if os.path.exists(os.path.join(os.environ.get("CHECK_FLAGS", "/nonexistent"), "LITTER")):
+        open("litter.txt", "w").write("left by the check\\n")
+        open("README", "a").write("changed by the check\\n")
+    def names(rev):
+        out = subprocess.run(["git", "ls-tree", "--name-only", rev, "migrations/"],
+                             capture_output=True, text=True, check=True).stdout
+        return {line.split("/", 1)[1] for line in out.splitlines()}
+    def number(name):
+        match = re.match(r"(\\d+)_", name)
+        return int(match.group(1)) if match else None
+    old = names(base)
+    newest = max((n for n in map(number, old) if n is not None), default=0)
+    late = sorted(n for n in names(tree) - old if (number(n) or 0) <= newest)
+    for name in late:
+        print(f"migrations/{name} is not newer than migration {newest:04d} on the base")
+    sys.exit(1 if late else 0)
+""")
+
+
+def plugin_text(check_step: str, checks: str) -> str:
+    return textwrap.dedent(f"""\
+        landing_branch = "main"
+        [gate]
+        step = {json.dumps([sys.executable, check_step])}
+    """) + textwrap.dedent(checks)
+
+
+ORDER_CHECK = f"""\
+    [[candidate_check]]
+    name = "migration-order"
+    command = {json.dumps([sys.executable, "tools/migration-order.py", "{base}", "{tree}"])}
+"""
+
+
+class ChecksFixture(unittest.TestCase):
+    def setUp(self) -> None:
+        pin_git_environment()
+        self.scratch = Scratch()
+        self.addCleanup(self.scratch.close)
+        self.root = self.scratch.root
+        self.origin = self.scratch.origin("proj")
+        self.seed = self.scratch.seed("proj")
+        self.check_log = self.root / "check.log"
+        self.flags = self.root / "flags"
+        self.flags.mkdir()
+        os.environ["CHECK_LOG"] = str(self.check_log)
+        os.environ["CHECK_FLAGS"] = str(self.flags)
+        self.addCleanup(os.environ.pop, "CHECK_LOG", None)
+        self.addCleanup(os.environ.pop, "CHECK_FLAGS", None)
+        self.step = self.root / "step.py"
+        self.step.write_text("pass\n")
+        (self.seed / ".landing-queue.toml").write_text(plugin_text(str(self.step), ORDER_CHECK))
+        (self.seed / "tools").mkdir()
+        (self.seed / "tools" / "migration-order.py").write_text(MIGRATION_ORDER)
+        (self.seed / "migrations").mkdir()
+        for name in ("0001_init.sql", "0002_users.sql"):
+            (self.seed / "migrations" / name).write_text(f"-- {name}\n")
+        git(self.seed, "add", ".")
+        git(self.seed, "commit", "--quiet", "-m", "plug-in, check and migrations")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        self.gate = self.scratch.clone("proj", self.root / "gate")
+        self.sessions: dict[str, str] = {}
+
+    def candidate(self, name: str, files: dict[str, str], minute: int = 0) -> Candidate:
+        git(self.seed, "switch", "--quiet", "-C", name, "main")
+        for path, text in files.items():
+            target = self.seed / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text)
+            git(self.seed, "add", path)
+        git(self.seed, "commit", "--quiet", "-m", name)
+        git(self.seed, "push", "--quiet", "--force", "origin", name)
+        git(self.seed, "switch", "--quiet", "main")
+        git(self.gate, "fetch", "--quiet", "origin",
+            f"+refs/heads/{name}:refs/remotes/origin/{name}")
+        self.sessions[name] = f"host:{name}"
+        return Candidate(name, git(self.gate, "rev-parse", f"origin/{name}"),
+                         T0.replace(minute=minute))
+
+    def base(self) -> str:
+        git(self.gate, "fetch", "--quiet", "origin")
+        return git(self.gate, "rev-parse", "origin/main")
+
+    def plugin(self):
+        return load_plugin(self.gate, self.base())
+
+    def checks(self, **more) -> CandidateChecks:
+        return CandidateChecks(self.gate, self.base(), self.plugin().candidate_checks, **more)
+
+    def build(self, candidates, checks: CandidateChecks | None = None):
+        return build_batch(self.gate, self.base(), candidates, self.sessions, "main", 4,
+                           self.root / "cache", checks=checks if checks is not None
+                           else self.checks())
+
+    def clean(self) -> str:
+        return git(self.gate, "status", "--porcelain", "--untracked-files=all")
+
+    def check_runs(self) -> int:
+        return len(self.check_log.read_text().splitlines()) if self.check_log.exists() else 0
+
+    def land(self, candidates, strikes: Strikes | None = None):
+        plugin = self.plugin()
+        runner = GateRunner(self.gate, "origin", "main", plugin.gate, None, self.root / "work",
+                            lambda line: None, poll=0.05)
+        return land(self.gate, runner.run, candidates, self.sessions, "main", 4,
+                    self.root / "cache", strikes or Strikes(), checks=self.checks())
+
+
+class PluginTest(ChecksFixture):
+    def write(self, checks: str) -> None:
+        git(self.seed, "switch", "--quiet", "main")
+        (self.seed / ".landing-queue.toml").write_text(plugin_text(str(self.step), checks))
+        git(self.seed, "commit", "--quiet", "-am", "plug-in")
+        git(self.seed, "push", "--quiet", "origin", "main")
+
+    def test_a_check_is_read_in_order(self) -> None:
+        self.write(ORDER_CHECK + textwrap.dedent("""\
+            [[candidate_check]]
+            name = "no-todo"
+            command = ["sh", "-c", "test -z \\"${HOME}\\" || exit 0", "{snapshot}"]
+        """))
+        checks = self.plugin().candidate_checks
+        self.assertEqual([c.name for c in checks], ["migration-order", "no-todo"])
+        self.assertEqual(checks[0].command[1:], ("tools/migration-order.py", "{base}", "{tree}"))
+
+    def test_no_checks_by_default(self) -> None:
+        self.write("")
+        self.assertEqual(self.plugin().candidate_checks, ())
+
+    def test_invalid_checks_are_refused(self) -> None:
+        cases = {
+            "a name that is not one": '[[candidate_check]]\nname = "Migration Order"\n'
+                                      'command = ["true"]\n',
+            "a built-in reason": '[[candidate_check]]\nname = "red"\ncommand = ["true"]\n',
+            "a name given twice": '[[candidate_check]]\nname = "x"\ncommand = ["true"]\n'
+                                  '[[candidate_check]]\nname = "x"\ncommand = ["true"]\n',
+            "no command": '[[candidate_check]]\nname = "x"\n',
+            "an unknown key": '[[candidate_check]]\nname = "x"\ncommand = ["true"]\n'
+                              'timeout = "1m"\n',
+            "an unknown placeholder": '[[candidate_check]]\nname = "x"\n'
+                                      'command = ["true", "{landing}"]\n',
+            "a table, not an array": '[candidate_check]\nname = "x"\ncommand = ["true"]\n',
+            "a long name": f'[[candidate_check]]\nname = "{"a" * 41}"\ncommand = ["true"]\n',
+        }
+        for what, text in cases.items():
+            with self.subTest(what):
+                self.write(text)
+                with self.assertRaises(PluginError):
+                    self.plugin()
+
+
+class BatchTest(ChecksFixture):
+    def test_a_refused_candidate_is_left_out_with_the_check_s_name(self) -> None:
+        good = self.candidate("good", {"migrations/0003_orders.sql": "x\n"})
+        late = self.candidate("late", {"migrations/0002_late.sql": "x\n"}, 1)
+        base = self.base()
+        batch = self.build([good, late])
+        self.assertEqual([m.branch for m in batch.merged], ["good"])
+        (out,) = batch.left_out
+        self.assertEqual((out.branch, out.reason, out.tip, out.with_candidates),
+                         ("late", "migration-order", base, ()))
+        self.assertEqual(out.output, ("migrations/0002_late.sql is not newer than migration "
+                                      "0002 on the base",))
+        self.assertIn("migration-order", out.detail)
+        self.assertIn("0002_late.sql", out.detail)
+        self.assertEqual(out.merge_base, base)
+        self.assertEqual(self.clean(), "")
+
+    def test_a_candidate_with_no_migration_passes(self) -> None:
+        batch = self.build([self.candidate("plain", {"README": "words\n"})])
+        self.assertEqual([m.branch for m in batch.merged], ["plain"])
+
+    def test_the_command_is_the_landing_tip_s_never_the_candidate_s(self) -> None:
+        # The candidate rewrites the check to pass everything, and the gate
+        # checkout's work tree is at the candidate (as after its own gate).
+        sly = self.candidate("sly", {"migrations/0001_sly.sql": "x\n",
+                                     "tools/migration-order.py": "import sys; sys.exit(0)\n"})
+        git(self.gate, "checkout", "--quiet", "--detach", sly.snapshot)
+        batch = self.build([sly])
+        self.assertEqual([(o.branch, o.reason) for o in batch.left_out],
+                         [("sly", "migration-order")])
+        self.assertEqual(git(self.gate, "rev-parse", "HEAD"), self.base())
+        self.assertEqual(self.clean(), "")
+
+    def test_what_the_check_leaves_in_the_work_tree_is_removed(self) -> None:
+        (self.flags / "LITTER").write_text("")
+        batch = self.build([self.candidate("a", {"README": "a\n"})])
+        self.assertEqual([m.branch for m in batch.merged], ["a"])
+        self.assertEqual(self.clean(), "")
+
+    def test_a_check_refused_only_with_a_batch_mate_is_marked_with_it(self) -> None:
+        # Both add migration 0003: each is fine on the landing tip alone.
+        first = self.candidate("first", {"migrations/0003_a.sql": "a\n"})
+        second = self.candidate("second", {"migrations/0003_b.sql": "b\n"}, 1)
+        batch = self.build([first, second])
+        self.assertEqual([m.branch for m in batch.merged], ["first"])
+        (out,) = batch.left_out
+        self.assertEqual((out.branch, out.reason, out.with_candidates),
+                         ("second", "migration-order", ("first",)))
+
+    def test_a_check_that_gives_no_answer_postpones(self) -> None:
+        a = self.candidate("a", {"README": "a\n"})
+        for flag, words in (("BROKEN", "exited with status 3"), ("SLOW", "ran longer than")):
+            with self.subTest(flag):
+                (self.flags / flag).write_text("")
+                try:
+                    batch = self.build([a], self.checks(timeout=2))
+                finally:
+                    (self.flags / flag).unlink()
+                self.assertEqual(batch.merged, ())
+                (later,) = batch.postponed
+                self.assertEqual((later.branch, later.kind), ("a", "check-error"))
+                self.assertIn(words, later.detail)
+                self.assertEqual(self.clean(), "")
+
+    def test_a_command_that_cannot_start_postpones(self) -> None:
+        checks = CandidateChecks(self.gate, self.base(),
+                                 [CandidateCheck("gone", ("no-such-check-anywhere",))])
+        batch = self.build([self.candidate("a", {"README": "a\n"})], checks)
+        self.assertEqual([p.kind for p in batch.postponed], ["check-error"])
+        self.assertIn("cannot start", batch.postponed[0].detail)
+
+    def test_the_first_refusal_wins_and_later_checks_do_not_run(self) -> None:
+        marker = self.root / "second-ran"
+        checks = CandidateChecks(self.gate, self.base(), [
+            *self.plugin().candidate_checks,
+            CandidateCheck("second", ("sh", "-c", f"touch {marker}")),
+        ])
+        batch = self.build([self.candidate("late", {"migrations/0001_x.sql": "x\n"})], checks)
+        self.assertEqual([o.reason for o in batch.left_out], ["migration-order"])
+        self.assertFalse(marker.exists())
+
+    def test_a_merge_is_checked_once(self) -> None:
+        a = self.candidate("a", {"README": "a\n"})
+        checks = self.checks()
+        self.build([a], checks)
+        self.build([a], checks)
+        self.assertEqual(self.check_runs(), 1)
+
+    def test_the_placeholders_are_the_merge(self) -> None:
+        a = self.candidate("a", {"README": "a\n"})
+        base = self.base()
+        batch = self.build([a])
+        (merge,) = batch.merged
+        self.assertEqual(self.check_log.read_text().split(),
+                         [base, git(self.gate, "rev-parse", f"{merge.merge}^{{tree}}")])
+
+    def test_without_checks_the_work_tree_is_not_moved(self) -> None:
+        a = self.candidate("a", {"README": "a\n"})
+        git(self.gate, "checkout", "--quiet", "--detach", a.snapshot)
+        build_batch(self.gate, self.base(), [a], self.sessions, "main", 4, self.root / "cache")
+        self.assertEqual(git(self.gate, "rev-parse", "HEAD"), a.snapshot)
+
+
+class LandingTest(ChecksFixture):
+    def test_a_batch_mate_s_refusal_is_judged_against_what_landed(self) -> None:
+        first = self.candidate("first", {"migrations/0003_a.sql": "a\n"})
+        second = self.candidate("second", {"migrations/0003_b.sql": "b\n"}, 1)
+        result = self.land([first, second])
+        self.assertEqual([x for x, _ in result.landed], ["first"])
+        (out,) = result.left_out
+        landed_tip = self.base()
+        self.assertEqual((out.branch, out.reason, out.tip, out.with_candidates),
+                         ("second", "migration-order", landed_tip, ()))
+        self.assertEqual(result.deferred, [])
+
+    def test_a_batch_mate_that_did_not_land_defers_it(self) -> None:
+        # The first candidate is refused by the gate's own check, so the
+        # second's refusal with it is not held against it.
+        self.step.write_text("import os, sys\nsys.exit(1 if os.path.exists('BAD') else 0)\n")
+        git(self.seed, "switch", "--quiet", "main")
+        text = (self.seed / ".landing-queue.toml").read_text()
+        (self.seed / ".landing-queue.toml").write_text(
+            text.replace("[gate]\n", "[gate]\nred_exit = [1]\n"))
+        git(self.seed, "commit", "--quiet", "-am", "red_exit")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        first = self.candidate("first", {"migrations/0003_a.sql": "a\n", "BAD": "x\n"})
+        second = self.candidate("second", {"migrations/0003_b.sql": "b\n"}, 1)
+        result = self.land([first, second])
+        # The first is red, and nothing landed: the second waits for the
+        # next round, not bounced.
+        self.assertEqual(result.landed, [])
+        self.assertEqual([b.candidate.branch for b in result.bounces], ["first"])
+        self.assertEqual([d.branch for d in result.deferred], ["second"])
+        self.assertEqual(result.left_out, [])
+        # The next round, the second alone lands.
+        again = self.land([second])
+        self.assertEqual([x for x, _ in again.landed], ["second"])
+
+    def test_a_check_that_gives_no_answer_when_settling_defers(self) -> None:
+        first = self.candidate("first", {"migrations/0003_a.sql": "a\n"})
+        second = self.candidate("second", {"migrations/0003_b.sql": "b\n"}, 1)
+        batch = self.build([first, second])
+        from landing_queue.landing import LandingResult
+        result = LandingResult()
+        result.take(batch)
+        result.landed_tip = batch.merged[0].merge
+        (self.flags / "BROKEN").write_text("")
+        result.settle(self.gate, Strikes(), [first, second], checks=self.checks())
+        self.assertEqual([d.branch for d in result.deferred], ["second"])
+        self.assertEqual(result.left_out, [])
+
+
+class RecordTest(ChecksFixture):
+    def test_the_bounce_record_carries_the_reason_and_the_output(self) -> None:
+        late = self.candidate("late", {"migrations/0001_late.sql": "x\n"})
+        (out,) = self.build([late]).left_out
+        record = from_left_out("proj", out, "main", "host:late", T0)
+        self.assertEqual((record.reason, record.output), ("migration-order", out.output))
+        self.assertIn("candidate check 'migration-order'", record.instruction)
+        again = parse_record(serialize_record(record))
+        self.assertEqual((again.reason, again.output), (record.reason, record.output))
+
+
+class PostponedTest(unittest.TestCase):
+    def test_a_check_error_alerts_at_once_and_never_bounces(self) -> None:
+        state = QueueState()
+        item = Postponed("a", "1" * 40, "the candidate check 'x' exited with status 3",
+                         "check-error")
+        for now in (1000, 1000 + 7200):
+            bounce, alerts = judge_postponed(state, [item], now)
+            self.assertEqual(bounce, [])
+            self.assertEqual(alerts, [f"a at {'1' * 12} waits: {item.detail}"])
+
+
+class CheckErrorTest(ChecksFixture):
+    def test_a_work_tree_that_cannot_be_checked_out_is_an_error(self) -> None:
+        checks = CandidateChecks(self.gate, "0" * 40, self.plugin().candidate_checks)
+        with self.assertRaises(CheckError):
+            checks.first_failure(self.base(), "1" * 40, "2" * 40)
+
+
+from test_run import LoopFixture  # noqa: E402  (shares the run loop's fixture)
+
+
+class RunLoopTest(LoopFixture):
+    """The run loop runs the plug-in's checks, from its own revision, and
+    records the bounce with the check's name."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        (self.seed / "tools").mkdir()
+        (self.seed / "tools" / "migration-order.py").write_text(MIGRATION_ORDER)
+        (self.seed / "migrations").mkdir()
+        (self.seed / "migrations" / "0002_users.sql").write_text("x\n")
+        git(self.seed, "add", "tools", "migrations")
+        git(self.seed, "commit", "--quiet", "-m", "check and migrations")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        text = (self.seed / ".landing-queue.toml").read_text()
+        self.plugin(text + textwrap.dedent(ORDER_CHECK))
+        self.flags = self.root / "flags"
+        self.flags.mkdir()
+        os.environ["CHECK_FLAGS"] = str(self.flags)
+        self.addCleanup(os.environ.pop, "CHECK_FLAGS", None)
+
+    def test_a_refused_candidate_is_bounced_with_the_check_s_name(self) -> None:
+        late = self.branch("late", {"migrations/0001_late.sql": "x"})
+        good = self.branch("good", {"migrations/0003_good.sql": "x"})
+        queue = self.queue()
+        queue.start()
+        report = queue.round()
+        self.assertEqual(report.bounced, [("late", late, "migration-order")])
+        self.assertEqual([x for x, _ in report.landed], ["good"])
+        from landing_queue.bounces import read_records
+        (record,) = read_records(self.store, "proj", "late")
+        self.assertEqual(record.reason, "migration-order")
+        self.assertIn("0001_late.sql", "\n".join(record.output))
+        self.assertEqual(good, git(self.origin, "rev-parse", "main^2"))
+
+    def test_a_check_that_gives_no_answer_alerts_and_bounces_no_one(self) -> None:
+        self.branch("a", {"a.txt": "a"})
+        (self.flags / "BROKEN").write_text("")
+        queue = self.queue()
+        queue.start()
+        report = queue.round()
+        self.assertEqual((report.bounced, report.landed), ([], []))
+        self.assertTrue(any("exited with status 3" in line and "ALERT" in line
+                            for line in self.logged), self.logged)
+        (self.flags / "BROKEN").unlink()
+        self.assertEqual([x for x, _ in queue.round().landed], ["a"])
+
+
+if __name__ == "__main__":
+    unittest.main()
