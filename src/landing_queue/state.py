@@ -25,8 +25,9 @@ every round and at each gate, so a restart resumes where the queue was
     (policy "Never Stuck": a batch stays in flight until its landing is
     recorded). Each round, and each restart, first settles them: a tip on
     the landing branch's first-parent history is recorded as landed; any
-    other is abandoned, and its candidates are collected again. The queue
-    never pushes outside a gate, so nothing half-checked can land.
+    other is abandoned, and its candidates are collected again. ``tries``
+    counts the settles whose record failed. The queue never pushes outside
+    a gate, so nothing half-checked can land.
 ``last_landing_at``, ``restarts``, ``alerts``, ``counters``
     For the alerts and metrics: the last landing, the restarts of the last
     hour, each raised alert with when it was raised, and the counters the
@@ -113,7 +114,8 @@ def from_json(data: Any) -> QueueState:
                              for a, b, v in data.get("postponed_since", [])},
             strikes=Strikes.from_json(data.get("strikes", {})),
             unserved={(str(a), str(b)) for a, b in data.get("unserved", [])},
-            in_flight=[{"tip": item["tip"], "base": item["base"]} for item in in_flight],
+            in_flight=[{key: str(value) for key, value in item.items()
+                        if key in ("tip", "base", "tries")} for item in in_flight],
             last_landing_at=(int(data["last_landing_at"])
                              if data.get("last_landing_at") is not None else None),
             restarts=[int(t) for t in data.get("restarts", [])],

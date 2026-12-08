@@ -210,7 +210,8 @@ def from_gate(
     diagnostics: Sequence[str] = (), merge_base: str | None = None,
     gate_host: str | None = None,
 ) -> BounceRecord:
-    """The record for a snapshot its gate bounced (``red``, ``gate-timeout``).
+    """The record for a snapshot its gate bounced (``red``, ``gate-timeout``,
+    or ``no-verdict`` after two gates gave no verdict).
 
     ``diagnostics`` are the plug-in's patterns: each log line one of them
     matches is evidence. The log is read where the gate wrote it (its
@@ -230,8 +231,6 @@ def from_gate(
         log=outcome.log, gate_host=gate_host,
         instruction=instruction(bounce.reason, landing_branch),
     ))
-
-
 
 
 def from_postponed(

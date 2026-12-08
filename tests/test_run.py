@@ -19,19 +19,22 @@ import sys
 import textwrap
 import time
 import unittest
+from unittest import mock
 from datetime import datetime, timezone
 from pathlib import Path
 
 from gitfixture import Scratch, git, pin_git_environment
 
+from landing_queue import report as report_module
+from landing_queue import run as run_module
 from landing_queue.bounces import read_records
-from landing_queue.lease import acquire
+from landing_queue.lease import LeaseLost, acquire
 from landing_queue.processes import ProcessIdentity
 from landing_queue.registry import close, entry, register
 from landing_queue.run import ConfigError, InstanceConfig, Queue, sd_notify
 from landing_queue.state import QueueState, StateError, load_state, save_state
 from landing_queue.statusrec import format_status, read_status
-from landing_queue.store import RecordStore
+from landing_queue.store import RecordStore, StoreError
 from landing_queue.unitcheck import UnitDrift, check_unit
 
 T0 = 1_800_000_000  # a fixed moment, for values that need no real clock
@@ -473,10 +476,6 @@ class NotifyTest(unittest.TestCase):
         self.assertFalse(sd_notify("READY=1", {}))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class NeverStuckTest(LoopFixture):
     """The separate review's findings, one test each. Where a test stands
     in for a failure no real input causes on demand (a kill between a
@@ -655,10 +654,24 @@ class NeverStuckTest(LoopFixture):
         self.assertFalse(any(key.startswith("round:") for key in queue.state.alerts))
 
     def test_an_undelivered_alert_is_tried_again(self) -> None:
-        queue = self.queue(LANDING_ALERT_TO="-not-an-address")
+        from dataclasses import replace
+        from landing_queue.notices import NotifySettings
+        queue = self.queue()
         queue.start()
+        working = queue.plugin
+        queue.plugin = replace(working, notify=NotifySettings(("false",), 5))
         queue._alert("x", "something")
-        self.assertNotIn("x", queue.state.alerts)
+        self.assertNotIn("x", queue.state.alerts, "not delivered: not raised")
+        queue.plugin = working
+        queue._alert("x", "something")
+        self.assertIn("x", queue.state.alerts)
+
+    def test_an_alert_before_any_plugin_is_read_waits_for_one(self) -> None:
+        queue = self.queue()
+        queue.start()
+        queue.plugin = queue._read_plugin = None
+        queue._alert("y", "early")
+        self.assertNotIn("y", queue.state.alerts)
 
     def test_a_metrics_file_that_cannot_be_written_alerts_and_does_not_stop(self) -> None:
         blocker = self.root / "blocker"
@@ -816,3 +829,292 @@ class StatusWritesTest(LoopFixture):
             self.clock.now += 700
             queue.round()
             self.assertGreater(len(writes), first, "refreshed after ten minutes")
+
+
+class LandQueue3ReproTest(LoopFixture):
+    """land-queue3's repros of its review of B8 at 7a43d4f, each failing
+    there. Stand-ins as in NeverStuckTest: one function replaced for the
+    calls a real outage would fail."""
+
+    def landed_notices(self, to: str) -> list[str]:
+        return [d[1] for d in self.deliveries() if d[0] == to and " landed on " in d[1]]
+
+    def in_flight_after_a_kill(self) -> str:
+        """Land ``a`` and kill the queue between the push and the record."""
+        a = self.branch("a")
+        queue = self.queue()
+        queue.start()
+        with mock.patch.object(run_module, "report_round", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                queue.round()
+        queue.stop()
+        saved = load_state(Path(self.env["LANDING_STATE_DIR"]) / "state.json")
+        self.assertEqual([b["tip"] for b in saved.in_flight], [self.origin_main()])
+        return a
+
+    def test_A_a_settle_that_fails_once_does_not_lose_the_landing(self) -> None:
+        # The store (or the forge) fails for the settle at start and the
+        # settle at the round's start, and is back for the round itself.
+        a = self.in_flight_after_a_kill()
+        real = run_module.registry_entries
+        calls = []
+
+        def flaky(*args, **kwargs):
+            calls.append(1)
+            if len(calls) <= 2:
+                raise StoreError("the store is down")
+            return real(*args, **kwargs)
+
+        again = self.queue()
+        with mock.patch.object(run_module, "registry_entries", flaky):
+            again.start()
+            again.round()
+        again.round()
+        again.round()
+        self.assertEqual(entry(self.store, "proj", "a").last_landed, (a, self.origin_main()),
+                         f"in_flight={again.state.in_flight} log={self.logged[-6:]}")
+        self.assertEqual(len(self.landed_notices("host:a")), 1)
+
+    def test_B_one_failed_record_does_not_announce_the_others_again(self) -> None:
+        self.branch("a")
+        self.branch("b")
+        queue = self.queue()
+        queue.start()
+        real = report_module.record_landing
+        failed_once = []
+
+        def flaky(store, repo, branch, *rest, **kwargs):
+            if branch == "b" and not failed_once:
+                failed_once.append(1)
+                raise StoreError("the store is down")
+            return real(store, repo, branch, *rest, **kwargs)
+
+        with mock.patch.object(report_module, "record_landing", flaky):
+            queue.round()
+            queue.round()
+        self.assertTrue(failed_once)
+        self.assertEqual(len(self.landed_notices("host:a")), 1, self.deliveries())
+
+    def test_C_a_record_that_always_fails_does_not_renotify_every_round(self) -> None:
+        self.branch("a")
+        self.branch("b")
+        queue = self.queue()
+        queue.start()
+        real = report_module.record_landing
+
+        def broken_b(store, repo, branch, *rest, **kwargs):
+            if branch == "b":
+                raise report_module.RegistryError("proj b is not registered")
+            return real(store, repo, branch, *rest, **kwargs)
+
+        with mock.patch.object(report_module, "record_landing", broken_b):
+            for _ in range(4):
+                queue.round()
+        self.assertLessEqual(len(self.landed_notices("host:a")), 1,
+                             f"{len(self.landed_notices('host:a'))} landed notices to a; "
+                             f"in_flight={queue.state.in_flight}")
+
+    def test_D_a_lost_lease_is_not_renewed_on_every_poll_of_a_gate(self) -> None:
+        self.plugin(f"""\
+            landing_branch = "main"
+            [gate]
+            step = {json.dumps([sys.executable, "-c", "import time; time.sleep(3)"])}
+            red_exit = [2]
+        """)
+        self.branch("a")
+        queue = self.queue()
+        queue.start()
+        # The queue's clock runs 1000 times faster than real time, so a
+        # renewal falls due during the 3 s gate (renew_every is 600 s).
+        start, base = time.monotonic(), self.clock.now
+        queue._clock = lambda: base + (time.monotonic() - start) * 1000
+        attempts = []
+
+        def lost(*args, **kwargs):
+            attempts.append(1)
+            raise LeaseLost("gate@test no longer holds the proj lease")
+
+        queue._renewed_at = base  # just renewed
+        with mock.patch.object(run_module, "renew", lost):
+            queue.round()
+        self.assertLessEqual(len(attempts), 3, f"{len(attempts)} renewals in one 3 s gate")
+
+
+class LandQueue3ProbeTest(LoopFixture):
+    """Tests for the probes land-queue3's review found uncaught."""
+
+    def test_a_settle_whose_record_fails_twice_keeps_the_batch(self) -> None:
+        a = self.branch("a")
+        queue = self.queue()
+        queue.start()
+        real = report_module.record_landing
+        failures = []
+
+        def flaky(*args, **kwargs):
+            if len(failures) < 2:
+                failures.append(1)
+                raise StoreError("the store is down")
+            return real(*args, **kwargs)
+
+        with mock.patch.object(report_module, "record_landing", flaky):
+            queue.round()
+            queue.round()
+            self.assertEqual(len(queue.state.in_flight), 1, "still in flight after two failures")
+            queue.round()
+        self.assertEqual(entry(self.store, "proj", "a").last_landed, (a, self.origin_main()))
+        self.assertEqual(queue.state.in_flight, [])
+
+    def test_a_record_failing_for_good_is_dropped_with_one_alert(self) -> None:
+        self.branch("a")
+        queue = self.queue()
+        queue.start()
+
+        def broken(*args, **kwargs):
+            raise StoreError("the store refuses this entry")
+
+        with mock.patch.object(report_module, "record_landing", broken):
+            for _ in range(7):
+                queue.round()
+        self.assertEqual(queue.state.in_flight, [])
+        dropped = [d[1] for d in self.deliveries()
+                   if d[0] == "owner:queue" and "could not be recorded in" in d[1]]
+        self.assertEqual(len(dropped), 1)
+
+    def test_an_invalid_plugin_keeps_the_last_valid_one(self) -> None:
+        a = self.branch("a")
+        queue = self.queue()
+        queue.start()
+        queue.round()  # reads the valid plug-in, and lands a
+        git(self.seed, "pull", "--quiet", "--ff-only", "origin", "main")
+        self.scratch.commit_on_origin("proj", ".landing-queue.toml", "not = [valid\n")
+        b = self.branch("b")
+        report = queue.round()
+        self.assertIn("plugin", queue.state.alerts)
+        self.assertEqual(report.landed, [("b", b)])
+        self.assertTrue(a)
+
+    def test_a_lease_without_renewed_at_reads_its_heartbeat_from_the_expiry(self) -> None:
+        other = ProcessIdentity(host="other", machine="f" * 32, pidns="4026531836", pid=1, start=1)
+        acquire(self.store, "proj", "gate@primary", other, int(self.clock()), 1800)
+        self.store.update_ref_file(
+            "refs/landing/proj/lease", "lease.toml",
+            lambda old, message: b"\n".join(line for line in old.split(b"\n")
+                                            if not line.startswith(b"renewed_at")),
+            "an older lease file")
+        self.clock.now += 16 * 60
+        standby = self.queue(LANDING_INSTANCE="gate@standby", LANDING_ROLE="standby",
+                             LANDING_STATE_DIR=str(self.root / "state-standby"))
+        standby.start()
+        self.assertIn("primary-stale", standby.state.alerts)
+
+    def test_a_stale_waiting_note_does_not_take_the_lease_back(self) -> None:
+        other = ProcessIdentity(host="other", machine="f" * 32, pidns="4026531836", pid=1, start=1)
+        acquire(self.store, "proj", "gate@old", other, int(self.clock()), 1800)
+        self.store.update_ref_file("refs/landing/proj/waiting", "waiting.toml",
+                                   lambda old, message: f'instance = "gate@primary"\nat = '
+                                   f'{int(self.clock())}\n'.encode(), "an old note")
+        self.clock.now += 1900
+        standby = self.queue(LANDING_INSTANCE="gate@standby", LANDING_ROLE="standby",
+                             LANDING_STATE_DIR=str(self.root / "state-standby"))
+        standby.start()
+        self.assertIsNotNone(standby.lease)
+        self.clock.now += 60
+        self.assertTrue(standby.round().leased, "a dead primary's old note is ignored")
+
+    def test_a_snapshot_the_base_already_held_is_not_counted_as_carried(self) -> None:
+        # old reached main outside the queue (a direct push), so its entry
+        # holds no landing; a's batch, built on that base, must not record
+        # old as landed by a's merge.
+        old = self.branch("old")
+        git(self.seed, "push", "--quiet", "origin", f"{old}:refs/heads/main")
+        git(self.seed, "fetch", "--quiet", "origin")
+        a = self.branch("a")
+        git(self.gate, "fetch", "--quiet", "origin")
+        base = git(self.gate, "rev-parse", "origin/main")
+        message = f"Merge branch 'a' into main\n\nSnapshot: {a}\n"
+        tip = git(self.gate, "commit-tree", "-p", base, "-p", a, "-m", message,
+                  git(self.gate, "rev-parse", f"{a}^{{tree}}"))
+        git(self.gate, "push", "--quiet", "origin", f"{tip}:refs/heads/main")
+        queue = self.queue()
+        queue.start()
+        now = datetime.fromtimestamp(self.clock(), timezone.utc)
+        queue.state.in_flight = [{"tip": tip, "base": base}]
+        queue.state.arrivals = {("a", a): now, ("old", old): now}
+        queue._settle_in_flight(int(self.clock()))
+        self.assertIsNone(entry(self.store, "proj", "old").last_landed)
+        self.assertEqual(entry(self.store, "proj", "a").last_landed, (a, tip))
+
+    def test_holds_a_killed_run_left_are_released_by_the_first_runner(self) -> None:
+        base = git(self.gate, "rev-parse", "origin/main")
+        stale = f"refs/landing/hold/gate-test/{int(self.clock()) - 100}-{int(self.clock()) + 100}"
+        git(self.gate, "push", "--quiet", "origin", f"{base}:{stale}")
+        self.branch("a")
+        queue = self.queue()
+        queue.start()
+        queue.round()
+        self.assertNotIn(stale, git(self.origin, "for-each-ref", "refs/landing/hold/"))
+
+    def test_private_store_refs_a_killed_run_left_are_pruned(self) -> None:
+        stale = (f"refs/landing-queue/store/unknown-unknown-1-1-{int(time.time()) - 3 * 86400}"
+                 f"-{'0' * 32}")
+        git(self.records, "update-ref", stale, git(self.records, "rev-parse", "HEAD"))
+        queue = self.queue()
+        queue.start()
+        self.assertEqual(git(self.records, "for-each-ref", stale), "")
+
+    def test_a_restart_keeps_the_status_record_s_recent_landings(self) -> None:
+        self.branch("a")
+        first = self.queue()
+        first.start()
+        first.round()
+        first.stop()
+        self.branch("b", {"BAD": "x"})
+        second = self.queue()
+        second.start()
+        second.round()
+        record = read_status(self.store, "proj")
+        self.assertEqual([item["branch"] for item in record["landed"]], ["a"])
+        self.assertEqual([item["branch"] for item in record["bounces"]], ["b"])
+
+    def test_a_takeover_records_the_batches_the_last_holder_had_in_flight(self) -> None:
+        # The primary pushed a's batch and died before recording it; the
+        # standby takes over and records it from the status record.
+        a = self.branch("a")
+        primary = self.queue(LANDING_INSTANCE="gate@primary",
+                             LANDING_STATE_DIR=str(self.root / "state-primary"))
+        primary.start()
+        with mock.patch.object(run_module, "report_round", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                primary.round()
+        tip = self.origin_main()
+        self.assertIn(tip, [b["tip"] for b in read_status(self.store, "proj")["in_flight"]])
+        self.clock.now += 1900  # its lease expires
+        standby = self.queue(LANDING_INSTANCE="gate@standby", LANDING_ROLE="standby",
+                             LANDING_STATE_DIR=str(self.root / "state-standby"))
+        standby.start()
+        self.assertEqual(entry(self.store, "proj", "a").last_landed, (a, tip))
+
+
+class AbstractSocketTest(unittest.TestCase):
+    def test_sd_notify_reaches_an_abstract_socket(self) -> None:
+        name = f"landing-queue-test-{os.getpid()}-{time.monotonic_ns()}"
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        server.bind("\0" + name)
+        self.addCleanup(server.close)
+        self.assertTrue(sd_notify("READY=1", {"NOTIFY_SOCKET": "@" + name}))
+        self.assertEqual(server.recv(100), b"READY=1")
+
+
+class UnitWhitespaceTest(unittest.TestCase):
+    def test_trailing_spaces_and_line_endings_are_not_differences(self) -> None:
+        import tempfile
+        template = Path(__file__).resolve().parent.parent / "deploy" / "landing-queue@.service"
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+            installed = Path(tmp) / "unit"
+            installed.write_text("\r\n".join(line + "  " for line in
+                                              template.read_text().split("\n")))
+            check_unit(installed, template)
+
+
+if __name__ == "__main__":
+    unittest.main()

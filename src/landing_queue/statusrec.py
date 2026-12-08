@@ -12,8 +12,8 @@ The record holds:
 ``instance``, ``host``, ``written_at``
     Who wrote it, where, and when.
 ``phase``, ``phase_since``
-    ``collecting``, ``gating``, ``reporting``, ``idle`` or ``standby``, and
-    since when.
+    ``collecting``, ``gating``, ``reporting`` or ``idle``, and since when.
+    Only the lease holder writes the record.
 ``gate``
     The gate in progress, or ``null``: its tip, its base, the branches of
     its candidates, and when it started.
@@ -24,6 +24,9 @@ The record holds:
     The last landings: branch, snapshot, the landing merge, when.
 ``bounces``
     The last bounces: branch, snapshot, reason, when.
+``in_flight``
+    The batches gated and not yet recorded (tip and base), so the next
+    holder of the lease records them after a takeover or a hand-back.
 
 Times are whole Unix seconds.
 """

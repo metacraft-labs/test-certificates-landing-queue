@@ -57,6 +57,7 @@ program checkout runs, the target checkout is gated (:class:`InstanceConfig`).
 from __future__ import annotations
 
 import os
+import re
 import signal
 import socket
 import time
@@ -76,7 +77,7 @@ from landing_queue.lease import (
     MAX_RENEW_INTERVAL, Lease, LeaseError, LeaseHeld, LeaseLost, acquire, release, renew,
 )
 from landing_queue.lease import read as read_lease
-from landing_queue.notices import NotifySettings, send
+from landing_queue.notices import NotifySettings, escape_unsafe, send
 from landing_queue.plugin import Plugin, PluginError, load_plugin
 from landing_queue.processes import local_identity
 from landing_queue.refnames import is_branch_name, is_repo_name
@@ -85,6 +86,7 @@ from landing_queue.report import report_round
 from landing_queue.state import QueueState, StateError, load_state, save_state
 from landing_queue.statusrec import RECENT, StatusError, read_status, write_status
 from landing_queue.store import RecordStore, StoreError
+from landing_queue.tomltext import toml_string
 
 #: How long a snapshot may stay postponed before it is bounced, in seconds.
 POSTPONE_LIMIT = 3600
@@ -104,7 +106,17 @@ MIN_LEASE_TTL = 1200
 #: reader can tell a live queue from a dead one.
 STATUS_REFRESH = 600
 
+#: After a failed renewal during a gate, seconds before the next try.
+RENEW_RETRY = 60
+#: Settles of one batch in flight whose landing record keeps failing,
+#: after which it is dropped with an alert.
+SETTLE_TRIES = 5
+
 ROLES = ("primary", "standby")
+
+# An instance name: it goes into the lease, the hold refs and the waiting
+# note, so it holds no quote, space or control character.
+_INSTANCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9@:._-]*")
 
 
 class ConfigError(Exception):
@@ -205,6 +217,14 @@ class InstanceConfig:
         remote = optional("LANDING_REMOTE") or "origin"
         if remote.startswith("-"):
             raise ConfigError(f"LANDING_REMOTE {remote!r} is not a remote name")
+        instance = required("LANDING_INSTANCE")
+        if not _INSTANCE.fullmatch(instance):
+            raise ConfigError(f"LANDING_INSTANCE {instance!r} must be letters, digits and "
+                              "@ : . _ -, starting with a letter or digit")
+        alert_to = optional("LANDING_ALERT_TO")
+        if alert_to is not None and (alert_to.startswith("-")
+                                     or escape_unsafe(alert_to) != alert_to):
+            raise ConfigError(f"LANDING_ALERT_TO {alert_to!r} is not an address")
         role = optional("LANDING_ROLE") or "primary"
         if role not in ROLES:
             raise ConfigError(f"LANDING_ROLE must be one of {', '.join(ROLES)}, not {role!r}")
@@ -212,14 +232,14 @@ class InstanceConfig:
             repo=repo,
             checkout=Path(os.path.expanduser(required("LANDING_CHECKOUT"))),
             store=Path(os.path.expanduser(required("LANDING_STORE"))),
-            instance=required("LANDING_INSTANCE"),
+            instance=instance,
             state_dir=Path(os.path.expanduser(required("LANDING_STATE_DIR"))),
             role=role,
             landing_branch=optional("LANDING_BRANCH") or "agents",
             remote=remote,
             store_branch=optional("LANDING_STORE_BRANCH"),
             workspace_root=path("LANDING_WORKSPACE_ROOT"),
-            alert_to=optional("LANDING_ALERT_TO"),
+            alert_to=alert_to,
             metrics_file=path("LANDING_METRICS_FILE"),
             interval=number("LANDING_INTERVAL", 60, 1),
             lease_ttl=number("LANDING_LEASE_TTL", 1800, MIN_LEASE_TTL),
@@ -362,6 +382,9 @@ class Queue:
         self.identity = local_identity()
         self.lease: Lease | None = None
         self.plugin: Plugin | None = None
+        self._read_plugin: Plugin | None = None
+        # Where the plug-in in use was read: the gate step reads it there.
+        self._plugin_revision: str | None = None
         self.runner: GateRunner | None = None
         self.keeper: HoldKeeper | None = None
         self.host = socket.gethostname()
@@ -487,10 +510,16 @@ class Queue:
                 self.lease = renew(self.store, self.config.repo, self.lease, int(now),
                                    self.config.lease_ttl)
                 self._renewed_at = now
-            except (LeaseLost, LeaseError, StoreError) as error:
-                # The gate's own compare-and-swap keeps the landing safe; the
-                # next round takes the lease again or stands by.
+            except LeaseLost as error:
+                # Another instance holds it now: stop renewing. The gate's own
+                # compare-and-swap keeps the landing safe; the next round
+                # takes the lease again or stands by.
+                self._log(f"lost the lease: {error}")
+                self.lease = None
+            except (LeaseError, StoreError) as error:
+                # Tried again a minute later, not on every poll of a gate.
                 self._log(f"cannot renew the lease: {error}")
+                self._renewed_at = now - self.config.renew_every + RENEW_RETRY
 
     def _hold_lease(self, now: int) -> bool:
         config = self.config
@@ -563,7 +592,7 @@ class Queue:
         return f"refs/landing/{self.config.repo}/waiting"
 
     def _say_waiting(self, now: int) -> None:
-        data = f'instance = "{self.config.instance}"\nat = {now}\n'.encode("utf-8")
+        data = f"instance = {toml_string(self.config.instance)}\nat = {now}\n".encode("utf-8")
         try:
             self.store.update_ref_file(self._waiting_ref(), "waiting.toml",
                                        lambda old, message: data,
@@ -588,11 +617,26 @@ class Queue:
                 and now - at < 3 * self.config.interval + 60)
 
     def _on_first_lease(self) -> None:
-        """Once this process holds the lease: clear what a killed run left."""
+        """Once this process holds the lease: clear what a killed run left,
+        and take over the batches in flight the previous holder published
+        (another instance, after a takeover or a hand-back)."""
         try:
             self.store.prune_private_refs()
         except StoreError as error:
             self._log(f"cannot prune the store's private refs: {error}")
+        try:
+            record = read_status(self.store, self.config.repo)
+        except (StatusError, StoreError) as error:
+            self._log(f"cannot read the status record: {error}")
+            return
+        known = {(b["tip"], b["base"]) for b in self.state.in_flight}
+        for batch in (record or {}).get("in_flight") or []:
+            if not (isinstance(batch, dict) and isinstance(batch.get("tip"), str)
+                    and isinstance(batch.get("base"), str)):
+                continue
+            if (batch["tip"], batch["base"]) not in known:
+                self.state.in_flight.append({"tip": batch["tip"], "base": batch["base"]})
+                known.add((batch["tip"], batch["base"]))
 
     def _settle_in_flight(self, now: int) -> None:
         """Record the batches gated but not recorded, or abandon them.
@@ -635,12 +679,34 @@ class Queue:
             except gitcmd.GitError as error:
                 self._log(f"cannot read the batch {tip[:12]}: {error}")
                 return
-            self._log(f"the batch {tip[:12]} landed; recording it")
+            # Only what is not recorded yet: a candidate whose entry already
+            # holds this landing was recorded, and told, before.
+            by_branch = {item.branch: item for item in entries}
+            pending = []
+            for branch, snapshot in landed:
+                item = by_branch.get(branch)
+                if item is None:
+                    self._log(f"{branch} at {snapshot[:12]} landed in {tip[:12]}, but is not "
+                              "registered: nothing to record")
+                elif item.last_landed is None or item.last_landed[0] != snapshot:
+                    pending.append((branch, snapshot))
             failed: set[tuple[str, str]] = set()
-            self._report(LandingResult(landed=landed, landed_tip=tip), [], sessions,
-                         landing_tip, entries, now, RoundReport(), judge=False, failed=failed)
+            if pending:
+                self._log(f"the batch {tip[:12]} landed; recording "
+                          f"{', '.join(branch for branch, _ in pending)}")
+                self._report(LandingResult(landed=pending, landed_tip=tip), [], sessions,
+                             landing_tip, entries, now, RoundReport(), judge=False,
+                             failed=failed)
             if not failed:
                 self.state.in_flight.remove(batch)
+            else:
+                batch["tries"] = str(int(batch.get("tries", "0")) + 1)
+                if int(batch["tries"]) >= SETTLE_TRIES:
+                    self._alert(f"unrecorded:{tip}",
+                                f"the landing of {', '.join(b for b, _ in sorted(failed))} in "
+                                f"{tip[:12]} could not be recorded in {SETTLE_TRIES} tries; it "
+                                "is dropped, and its registry entries need the operator")
+                    self.state.in_flight.remove(batch)
             self._save()
 
     def _round(self, report: RoundReport, now: int) -> None:
@@ -678,6 +744,7 @@ class Queue:
         for branch, snapshot in collected.already_landed.items():
             self._handled(by_branch, branch, snapshot)
 
+        before = {id(batch) for batch in self.state.in_flight}
         result = LandingResult()
         if collected.candidates:
             runner = self._runner(plugin)
@@ -693,8 +760,11 @@ class Queue:
         self._report(result, collected.ineligible, sessions, landing_tip, entries, now, report,
                      failed=failed)
         if not failed:
-            # Every landing of the round is recorded: nothing is in flight.
-            self.state.in_flight.clear()
+            # Every landing of this round is recorded: its own batches are no
+            # longer in flight. Batches the settle left (it could not settle
+            # them yet) stay for the next settle.
+            self.state.in_flight[:] = [batch for batch in self.state.in_flight
+                                       if id(batch) in before]
 
     def _report(self, result: LandingResult, ineligible, sessions: Mapping[str, str],
                 landing_tip: str, entries: Sequence[BranchEntry], now: int,
@@ -813,12 +883,14 @@ class Queue:
                         if self.plugin else f"{error}; the queue cannot run without one")
             return self.plugin
         self._clear("plugin")
+        self._read_plugin = plugin
         if plugin.landing_branch != self.config.landing_branch:
             self._alert("plugin-branch", f"the plug-in names {plugin.landing_branch} as the "
                         f"landing branch, but this instance lands {self.config.landing_branch}")
             return None
         self._clear("plugin-branch")
         self.plugin = plugin
+        self._plugin_revision = landing_tip
         return plugin
 
     def _read_plugin_at_start(self) -> None:
@@ -834,6 +906,7 @@ class Queue:
             plugin = load_plugin(config.checkout, revision)
         except PluginError:
             return
+        self._read_plugin = plugin
         if plugin.landing_branch == config.landing_branch:
             self.plugin = plugin
 
@@ -876,6 +949,7 @@ class Queue:
                 config.checkout, config.remote, config.landing_branch, plugin.gate, self.keeper,
                 config.state_dir / "work", self._log, workspace_root=config.workspace_root,
                 tick=self.tick, poll=self._poll)
+        self.runner.plugin_revision = self._plugin_revision
         return self.runner
 
     def _gate(self, runner: GateRunner) -> Callable[[str, str], GateOutcome]:
@@ -902,8 +976,8 @@ class Queue:
                 self.state.count("gate_unleased", runner.unleased_total - before_unleased)
                 self.state.count("gate_steps", runner.steps_total - before_steps)
                 # A batch that landed stays in flight until its landing is
-                # recorded; one that did not land, or a gate that never
-                # finished, is no longer in flight (a restart re-checks).
+                # recorded, and so does one whose gate raised (the settle
+                # checks the landing branch); one that did not land leaves.
                 if outcome is not None and outcome.kind != LANDED and batch in \
                         self.state.in_flight:
                     self.state.in_flight.remove(batch)
@@ -935,12 +1009,18 @@ class Queue:
             return
         line = f"landing-queue {self.config.repo} ({self.config.instance} on {self.host}): {text}"
         self._log("ALERT " + line)
-        notify: NotifySettings | None = self.plugin.notify if self.plugin else None
-        if notify is not None and self.config.alert_to:
-            delivery = send(notify, self.config.alert_to, line)
-            if delivery.delivered_to is None:
-                self._log(f"the alert could not be delivered: {'; '.join(delivery.errors)}")
-                return  # tried again next round
+        if self.config.alert_to:
+            # The plug-in in use, or one read but refused (one naming
+            # another landing branch): either can deliver an alert.
+            channel = self.plugin or self._read_plugin
+            if channel is None:
+                return  # no plug-in read yet: sent once one is
+            notify: NotifySettings | None = channel.notify
+            if notify is not None:
+                delivery = send(notify, self.config.alert_to, line)
+                if delivery.delivered_to is None:
+                    self._log(f"the alert could not be delivered: {'; '.join(delivery.errors)}")
+                    return  # tried again next round
         self.state.alerts[key] = int(self._clock())
 
     def _clear(self, key: str) -> None:
@@ -966,7 +1046,11 @@ class Queue:
         self._status.update(instance=self.config.instance, host=self.host, phase=phase)
         self._status.setdefault("gate", None)
         self._status.setdefault("waiting", [])
-        key = (phase == "gating", repr(self._status.get("gate")),
+        # The batches in flight, for the next holder after a takeover.
+        self._status["in_flight"] = [{"tip": b["tip"], "base": b["base"]}
+                                     for b in self.state.in_flight]
+        key = (phase == "gating", repr(self._status.get("in_flight")),
+               repr(self._status.get("gate")),
                repr(self._status.get("waiting")), repr(self._status.get("landed")),
                repr(self._status.get("bounces")))
         if key == self._status_key and now - self._status_written < STATUS_REFRESH:

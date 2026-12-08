@@ -338,6 +338,10 @@ class StepRequest:
             configurations; the runner removes it after the gate, however
             the step ended. ``None``: the step makes one in ``state_dir``
             and removes it itself.
+        plugin_revision: The commit to read the plug-in from: the one the
+            queue last read a valid plug-in at. ``None``: ``base``. An
+            invalid plug-in that landed must not stop every gate after it
+            (the queue keeps the last valid plug-in it ran).
     """
 
     checkout: Path
@@ -352,6 +356,7 @@ class StepRequest:
     allow_file_urls: bool = False
     ack: Path | None = None
     scratch: Path | None = None
+    plugin_revision: str | None = None
 
 
 class StatusWriter:
@@ -428,7 +433,7 @@ def _run_step(
 
     checkout = request.checkout
     try:
-        plugin = load_plugin(checkout, request.base)
+        plugin = load_plugin(checkout, request.plugin_revision or request.base)
     except PluginError as error:
         return finish(GateOutcome(QUEUE_ERROR, "checkout", f"cannot read the plug-in: {error}"))
     settings = plugin.gate
@@ -1461,6 +1466,10 @@ class GateRunner:
         # The checkout's .git config, hooks and exclude rules as the runner
         # found them before its first gate; restored after every gate.
         self._hold: _HoldThread | None = None
+        #: The commit the step reads the plug-in from (see
+        #: StepRequest.plugin_revision); the queue sets it to where it last
+        #: read a valid plug-in. ``None``: the batch's base.
+        self.plugin_revision: str | None = None
         #: Set when a gate left the checkout's .git in a state that could
         #: not be restored: every later gate is refused (a queue error)
         #: until a new runner is made, after the operator's repair.
@@ -1851,6 +1860,8 @@ class GateRunner:
         if self.allow_file_urls:
             argv.append("--allow-file-urls")
         argv += ["--scratch", str(self._scratch)]
+        if self.plugin_revision is not None:
+            argv += ["--plugin-revision", self.plugin_revision]
         return argv
 
     @staticmethod
@@ -1886,9 +1897,10 @@ class Strikes:
     the host or the tree is at fault: a lock that really pins an
     inconsistent sibling looks like a sibling the host failed to move. So
     the first such outcome only alerts and the candidate waits. A second
-    one counts as the tree's fault, and bounces it as ``red``, but only
-    when **another candidate has landed in between**, which shows the host
-    is fine. Two timeouts of one snapshot gated alone bounce it as
+    one counts as the tree's fault, and bounces it, with its own reason
+    ``no-verdict`` (no check failed, so not ``red``), but only when
+    **another candidate has landed in between**, which shows the host is
+    fine. Two timeouts of one snapshot gated alone bounce it as
     ``gate-timeout`` (policy "Never Stuck").
 
     The caller persists :meth:`to_json` across restarts.
