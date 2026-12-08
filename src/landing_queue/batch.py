@@ -542,10 +542,14 @@ def _derived_merge(checkout: Path, tip: str, snapshot: str, merged: _MergeTree,
 
     The merge is git's own, renames included, so a candidate that renamed a
     file elsewhere merges as git merges it. One case is refused: a
-    conflicted derived path that one side renamed there from a path that
-    is not derived (``x.nim`` moved to ``gen/x.nim`` on one side, edited on
+    conflicted derived path that a rename brought there from a path that
+    is not derived (``x.nim`` moved to ``gen/y.nim`` on one side, edited on
     the other). Completing that conflict would replace the edited file
-    with the tip's derived content and drop the edit.
+    with the tip's derived content and drop the edit. The merge itself says
+    which conflicts came from a rename: one whose common-ancestor (stage 1)
+    entry is not the merge base's own entry at that path. Asking it, rather
+    than a separate rename detection with its own limits, sees exactly the
+    renames the merge saw.
 
     Raises:
         gitcmd.GitError: a git step failed.
@@ -555,40 +559,50 @@ def _derived_merge(checkout: Path, tip: str, snapshot: str, merged: _MergeTree,
     base = _merge_base(checkout, tip, snapshot)
     if base is None:
         return None
-    conflicted = set(merged.conflicts)
-    for side in (tip, snapshot):
-        for old, new in _renames(checkout, base, side):
-            if new in conflicted and not derived.covers(old):
-                return None
+    for path, oid in _ancestor_entries(checkout, tip, snapshot).items():
+        if _blob_at(checkout, base, path) != oid:
+            return None  # the ancestor's content was elsewhere: a rename
     tree = _complete_derived(checkout, tip, merged)
     return None if tree is None else _MergeTree(tree)
 
 
-def _renames(checkout: Path, base: str, side: str) -> list[tuple[str, str]]:
-    """The renames from ``base`` to ``side``, as git's merge detects them
-    (``diff-tree -M``), each ``(old path, new path)``.
+def _ancestor_entries(checkout: Path, ours: str, theirs: str) -> dict[str, str]:
+    """The common-ancestor (stage 1) entry of each conflicted path of the
+    merge, as git-merge-tree(1) lists it without ``--name-only``: ``<mode>
+    <object> <stage> TAB <path>``, NUL-terminated, after the tree id and
+    before an empty field.
 
     Raises:
-        gitcmd.GitError: git failed.
+        gitcmd.GitError: merge-tree failed.
     """
-    done = gitcmd.run(checkout, "diff-tree", "-r", "-M", "--name-status", "-z", base, side,
+    done = gitcmd.run(
+        checkout, f"--attr-source={ours}", "merge-tree", "--write-tree", "-z", "--no-messages",
+        "--end-of-options", ours, theirs, timeout=STEP_TIMEOUT,
+    )
+    if done.returncode not in (0, 1):
+        raise gitcmd.GitError(f"git merge-tree failed: {gitcmd.text(done.stderr)}")
+    entries: dict[str, str] = {}
+    for record in done.stdout.split(b"\0")[1:]:
+        if not record:
+            break
+        info, _, name = record.partition(b"\t")
+        fields = info.split()
+        if len(fields) == 3 and fields[2] == b"1":
+            entries[os.fsdecode(name)] = fields[1].decode("ascii")
+    return entries
+
+
+def _blob_at(checkout: Path, commit: str, path: str) -> str | None:
+    """The object at ``path`` in ``commit``'s tree, or ``None``."""
+    done = gitcmd.run(checkout, "ls-tree", "-z", "--full-tree", commit, "--", path,
                       timeout=STEP_TIMEOUT)
     if done.returncode != 0:
-        raise gitcmd.GitError(f"git diff-tree failed: {gitcmd.text(done.stderr)}")
-    fields = done.stdout.split(b"\0")
-    found = []
-    index = 0
-    while index < len(fields) and fields[index]:
-        status = fields[index].decode("ascii", "replace")
-        if status.startswith(("R", "C")):
-            if index + 2 >= len(fields):
-                break
-            if status.startswith("R"):
-                found.append((os.fsdecode(fields[index + 1]), os.fsdecode(fields[index + 2])))
-            index += 3
-        else:
-            index += 2
-    return found
+        raise gitcmd.GitError(f"cannot read {path} at {commit[:12]}")
+    for record in done.stdout.split(b"\0"):
+        info, _, name = record.partition(b"\t")
+        if record and os.fsdecode(name) == path:
+            return info.split()[2].decode("ascii")
+    return None
 
 
 def _complete_derived(checkout: Path, tip: str, merged: _MergeTree) -> str | None:

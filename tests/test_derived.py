@@ -755,5 +755,83 @@ class LandQueue3ProbeTest(LandingTest):
         self.assertIn("not found on PATH", outcome.message)
 
 
+CHURN = 1100
+
+
+class RenameGuardBeyondTheDiffLimitTest(DerivedFixture):
+    """land-queue3's repro for Q2 at d4ec67c: the rename guard sees the
+    renames git's merge sees, also when a side adds and deletes more files
+    than diff.renameLimit (1000; merge.renameLimit is 7000)."""
+
+    def test_a_rename_into_a_derived_directory_among_many_files_is_refused(self) -> None:
+        lines = [f"line {n}\n" for n in range(30)]
+        git(self.seed, "switch", "--quiet", "main")
+        (self.seed / "x.nim").write_text("".join(lines))
+        old = self.seed / "old"
+        old.mkdir()
+        for n in range(CHURN):
+            (old / f"f{n}.txt").write_text(f"old file {n} " + "o" * 40 + f" {n * 7919}\n")
+        git(self.seed, "add", ".")
+        git(self.seed, "commit", "--quiet", "-m", "x and many files")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        start = git(self.seed, "rev-parse", "main")
+        (self.seed / "x.nim").write_text("".join(lines[:15] + ["tip edit\n"] + lines[16:]))
+        git(self.seed, "commit", "--quiet", "-am", "tip edit")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        # The mover moves x.nim to gen/y.nim and edits it, as in
+        # RenameIntoDerivedTest, and also replaces many unrelated files.
+        git(self.seed, "switch", "--quiet", "-C", "mover", start)
+        (self.seed / "gen").mkdir()
+        git(self.seed, "mv", "x.nim", "gen/y.nim")
+        (self.seed / "gen" / "y.nim").write_text("".join(lines[:15] + ["mover edit\n"]
+                                                         + lines[16:]))
+        git(self.seed, "rm", "--quiet", "-r", "old")
+        new = self.seed / "new"
+        new.mkdir()
+        for n in range(CHURN):
+            (new / f"g{n}.dat").write_text(f"{n * 104729:x} unrelated " + "n" * (n % 50) + "\n")
+        git(self.seed, "add", ".")
+        git(self.seed, "commit", "--quiet", "-m", "move and edit, and churn")
+        git(self.seed, "push", "--quiet", "--force", "origin", "mover")
+        git(self.seed, "switch", "--quiet", "main")
+        git(self.gate, "fetch", "--quiet", "origin", "+refs/heads/mover:refs/remotes/origin/mover")
+        self.sessions["mover"] = "host:mover"
+        mover = Candidate("mover", git(self.gate, "rev-parse", "origin/mover"), T0)
+        batch = self.build([mover])
+        detail = ""
+        if batch.merged:
+            tree = git(self.gate, "ls-tree", "-r", "--name-only", batch.tip, "--", "x.nim", "gen")
+            detail = f"merged tip has: {tree!r}"
+        # Control: without the churn the same move is refused (RenameIntoDerivedTest).
+        self.assertEqual([(o.branch, o.reason) for o in batch.left_out], [("mover", "conflict")],
+                         detail)
+
+    def test_a_rename_into_a_derived_directory_on_the_tip_side_is_refused(self) -> None:
+        # The mirror case: the landing tip moved x.nim into gen/, the
+        # candidate edited x.nim; completing would drop the candidate's edit.
+        lines = [f"line {n}\n" for n in range(30)]
+        git(self.seed, "switch", "--quiet", "main")
+        (self.seed / "x.nim").write_text("".join(lines))
+        git(self.seed, "add", "x.nim")
+        git(self.seed, "commit", "--quiet", "-m", "x")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        start = git(self.seed, "rev-parse", "main")
+        (self.seed / "gen").mkdir()
+        git(self.seed, "mv", "x.nim", "gen/y.nim")
+        (self.seed / "gen" / "y.nim").write_text("".join(lines[:15] + ["tip edit\n"] + lines[16:]))
+        git(self.seed, "commit", "--quiet", "-am", "the tip moves x.nim into gen/")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        git(self.seed, "switch", "--quiet", "-C", "editor", start)
+        (self.seed / "x.nim").write_text("".join(lines[:15] + ["candidate edit\n"] + lines[16:]))
+        git(self.seed, "commit", "--quiet", "-am", "edit x.nim")
+        git(self.seed, "push", "--quiet", "--force", "origin", "editor")
+        git(self.seed, "switch", "--quiet", "main")
+        git(self.gate, "fetch", "--quiet", "origin", "+refs/heads/editor:refs/remotes/origin/editor")
+        self.sessions["editor"] = "host:editor"
+        editor = Candidate("editor", git(self.gate, "rev-parse", "origin/editor"), T0)
+        batch = self.build([editor])
+        self.assertEqual([(o.branch, o.reason) for o in batch.left_out], [("editor", "conflict")])
+
+
 if __name__ == "__main__":
     unittest.main()
