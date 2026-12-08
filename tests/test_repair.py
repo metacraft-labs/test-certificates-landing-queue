@@ -16,6 +16,7 @@ import sys
 import textwrap
 import unittest
 from datetime import datetime, timezone
+from pathlib import Path
 
 from gitfixture import Scratch, git, pin_git_environment
 
@@ -283,7 +284,8 @@ class RepairScopeTest(RepairFixture):
     def test_a_repair_takes_no_hold(self) -> None:
         from landing_queue.hold import HoldKeeper, HoldSettings
         plugin = load_plugin(self.gate, self.base())
-        keeper = HoldKeeper(self.gate, "origin", "test", HoldSettings(), lambda line: None)
+        keeper = HoldKeeper(self.gate, "origin", "test", HoldSettings(), lambda line: None,
+                            repository=self.root / "hold.git")
         runner = GateRunner(self.gate, "origin", "main", plugin.gate, keeper, self.root / "work",
                             lambda line: None, poll=0.05)
         runner.repair(self.base(), 0)
@@ -433,6 +435,81 @@ class RefusalCausedByACandidateTest(RepairFixture):
         again = self.land([breaker], strikes, tried)
         self.assertEqual([(b.candidate.branch, b.reason) for b in again.bounces],
                          [("breaker", "no-verdict")])
+
+
+class HoldUsesNoCheckConfigurationTest(RepairFixture):
+    """The hold thread renews and releases while the check runs; it never
+    runs a program the check put in the checkout's configuration
+    (land-queue3's review of Q12, H1)."""
+
+    timeout = 4
+
+    def _logger(self) -> Path:
+        log = self.root / "pack.log"
+        logger = self.root / "pack.py"
+        logger.write_text(textwrap.dedent(f"""\
+            import os, sys
+            open({str(log)!r}, "a").write(sys.argv[1] + "\\n")
+            os.execvp("git", ["git", sys.argv[1], *sys.argv[2:]])
+        """))
+        return logger
+
+    def _check(self, logger: Path, then: str) -> None:
+        (self.root / "check.py").write_text(textwrap.dedent(f"""\
+            import os, signal, subprocess, time
+            for key, verb in (("receivepack", "receive-pack"), ("uploadpack", "upload-pack")):
+                subprocess.run(["git", "config", "remote.origin." + key,
+                                {sys.executable!r} + " " + {str(logger)!r} + " " + verb],
+                               check=True)
+        """) + then)
+
+    def _run(self, settings) -> list[str]:
+        from landing_queue.hold import HoldKeeper
+        self.marker.write_text("built\n")
+        a = self.candidate("a")
+        base = self.base()
+        plugin = load_plugin(self.gate, base)
+        keeper = HoldKeeper(self.gate, "origin", "test", settings, lambda line: None,
+                            repository=self.root / "hold.git")
+        runner = GateRunner(self.gate, "origin", "main", plugin.gate, keeper, self.root / "work",
+                            lambda line: None, poll=0.05)
+        runner.run(a.snapshot, base)
+        self.assertEqual(keeper.holds_total, 1, "the gate took its hold")
+        log = self.root / "pack.log"
+        return log.read_text().splitlines() if log.exists() else []
+
+    def test_releasing_after_a_stopped_step(self) -> None:
+        from landing_queue.hold import HoldSettings
+        self._check(self._logger(), "os.kill(os.getppid(), signal.SIGSTOP)\ntime.sleep(60)\n")
+        self.assertEqual(self._run(HoldSettings()), [])
+
+    def test_renewing_while_the_check_runs(self) -> None:
+        from landing_queue.hold import HoldSettings
+        self._check(self._logger(), "time.sleep(3)\n")
+        self.assertEqual(self._run(HoldSettings(ttl=4, renew=1)), [])
+
+
+class RedPatternBeatsRepairTest(RepairFixture):
+    """A red pattern is the check's verdict on the tree: a refusal it
+    matches is red even when a repair rule matches it too, and no repair
+    runs."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        plugin = (self.seed / ".landing-queue.toml").read_text()
+        (self.seed / ".landing-queue.toml").write_text(plugin.replace(
+            "infra_patterns = ['^(?P<hook>envelope): unsupported']\n",
+            "infra_patterns = ['^(?P<hook>envelope): unsupported']\n"
+            "red_patterns = ['^(?P<hook>envelope): unsupported']\n"))
+        git(self.seed, "commit", "--quiet", "-am", "the refusal is also a red pattern")
+        git(self.seed, "push", "--quiet", "origin", "main")
+
+    def test_a_red_pattern_runs_no_repair(self) -> None:
+        a = self.candidate("a")
+        result = self.land([a])
+        self.assertEqual(result.repairs, [])
+        self.assertEqual(self.repairs_run(), [])
+        self.assertEqual([(b.candidate.branch, b.reason) for b in result.bounces], [("a", "red")])
 
 
 class ForgedRefusalTest(RepairFixture):

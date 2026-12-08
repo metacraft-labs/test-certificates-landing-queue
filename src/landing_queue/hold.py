@@ -44,6 +44,17 @@ The queue's side (:class:`HoldKeeper`)
   name would be gating under the same name.
 * **The operator's override** is deleting the ref. A renewal that finds
   its hold gone does not recreate it: the queue gates on without a hold.
+* **Its own repository.** The keeper takes, renews and releases holds
+  while candidate code runs in the gate checkout, and that code can write
+  the checkout's ``.git/config``. git runs programs that configuration
+  names (``remote.<name>.receivepack``, ``core.sshCommand``, a URL
+  rewritten to ``ext::``), so a push from the checkout would run them in
+  the queue process, outside the gate's wrap. The keeper therefore works
+  in a bare repository of its own (:func:`prepare_hold_repository`): its
+  configuration is the operator's remote settings, copied from the
+  checkout once, when the keeper is made between gates, and it reads the
+  checkout's objects through ``objects/info/alternates`` (objects carry no
+  configuration).
 
 The hook's side (:func:`check_holds`)
 -------------------------------------
@@ -67,6 +78,7 @@ from __future__ import annotations
 
 import math
 import re
+import shutil
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -244,6 +256,87 @@ def list_holds(checkout: Path, remote: str, timeout: float = LS_REMOTE_TIMEOUT) 
     return sorted(hold for hold in holds if hold is not None)
 
 
+# --- The keeper's own repository ---------------------------------------------
+
+#: The checkout configuration a hold push needs, copied into the keeper's
+#: repository: how the remote is reached and authenticated. Keys as
+#: ``git config --list`` prints them (section and variable lower case).
+#: ``remote.<name>.`` is added for the keeper's remote.
+_COPIED_PREFIXES = ("url.", "credential.", "http.", "protocol.")
+_COPIED_KEYS = ("core.sshcommand",)
+
+
+def _is_local_path(value: str) -> bool:
+    """Whether a remote URL is a local path rather than a URL or an
+    scp-like ``host:path`` (git-push(1), GIT URLS)."""
+    if "://" in value:
+        return False
+    colon, slash = value.find(":"), value.find("/")
+    return colon < 0 or (0 <= slash < colon)
+
+
+def _absolute(value: str, checkout: Path) -> str:
+    """A relative local path is resolved against the checkout, as git
+    there would; anything else is kept."""
+    if _is_local_path(value) and not Path(value).is_absolute():
+        return str((checkout / value).resolve())
+    return value
+
+
+def prepare_hold_repository(checkout: Path, remote: str, repository: Path) -> str:
+    """Make ``repository`` a fresh bare repository for hold pushes to
+    ``remote``; return the remote as the keeper names it there.
+
+    The repository holds a copy of the checkout's remote settings (the
+    remote's ``remote.<name>.*``, ``url.*``, ``credential.*``, ``http.*``,
+    ``protocol.*`` and ``core.sshCommand``), read once, now, and reads the
+    checkout's objects through ``objects/info/alternates``. A relative
+    local path as the remote, or as its URL, is made absolute, since the
+    keeper runs git in ``repository``, not in the checkout. Call it only
+    while no candidate code runs in the checkout (between gates), since
+    its configuration is what is copied.
+
+    Raises:
+        gitcmd.GitError: the checkout or the repository could not be read
+            or written.
+        OSError: the same, from the file system.
+    """
+    common = gitcmd.git(checkout, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    listed = gitcmd.run(checkout, "config", "--local", "--includes", "--list", "-z")
+    if listed.returncode != 0:
+        raise gitcmd.GitError(f"cannot read the configuration of {checkout}: "
+                              f"{gitcmd.text(listed.stderr)}")
+    if repository.exists() or repository.is_symlink():
+        shutil.rmtree(repository)
+    repository.parent.mkdir(parents=True, exist_ok=True)
+    done = gitcmd.run(repository.parent, "init", "--quiet", "--bare", "--", str(repository))
+    if done.returncode != 0:
+        raise gitcmd.GitError(f"cannot make {repository}: {gitcmd.text(done.stderr)}")
+    own = f"remote.{remote.lower()}."
+    named = False
+    for entry in gitcmd.text(listed.stdout).split("\0"):
+        key, _, value = entry.partition("\n")
+        if not key:
+            continue
+        lowered = key.lower()
+        if lowered.startswith(own):
+            named = True
+            if lowered.endswith((".url", ".pushurl")):
+                value = _absolute(value, checkout)
+            key = f"remote.{remote}.{key[len(own):]}"
+        elif not (lowered.startswith(_COPIED_PREFIXES) or lowered in _COPIED_KEYS):
+            continue
+        added = gitcmd.run(repository, "config", "--file", str(repository / "config"),
+                           "--add", "--end-of-options", key, value)
+        if added.returncode != 0:
+            raise gitcmd.GitError(f"cannot copy {key} into {repository}: "
+                                  f"{gitcmd.text(added.stderr)}")
+    alternates = repository / "objects" / "info" / "alternates"
+    alternates.parent.mkdir(parents=True, exist_ok=True)
+    alternates.write_text(str(Path(common) / "objects") + "\n")
+    return remote if named else _absolute(remote, checkout)
+
+
 # --- The hook's side ---------------------------------------------------------
 
 
@@ -395,11 +488,14 @@ class HoldKeeper:
         instance: str,
         settings: HoldSettings,
         log: Callable[[str], None],
+        *,
+        repository: Path,
     ) -> None:
         """
         Args:
             checkout: A local repository holding the bases the holds point
-                at (the gate checkout).
+                at (the gate checkout). The keeper never runs git in it;
+                see ``repository``.
             remote: The target's remote, as a name or URL.
             instance: The queue instance's name; see :func:`instance_component`.
                 It must be the same across restarts (a host name, never one
@@ -410,6 +506,12 @@ class HoldKeeper:
                 other's leftovers.
             settings: The project's hold settings; validated here.
             log: Receives one line per failure or notable event.
+            repository: Where the keeper makes its own bare repository
+                (:func:`prepare_hold_repository`), replacing whatever is
+                there; a path the queue owns, outside the checkout. Make
+                the keeper between gates: the checkout's remote settings
+                are copied now. A repository that cannot be made is
+                logged, and the keeper then holds no hold.
 
         Raises:
             HoldError: the settings or the instance name are invalid.
@@ -417,6 +519,14 @@ class HoldKeeper:
         settings.validate()
         self.checkout = checkout
         self.remote = remote
+        self.repository: Path | None = repository
+        self._remote_here = remote
+        try:
+            self._remote_here = prepare_hold_repository(checkout, remote, repository)
+        except (gitcmd.GitError, OSError) as error:
+            log(f"cannot prepare the hold repository {repository}: {error}; "
+                "no hold is taken")
+            self.repository = None
         self.instance = instance_component(instance)
         self.settings = settings
         self._log = log
@@ -613,11 +723,11 @@ class HoldKeeper:
     def _is_local_commit(self, target: str) -> bool:
         # An all-zero id would be pushed as a deletion, so only a commit the
         # checkout really has may be a hold's target.
-        if not is_commit_id(target):
+        if not is_commit_id(target) or self.repository is None:
             return False
         try:
             done = gitcmd.run(
-                self.checkout, "cat-file", "-e", f"{target}^{{commit}}", timeout=PUSH_TIMEOUT
+                self.repository, "cat-file", "-e", f"{target}^{{commit}}", timeout=PUSH_TIMEOUT
             )
         except gitcmd.GitError:
             return False
@@ -626,8 +736,10 @@ class HoldKeeper:
     def _own_holds(self) -> dict[Hold, str] | None:
         """This instance's holds on the remote, each with the object it
         points at, or ``None`` if the remote is unreadable."""
+        if self.repository is None:
+            return None
         try:
-            refs = _list_hold_refs(self.checkout, self.remote, PUSH_TIMEOUT)
+            refs = _list_hold_refs(self.repository, self._remote_here, PUSH_TIMEOUT)
         except gitcmd.GitError as error:
             self._log(f"cannot list holds on {self.remote}: {error}")
             return None
@@ -659,17 +771,19 @@ class HoldKeeper:
         ``quiet`` leaves an expected failure (one the caller recovers from)
         out of the log.
         """
+        if self.repository is None:
+            return False
         leases = [f"--force-with-lease={ref}:{oid}" for ref, oid in expect.items()]
         try:
             done = gitcmd.run(
-                self.checkout,
+                self.repository,
                 "push",
                 "--quiet",
                 "--atomic",
                 "--no-verify",
                 *leases,
                 "--end-of-options",
-                self.remote,
+                self._remote_here,
                 *refspecs,
                 timeout=PUSH_TIMEOUT,
             )

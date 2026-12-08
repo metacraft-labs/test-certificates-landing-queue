@@ -173,7 +173,8 @@ class StateTest(unittest.TestCase):
                 unserved={("c", "6" * 40)},
                 in_flight=[{"tip": "7" * 40, "base": "8" * 40}],
                 last_landing_at=T0, restarts=[T0, T0 + 1], alerts={"stalled": T0},
-                counters={"bounces_total{reason=\"red\"}": 3})
+                counters={"bounces_total{reason=\"red\"}": 3},
+                repairs_tried={"unsupported interface envelope version": "9" * 40})
             save_state(path, state)
             self.assertEqual(load_state(path), state)
             self.assertEqual(load_state(Path(tmp) / "absent.json"), QueueState())

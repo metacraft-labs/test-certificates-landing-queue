@@ -736,7 +736,7 @@ class RunnerTest(GateFixture):
         settings = gate.GateSettings(**{**settings.__dict__, "wrap": wrap})
         self.events: list[str] = []
         keeper = HoldKeeper(self.gate_dir, "origin", "test-queue", HoldSettings(),
-                            self.events.append)
+                            self.events.append, repository=self.root / "hold.git")
         return GateRunner(self.gate_dir, "origin", "main", settings, keeper,
                           self.root / "work", self.events.append,
                           poll=more.pop("poll", 0.05), **more)

@@ -8,6 +8,7 @@ exist, which git itself fails to read.
 
 from __future__ import annotations
 
+import os
 import unittest
 from unittest import mock
 
@@ -101,7 +102,8 @@ class RemoteTest(unittest.TestCase):
         self.log: list[str] = []
 
     def keeper(self, instance: str = "gate-1", settings: HoldSettings = SETTINGS) -> HoldKeeper:
-        return HoldKeeper(self.gate, "origin", instance, settings, log=self.log.append)
+        return HoldKeeper(self.gate, "origin", instance, settings, log=self.log.append,
+                          repository=self.scratch.root / f"hold-{instance}.git")
 
     def remote_holds(self) -> list[Hold]:
         return list_holds(self.pusher, "origin")
@@ -249,7 +251,7 @@ class KeeperTest(RemoteTest):
 
     def test_the_hold_is_best_effort(self) -> None:
         keeper = HoldKeeper(self.gate, str(self.scratch.root / "nowhere.git"), "gate-1", SETTINGS,
-                            log=self.log.append)
+                            log=self.log.append, repository=self.scratch.root / "hold.git")
         self.assertIsNone(keeper.take(self.base, now=1000))
         self.assertFalse(keeper.active)
         self.assertIsNone(keeper.renew(now=1060))
@@ -315,7 +317,10 @@ class KeeperTest(RemoteTest):
     def test_a_remote_lost_while_held(self) -> None:
         keeper = self.keeper()
         held = keeper.take(self.base, now=1000)
-        git(self.gate, "remote", "set-url", "origin", str(self.scratch.root / "nowhere.git"))
+        # The keeper reaches the remote through its own repository's copy
+        # of the remote's settings.
+        git(keeper.repository, "remote", "set-url", "origin",
+            str(self.scratch.root / "nowhere.git"))
         # The old hold is kept, to lapse at its expires; nothing raises.
         self.assertEqual(keeper.renew(now=1060), held)
         self.assertTrue(keeper.active)
@@ -337,6 +342,60 @@ class KeeperTest(RemoteTest):
         hook.chmod(0o755)
         with mock.patch.object(hold_module, "PUSH_TIMEOUT", 2.0):
             self.assertIsNone(self.keeper().take(self.base, now=1000))
+        self.assertEqual(self.remote_holds(), [])
+
+
+class OwnRepositoryTest(RemoteTest):
+    """The keeper pushes from a repository of its own, so configuration
+    written into the gate checkout while a gate runs (candidate code can)
+    never reaches its git (land-queue3's review of Q12, H1)."""
+
+    def test_configuration_written_into_the_checkout_later_is_not_used(self) -> None:
+        keeper = self.keeper()
+        ran = self.scratch.root / "ran"
+        program = f"sh -c 'touch {ran}; exit 1' --"
+        for key in ("remote.origin.receivepack", "remote.origin.uploadpack",
+                    "core.sshCommand"):
+            git(self.gate, "config", key, program)
+        git(self.gate, "config", "remote.origin.url", "ext::" + program)
+        held = keeper.take(self.base, now=1000)
+        self.assertIsNotNone(held, self.log)
+        self.assertIsNotNone(keeper.renew(now=1060), self.log)
+        keeper.release(now=1100)
+        self.assertFalse(ran.exists(), "a program the checkout's configuration names ran")
+        self.assertEqual(self.remote_holds(), [])
+
+    def test_the_operator_s_remote_settings_are_copied(self) -> None:
+        # The fetch URL is unusable; the push URL is the real remote, as an
+        # operator may configure it. Hold pushes follow the push URL.
+        url = git(self.gate, "remote", "get-url", "origin")
+        git(self.gate, "remote", "set-url", "origin", str(self.scratch.root / "nowhere.git"))
+        git(self.gate, "remote", "set-url", "--push", "origin", url)
+        keeper = self.keeper()
+        held = keeper.take(self.base, now=1000)
+        self.assertIsNotNone(held, self.log)
+        self.assertEqual(self.remote_holds(), [held])
+
+    def test_a_relative_remote_path_is_resolved_against_the_checkout(self) -> None:
+        url = git(self.gate, "remote", "get-url", "origin")
+        relative = os.path.relpath(url, self.gate)
+        git(self.gate, "remote", "set-url", "origin", relative)
+        keeper = self.keeper()
+        held = keeper.take(self.base, now=1000)
+        self.assertIsNotNone(held, self.log)
+        self.assertEqual(self.remote_holds(), [held])
+        bare = HoldKeeper(self.gate, relative, "gate-2", SETTINGS, log=self.log.append,
+                          repository=self.scratch.root / "hold-bare.git")
+        self.assertIsNotNone(bare.take(self.base, now=1000), self.log)
+
+    def test_a_repository_that_cannot_be_made_holds_nothing(self) -> None:
+        blocker = self.scratch.root / "blocker"
+        blocker.write_text("a file, so nothing can be made under it\n")
+        keeper = HoldKeeper(self.gate, "origin", "gate-1", SETTINGS, log=self.log.append,
+                            repository=blocker / "hold.git")
+        self.assertIsNone(keeper.take(self.base, now=1000))
+        self.assertEqual(keeper.release_leftovers(), 0)
+        self.assertTrue(any("cannot prepare the hold repository" in line for line in self.log))
         self.assertEqual(self.remote_holds(), [])
 
 

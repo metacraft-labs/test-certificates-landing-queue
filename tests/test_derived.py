@@ -482,7 +482,8 @@ class ConfirmTest(DerivedFixture):
     def test_regenerating_takes_no_hold(self) -> None:
         from landing_queue.hold import HoldKeeper, HoldSettings
         plugin = self.plugin()
-        keeper = HoldKeeper(self.gate, "origin", "test", HoldSettings(), lambda line: None)
+        keeper = HoldKeeper(self.gate, "origin", "test", HoldSettings(), lambda line: None,
+                            repository=self.root / "hold.git")
         runner = GateRunner(self.gate, "origin", "main", plugin.gate, keeper, self.root / "work",
                             lambda line: None, poll=0.05, derived=plugin.derived)
         runner.regenerate(self.base())

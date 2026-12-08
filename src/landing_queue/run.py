@@ -133,8 +133,8 @@ class InstanceConfig:
         store: The record store's clone (``LANDING_STORE``).
         instance: This instance's name (``LANDING_INSTANCE``): stable across
             restarts, different for the primary and the standby.
-        state_dir: The state file, gate logs and work directories
-            (``LANDING_STATE_DIR``).
+        state_dir: The state file, gate logs, work directories and the hold
+            keeper's own repository, ``hold.git`` (``LANDING_STATE_DIR``).
         role: ``primary`` (the default) or ``standby`` (``LANDING_ROLE``).
         landing_branch: The branch whose tip holds the plug-in
             (``LANDING_BRANCH``, ``agents`` by default); the plug-in's own
@@ -941,17 +941,22 @@ class Queue:
 
     def _runner(self, plugin: Plugin) -> GateRunner | None:
         config = self.config
+        if self.runner is not None and self.runner.broken:
+            # A new runner only after the operator's repair: a restart. Not
+            # even a new keeper: it would copy a configuration a gate left.
+            return None
         if self.keeper is None or self.keeper.settings != plugin.hold:
             first = self.keeper is None
             if self.keeper is not None:
                 self.keeper.release(self._clock())
+            # Made here, between gates: it copies the checkout's remote
+            # settings into a repository of its own (hold.py).
             self.keeper = HoldKeeper(config.checkout, config.remote, config.instance,
-                                     plugin.hold, self._log)
+                                     plugin.hold, self._log,
+                                     repository=config.state_dir / "hold.git")
             if first and self.lease is not None:
                 # Holds a previous run of this instance left (lease holder only).
                 self.keeper.release_leftovers()
-        if self.runner is not None and self.runner.broken:
-            return None  # a new runner only after the operator's repair: a restart
         if self.runner is None or self.runner.settings != plugin.gate or \
                 self.runner.keeper is not self.keeper:
             self.runner = GateRunner(
