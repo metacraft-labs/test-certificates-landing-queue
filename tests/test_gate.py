@@ -215,7 +215,7 @@ class StepTest(GateFixture):
         self.steer(exit=1, cert=None)
         tip, base = self.batch_tip()
         outcome = self.step(tip, base)
-        self.assertEqual((outcome.kind, outcome.detail), (NO_VERDICT, "environment"))
+        self.assertEqual((outcome.kind, outcome.detail), (NO_VERDICT, "check-status"))
         self.assertEqual(self.origin_main(), base)
 
     def test_a_killed_check_is_no_verdict(self) -> None:

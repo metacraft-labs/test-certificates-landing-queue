@@ -1157,9 +1157,14 @@ class Queue:
         except keystore.KeyStoreError as error:
             self._events("audit:", [f"the audit cannot revoke a key: {error}"])
             return
-        self._events("audit:", [])
         if audited is None:
+            self._events("audit:", [])
             return
+        self._events("audit:", [
+            f"the audit of the fast-path landing {audited.merge[:12]} got no answer from the "
+            f"host ({audited.outcome.kind} {audited.outcome.detail}: "
+            f"{audited.outcome.message}); it waits, and its keys stay held"]
+            if audited.host_failed else [])
         if audited.given_up:
             self._alert(f"audit-given-up:{audited.merge}",
                         f"the audit of the fast-path landing {audited.merge[:12]} gave no "
@@ -1169,7 +1174,9 @@ class Queue:
                         f"({', '.join(audited.revoked) or 'none'})")
         kind = audited.outcome.kind
         self.state.count("fast_audits:" + ("passed" if kind == CHECKED else
-                                            "failed" if kind == RED else "no-answer"))
+                                            "failed" if kind == RED else
+                                            "host-failed" if audited.host_failed else
+                                            "no-answer"))
         if kind == RED:
             self._alert(f"audit:{audited.merge}",
                         f"the audit of the fast-path landing {audited.merge[:12]} failed its "

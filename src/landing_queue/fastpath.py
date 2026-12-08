@@ -76,7 +76,9 @@ from landing_queue import certnotes, gitcmd, keystore, signatures
 from landing_queue.batch import merge_commit
 from landing_queue.checks import CandidateChecks, CheckError
 from landing_queue.collect import Candidate
-from landing_queue.gate import CHECKED, LANDED, PREPARED, RED, GateOutcome, GateSettings
+from landing_queue.gate import (
+    CHECKED, LANDED, NO_VERDICT, PREPARED, RED, GateOutcome, GateSettings,
+)
 from landing_queue.landing import LandingError
 
 #: How long the verifier may run, in seconds, and how much of its output
@@ -138,6 +140,21 @@ class FastResult:
     passed_over: list[tuple[str, str]] = field(default_factory=list)
     alerts: list[str] = field(default_factory=list)
     steps: int = 0
+
+
+def judged_platforms(output: bytes) -> frozenset[str] | None:
+    """The platforms a verifier's plan judged (its ``platforms`` entries),
+    or ``None`` when it names none (a top-level ``skip``)."""
+    try:
+        plan = json.loads(output.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    platforms = plan.get("platforms") if isinstance(plan, dict) and "skip" not in plan \
+        else None
+    if not isinstance(platforms, list):
+        return None
+    return frozenset(entry["platform"] for entry in platforms
+                     if isinstance(entry, dict) and isinstance(entry.get("platform"), str))
 
 
 def covered(output: bytes, target: str) -> tuple[bool, str]:
@@ -248,9 +265,22 @@ def try_fast_path(
                           prepare, result)
         if verdict is None:
             return result  # the queue's error; alerted, nobody else tried
-        if verdict is not True:
+        if isinstance(verdict, str):
             result.passed_over.append((candidate.branch, verdict))
             continue
+        if isinstance(verdict, frozenset):
+            # Only claims for a platform the verifier judged stand behind
+            # the landing: a key's honest claim for another platform is no
+            # claim about the gate host's check (the separate review).
+            keys = tuple(key for key in keys
+                         if any(_platform(r) in verdict and
+                                signatures.verified_key(r, {key: public[key]})
+                                for r in records))
+            if not keys:
+                result.passed_over.append(
+                    (candidate.branch, "no verified claim is for a platform the verifier "
+                                       f"judged ({', '.join(sorted(verdict))})"))
+                continue
         try:
             merge = merge_commit(checkout, base, candidate.snapshot, tree, candidate.branch,
                                  landing_branch, sessions.get(candidate.branch))
@@ -328,6 +358,15 @@ def _ineligible(checkout: Path, base: str, candidate: Candidate, public: Mapping
     return tree, tuple(records), tuple(keys)
 
 
+def _platform(record: str) -> str | None:
+    try:
+        cert = tomllib.loads(record).get("certificate")
+    except tomllib.TOMLDecodeError:
+        return None
+    platform = cert.get("platform") if isinstance(cert, dict) else None
+    return platform if isinstance(platform, str) else None
+
+
 def _claims(record: str, target: str | None) -> bool:
     """Whether a record says ``target`` passed."""
     try:
@@ -369,9 +408,11 @@ def plugin_paths(checkout: Path, revision: str, commands: Sequence[Sequence[str]
 def _verify(checkout: Path, base: str, candidate: Candidate, tree: str,
             records: tuple[str, ...], settings: GateSettings, keys_path: Path,
             checks: CandidateChecks, prepare: Callable[[str, str], GateOutcome],
-            result: FastResult) -> bool | str | None:
-    """True when the verifier finds the candidate's tree covered; why not,
-    when it does not; ``None`` when the verifier, or the queue, failed."""
+            result: FastResult) -> frozenset[str] | None | str | bool:
+    """The platforms the verifier judged (``None`` in that set's place when
+    it names none: wrapped as ``True``) when it finds the candidate's tree
+    covered; why not, when it does not; ``None`` when the verifier, or the
+    queue, failed."""
     result.steps += 1
     prepared = prepare(candidate.snapshot, base)
     if prepared.kind != PREPARED:
@@ -394,7 +435,7 @@ def _verify(checkout: Path, base: str, candidate: Candidate, tree: str,
         return None
     answer, why = covered(output, settings.certificate or "")
     if answer:
-        return True
+        return judged_platforms(output) or True
     if why.startswith("the verifier printed no JSON") or "neither a skip set" in why:
         tail = gitcmd.text(errors).strip().splitlines()[-3:]
         result.alerts.append(f"the fast path's verifier gave no plan: {why}"
@@ -421,12 +462,15 @@ class AuditResult:
         given_up: The check gave no answer :data:`AUDIT_TRIES` times; the
             landing is no longer audited, its keys are revoked (``revoked``),
             and the caller alerts.
+        host_failed: The audit ended in the host's or the queue's failure,
+            which is never held against a key; the caller alerts.
     """
 
     merge: str
     outcome: GateOutcome
     revoked: tuple[str, ...] = ()
     given_up: bool = False
+    host_failed: bool = False
 
 
 def audit_one(pending: list[dict], audit: Callable[[str], GateOutcome], keys_path: Path,
@@ -439,13 +483,15 @@ def audit_one(pending: list[dict], audit: Callable[[str], GateOutcome], keys_pat
     the landing rested on their claim, and that claim was false. A key so
     revoked stops every later fast-path landing that relies on it.
 
-    A check with no answer (a timeout, a kill, an exit status that is not
-    a verdict) leaves the landing pending behind the others, so one such
-    landing never stops the audit of the rest. After :data:`AUDIT_TRIES`
-    of them it is given up on, and its keys are revoked as for a red
-    check: a landing the queue cannot check is not one a key may get away
-    with (the separate review). That fails closed: an honest session whose
-    landing could not be checked registers a new key pair.
+    A check that says it has no answer (an exit status the plug-in does
+    not call a verdict) leaves the landing pending behind the others, so
+    one such landing never stops the audit of the rest. After
+    :data:`AUDIT_TRIES` of them it is given up on, and its keys are revoked
+    as for a red check: a tree whose check never gives a verdict is not one
+    a key may get away with (the separate review). Any other failure (a
+    timeout, a kill, the host's or the queue's error) is never held against
+    a key: the landing waits behind the others, its keys still held, and
+    the caller alerts.
 
     Raises:
         keystore.KeyStoreError: a key could not be revoked (the landing
@@ -460,6 +506,11 @@ def audit_one(pending: list[dict], audit: Callable[[str], GateOutcome], keys_pat
         return AuditResult(item["merge"], outcome)
     if outcome.kind != RED:
         pending.pop(0)
+        if not _tree_caused(outcome):
+            # The host's or the queue's failure: never held against a key.
+            # The landing waits behind the others, its keys still held.
+            pending.append(item)
+            return AuditResult(item["merge"], outcome, host_failed=True)
         item["tries"] = int(item.get("tries", 0)) + 1
         if item["tries"] < AUDIT_TRIES:
             pending.append(item)
@@ -476,6 +527,14 @@ def audit_one(pending: list[dict], audit: Callable[[str], GateOutcome], keys_pat
                       f"the audit of the fast-path landing {item['merge']} failed its check")
     pending.pop(0)
     return AuditResult(item["merge"], outcome, revoked)
+
+
+def _tree_caused(outcome: GateOutcome) -> bool:
+    """Whether a check with no verdict said so itself: it exited with a
+    status the plug-in does not call a verdict. Timeouts, kills (memory
+    pressure on the host is their usual cause), sibling checkouts that
+    cannot be moved and the queue's own errors are not the tree's."""
+    return outcome.kind == NO_VERDICT and outcome.detail == "check-status"
 
 
 def _revoke(item: Mapping, keys_path: Path, now: datetime, because: str) -> tuple[str, ...]:

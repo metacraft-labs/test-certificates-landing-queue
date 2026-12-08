@@ -40,6 +40,9 @@ if os.path.exists("BAD"):
     sys.exit(2)
 if os.path.exists("NOANSWER"):
     sys.exit(3)  # not a verdict (red_exit is [2]): no answer
+if os.path.exists("HANG"):
+    import time
+    time.sleep(120)
 tree = subprocess.run(["git", "rev-parse", "HEAD^{{tree}}"], capture_output=True,
                       text=True, check=True).stdout.strip()
 d = os.path.join(os.environ["TEST_CERTIFICATES_DIR"], "v1", "git-tree-sha1", tree)
@@ -351,6 +354,21 @@ class ForgedKeyIdTest(FastPathFixture):
         self.assertEqual(find(self.keys_path(), "session-a").status, "revoked")
         self.assertEqual(find(self.keys_path(), "victim").status, "active")
 
+    def test_a_victim_s_claim_for_another_platform_does_not_answer_for_it(self) -> None:
+        from landing_queue.keystore import enrol
+        victim, _ = self.key("victim")
+        enrol(self.keys_path(), "victim", victim, "v", "host:v", datetime.now(timezone.utc))
+        bad = self.fast_branch("a", {"BAD": "x"}, key_id=None, enrol="session-a")
+        tree = git(self.seed, "rev-parse", f"{bad}^{{tree}}")
+        elsewhere = self.certificate(tree, "victim", platform="other-platform")
+        self.attach(tree, self.certificate(tree, "session-a"), elsewhere)
+        queue = self.queue()
+        queue.start()
+        self.assertEqual(queue.round().landed, [("a", bad)])
+        self.assertEqual(queue.state.fast_pending[0]["key_ids"], ["session-a"])
+        queue.round()
+        self.assertEqual(find(self.keys_path(), "victim").status, "active")
+
     def test_a_record_whose_signature_does_not_verify_lands_nothing(self) -> None:
         snapshot = self.fast_branch("x", key_id=None, enrol="session-a")
         tree = git(self.seed, "rev-parse", f"{snapshot}^{{tree}}")
@@ -384,6 +402,26 @@ class AuditNoAnswerTest(FastPathFixture):
                             for line in self.logged), self.logged)
         # A landing that cannot be checked is not one a key gets away with.
         self.assertEqual(find(self.keys_path(), "session-a").status, "revoked")
+
+
+class AuditHostFailureTest(FastPathFixture):
+    gate_extra = 'timeout = "6s"'
+
+    def test_a_host_failure_in_the_audit_never_revokes(self) -> None:
+        # The check hangs past the gate's ceiling: a timeout is the host's
+        # (load) as often as the tree's, so it is never held against a key.
+        from landing_queue.fastpath import AUDIT_TRIES
+        slow = self.fast_branch("a", {"HANG": "x"})
+        queue = self.queue()
+        queue.start()
+        self.assertEqual(queue.round().landed, [("a", slow)])
+        for _ in range(AUDIT_TRIES + 1):
+            queue.round()
+        self.assertEqual(find(self.keys_path(), "session-a").status, "active")
+        self.assertEqual([item["merge"] for item in queue.state.fast_pending],
+                         [self.origin_main()])
+        self.assertTrue(any("ALERT" in line and "no answer from the host" in line
+                            for line in self.logged), self.logged)
 
 
 class ProtectedPathsTest(FastPathFixture):

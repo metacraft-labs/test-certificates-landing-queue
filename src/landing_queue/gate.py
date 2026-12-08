@@ -664,7 +664,9 @@ def _run_step(
                 return finish(GateOutcome(RED, "check",
                                           f"the check failed (exit status {returncode})",
                                           tree=tree, lines=lines))
-            return finish(GateOutcome(NO_VERDICT, "environment",
+            # Its own detail: the check, the tree's code, said this, not
+            # the host (the fast path's audit tells the two apart).
+            return finish(GateOutcome(NO_VERDICT, "check-status",
                                       f"the check exited with status {returncode}, "
                                       "which the plug-in does not call a verdict",
                                       tree=tree, lines=lines))
