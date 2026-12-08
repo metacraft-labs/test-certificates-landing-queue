@@ -380,12 +380,16 @@ class OwnRepositoryTest(RemoteTest):
         url = git(self.gate, "remote", "get-url", "origin")
         relative = os.path.relpath(url, self.gate)
         git(self.gate, "remote", "set-url", "origin", relative)
-        keeper = self.keeper()
+        # One level deeper than the checkout, as state_dir/hold.git is in a
+        # deployment: beside it, the relative path would resolve to the
+        # same place from either (land-queue3's confirmation).
+        keeper = HoldKeeper(self.gate, "origin", "gate-1", SETTINGS, log=self.log.append,
+                            repository=self.scratch.root / "state" / "hold.git")
         held = keeper.take(self.base, now=1000)
         self.assertIsNotNone(held, self.log)
         self.assertEqual(self.remote_holds(), [held])
         bare = HoldKeeper(self.gate, relative, "gate-2", SETTINGS, log=self.log.append,
-                          repository=self.scratch.root / "hold-bare.git")
+                          repository=self.scratch.root / "state" / "hold-bare.git")
         self.assertIsNotNone(bare.take(self.base, now=1000), self.log)
 
     def test_a_repository_that_cannot_be_made_holds_nothing(self) -> None:
