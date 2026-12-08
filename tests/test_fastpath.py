@@ -330,6 +330,27 @@ class ForgedKeyIdTest(FastPathFixture):
         self.assertEqual(find(self.keys_path(), "session-a").status, "revoked")
         self.assertEqual(find(self.keys_path(), "victim").status, "active")
 
+    def test_a_victim_s_record_for_another_target_does_not_answer_for_it(self) -> None:
+        # The victim honestly signed other claims about the same tree (a
+        # lint certificate, a failed check); the attacker lands the tree on
+        # its own record. Only the attacker's key answers for the landing.
+        from landing_queue.keystore import enrol
+        victim, _ = self.key("victim")
+        enrol(self.keys_path(), "victim", victim, "v", "host:v", datetime.now(timezone.utc))
+        bad = self.fast_branch("a", {"BAD": "x"}, key_id=None, enrol="session-a")
+        tree = git(self.seed, "rev-parse", f"{bad}^{{tree}}")
+        lint = self.certificate(tree, "victim", target="lint")
+        failed = self.certificate(tree, "victim").replace('result = "passed"',
+                                                          'result = "failed"')
+        self.attach(tree, self.certificate(tree, "session-a"), lint, failed)
+        queue = self.queue()
+        queue.start()
+        self.assertEqual(queue.round().landed, [("a", bad)])
+        self.assertEqual(queue.state.fast_pending[0]["key_ids"], ["session-a"])
+        queue.round()
+        self.assertEqual(find(self.keys_path(), "session-a").status, "revoked")
+        self.assertEqual(find(self.keys_path(), "victim").status, "active")
+
     def test_a_record_whose_signature_does_not_verify_lands_nothing(self) -> None:
         snapshot = self.fast_branch("x", key_id=None, enrol="session-a")
         tree = git(self.seed, "rev-parse", f"{snapshot}^{{tree}}")
@@ -361,7 +382,8 @@ class AuditNoAnswerTest(FastPathFixture):
         self.assertEqual(queue.state.fast_pending, [])
         self.assertTrue(any("ALERT" in line and "gave no answer" in line
                             for line in self.logged), self.logged)
-        self.assertEqual(find(self.keys_path(), "session-a").status, "active")
+        # A landing that cannot be checked is not one a key gets away with.
+        self.assertEqual(find(self.keys_path(), "session-a").status, "revoked")
 
 
 class ProtectedPathsTest(FastPathFixture):

@@ -91,8 +91,13 @@ PLACEHOLDERS = ("base", "keys", "checkout")
 PLUGIN_FILE = ".landing-queue.toml"
 
 #: How many idle rounds an audit may end with no answer before the landing
-#: is given up on, with an alert.
+#: is given up on: its keys are revoked, with an alert.
 AUDIT_TRIES = 3
+
+#: The most records on one tree whose signatures are checked in a round: a
+#: note stuffed with records under an enrolled key id must not cost the
+#: queue a signature check for each, every round.
+MAX_RECORDS = 16
 
 
 @dataclass(frozen=True)
@@ -230,7 +235,8 @@ def try_fast_path(
     waiting = {key_id: key.public_key for key_id, key in active.items() if key_id in held}
     for candidate in candidates:
         try:
-            why = _ineligible(checkout, base, candidate, public, protected, waiting)
+            why = _ineligible(checkout, base, candidate, public, protected, waiting,
+                              settings.certificate)
         except signatures.SignatureError as error:
             result.alerts.append(f"the fast path is off: {error}")
             return result
@@ -271,7 +277,8 @@ def try_fast_path(
 
 
 def _ineligible(checkout: Path, base: str, candidate: Candidate, public: Mapping[str, str],
-                protected: frozenset[str], waiting: Mapping[str, str] | None = None
+                protected: frozenset[str], waiting: Mapping[str, str] | None = None,
+                target: str | None = None
                 ) -> str | tuple[str, tuple[str, ...], tuple[str, ...]]:
     """Why the candidate cannot take the fast path, cheaply, before any
     step runs; or its tree, the whole-tree records on it whose signatures
@@ -298,22 +305,37 @@ def _ineligible(checkout: Path, base: str, candidate: Candidate, public: Mapping
     if touched:
         return (f"it changes {', '.join(touched)}, which the plug-in is or runs: only a "
                 "batch's check may land that")
-    if not found.records:
-        return "no whole-tree certificate is attached to its tree"
+    # Only records that could cover the landing count: they name the
+    # certificate target and say passed. Another target's record, or a
+    # failed one, is not a claim the landing rests on, and its signer must
+    # not answer for the landing in the audit (the separate review).
+    claims = [record for record in found.records if _claims(record, target)][:MAX_RECORDS]
+    if not claims:
+        return "no whole-tree certificate on its tree claims the check passed"
     records, keys = [], []
-    for record in found.records:
+    for record in claims:
         key_id = signatures.verified_key(record, public)
         if key_id is not None:
             records.append(record)
             if key_id not in keys:
                 keys.append(key_id)
     if not records:
-        if waiting and any(signatures.verified_key(record, waiting) for record in found.records):
+        if waiting and any(signatures.verified_key(record, waiting) for record in claims):
             return ("its key's earlier fast-path landing awaits its audit, which runs in an "
                     "idle round")
         return ("no certificate on its tree carries a signature that verifies with a key "
                 "active in the queue's store")
     return tree, tuple(records), tuple(keys)
+
+
+def _claims(record: str, target: str | None) -> bool:
+    """Whether a record says ``target`` passed."""
+    try:
+        cert = tomllib.loads(record).get("certificate")
+    except tomllib.TOMLDecodeError:
+        return False
+    return (isinstance(cert, dict) and cert.get("result") == "passed"
+            and isinstance(cert.get("targets"), list) and target in cert["targets"])
 
 
 def plugin_paths(checkout: Path, revision: str, commands: Sequence[Sequence[str]]
@@ -397,7 +419,8 @@ class AuditResult:
             answer (the landing is tried again later, after the others).
         revoked: The keys revoked for it.
         given_up: The check gave no answer :data:`AUDIT_TRIES` times; the
-            landing is no longer audited, and the caller alerts.
+            landing is no longer audited, its keys are revoked (``revoked``),
+            and the caller alerts.
     """
 
     merge: str
@@ -418,8 +441,11 @@ def audit_one(pending: list[dict], audit: Callable[[str], GateOutcome], keys_pat
 
     A check with no answer (a timeout, a kill, an exit status that is not
     a verdict) leaves the landing pending behind the others, so one such
-    landing never stops the audit of the rest; after :data:`AUDIT_TRIES`
-    of them it is given up on.
+    landing never stops the audit of the rest. After :data:`AUDIT_TRIES`
+    of them it is given up on, and its keys are revoked as for a red
+    check: a landing the queue cannot check is not one a key may get away
+    with (the separate review). That fails closed: an honest session whose
+    landing could not be checked registers a new key pair.
 
     Raises:
         keystore.KeyStoreError: a key could not be revoked (the landing
@@ -435,18 +461,29 @@ def audit_one(pending: list[dict], audit: Callable[[str], GateOutcome], keys_pat
     if outcome.kind != RED:
         pending.pop(0)
         item["tries"] = int(item.get("tries", 0)) + 1
-        if item["tries"] >= AUDIT_TRIES:
-            return AuditResult(item["merge"], outcome, given_up=True)
-        pending.append(item)
-        return AuditResult(item["merge"], outcome)
+        if item["tries"] < AUDIT_TRIES:
+            pending.append(item)
+            return AuditResult(item["merge"], outcome)
+        try:
+            revoked = _revoke(item, keys_path, now,
+                              f"the audit of the fast-path landing {item['merge']} gave no "
+                              f"answer {AUDIT_TRIES} times")
+        except keystore.KeyStoreError:
+            pending.insert(0, item)
+            raise
+        return AuditResult(item["merge"], outcome, revoked, given_up=True)
+    revoked = _revoke(item, keys_path, now,
+                      f"the audit of the fast-path landing {item['merge']} failed its check")
+    pending.pop(0)
+    return AuditResult(item["merge"], outcome, revoked)
+
+
+def _revoke(item: Mapping, keys_path: Path, now: datetime, because: str) -> tuple[str, ...]:
     revoked = []
     for key_id in item.get("key_ids", []):
-        if keystore.revoke(keys_path, key_id,
-                           f"the audit of the fast-path landing {item['merge']} failed its "
-                           "check", now) is not None:
+        if keystore.revoke(keys_path, key_id, because, now) is not None:
             revoked.append(key_id)
-    pending.pop(0)
-    return AuditResult(item["merge"], outcome, tuple(revoked))
+    return tuple(revoked)
 
 
 __all__ = ["AUDIT_TRIES", "AuditResult", "FastLanding", "FastResult", "PLACEHOLDERS",

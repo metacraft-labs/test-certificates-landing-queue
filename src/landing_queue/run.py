@@ -854,8 +854,10 @@ class Queue:
                                                             fast_landed.snapshot)]
         if not candidates and runner is not None and fast_landed is None:
             self._audit(runner, plugin, now_dt)
-        oldest = min((int(item.get("at", now)) for item in self.state.fast_pending),
-                     default=now)
+        for item in self.state.fast_pending:
+            if not item.get("at"):
+                item["at"] = now  # saved before samples kept their time
+        oldest = min((int(item["at"]) for item in self.state.fast_pending), default=now)
         self._events("audit-starved:", [
             f"a fast-path landing has waited {(now - oldest) // 3600} hours for its audit, "
             "which runs only in idle rounds"] if now - oldest >= AUDIT_STARVED else [])
@@ -1163,7 +1165,8 @@ class Queue:
                         f"the audit of the fast-path landing {audited.merge[:12]} gave no "
                         f"answer {AUDIT_TRIES} times ({audited.outcome.kind} "
                         f"{audited.outcome.detail}: {audited.outcome.message}); it is no "
-                        "longer audited, and the keys behind it stay active")
+                        f"longer audited, and the keys behind it are revoked "
+                        f"({', '.join(audited.revoked) or 'none'})")
         kind = audited.outcome.kind
         self.state.count("fast_audits:" + ("passed" if kind == CHECKED else
                                             "failed" if kind == RED else "no-answer"))
