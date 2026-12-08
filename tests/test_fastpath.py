@@ -682,6 +682,12 @@ class HangingFastLandingTest(FastPathFixture):
         for _ in range(3):
             self.assertEqual(queue.round().bounced, [])
         self.assertEqual(self.steps_run(), 2, "nothing more is gated on that tip")
+        # New arrivals on the tip, known to time out, cost their batch's gate
+        # only: the round ends, as it did when the tip was first checked.
+        self.branch("f", {"f.txt": "f"})
+        self.branch("g", {"g.txt": "g"})
+        self.assertEqual(queue.round().bounced, [])
+        self.assertEqual(self.steps_run(), 3, "one batch gate; no single gates")
         self.assertEqual(find(self.keys_path(), "session-a").status, "active",
                          "a timeout is never held against a key")
         # Its key is held: another landing it signed takes no fast path.
@@ -690,6 +696,19 @@ class HangingFastLandingTest(FastPathFixture):
         self.assertIsNone(entry(self.store, "proj", "e").last_landed_path)
         self.assertTrue(any("its key is held" in line for line in self.logged), self.logged)
         del held
+
+
+class WaitingTest(FastPathFixture):
+    def test_the_waiting_candidates_are_forgotten_when_the_tip_moves(self) -> None:
+        from types import SimpleNamespace
+        queue = self.queue()
+        queue.start()
+        c = SimpleNamespace(branch="c", snapshot="1" * 40)
+        queue.state.fast_bad_tip = {"tip": "a" * 40, "kind": "red"}
+        queue.state.fast_waiting = [("c", c.snapshot)]
+        self.assertEqual(queue._not_waiting([c], "a" * 40), [])
+        self.assertEqual(queue._not_waiting([c], "b" * 40), [c])
+        self.assertEqual(queue.state.fast_waiting, [], "a pair of an old tip is kept")
 
 
 class UnsampledRedFastLandingTest(RedFastLandingTest):
