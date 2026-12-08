@@ -78,6 +78,10 @@ def _parser() -> argparse.ArgumentParser:
     reg.add_argument("--manager", help="the session's manager, <host>:<window>")
     reg.add_argument("--target", default="agents", help="the landing branch (default: agents)")
     reg.add_argument("--by", help="who registers it (default: <user>@<host>)")
+    reg.add_argument("--key-id", help="the session's signing key id, for the certificate "
+                                      "fast path (with --public-key)")
+    reg.add_argument("--public-key", type=Path, metavar="FILE",
+                     help="the file holding that key's OpenSSH public key line")
     reg.set_defaults(run=_register)
 
     cls = commands.add_parser("close", help="close a registered branch")
@@ -174,9 +178,18 @@ def _default_branch(clone: Path) -> str:
 
 def _register(args: argparse.Namespace) -> None:
     by = args.by or f"{getpass.getuser()}@{socket.gethostname()}"
+    if (args.key_id is None) != (args.public_key is None):
+        raise CliError("--key-id and --public-key go together")
+    public_key = None
+    if args.public_key is not None:
+        try:
+            public_key = args.public_key.read_text(encoding="utf-8").strip()
+        except OSError as error:
+            raise CliError(f"cannot read {args.public_key}: {error}") from error
     register(
         _store(args), args.repo, args.branch, session=session_field(args.session, args.manager),
         registered_by=by, now=datetime.now(timezone.utc), target=args.target,
+        key_id=args.key_id, public_key=public_key,
     )
     print(f"registered {args.repo} {args.branch}: every push of it asks the queue to land it")
 

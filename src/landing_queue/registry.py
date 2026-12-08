@@ -9,6 +9,10 @@ in the record store (:mod:`landing_queue.store`). Its fields:
 ``session``        Where bounces go, as ``<host>:<window>@<manager>``.
 ``registered_at``, ``registered_by``  Audit; the time in UTC, ISO 8601.
 ``state``          ``active`` until the session ends, then ``closed``.
+``key_id``, ``public_key``  Optional: the session's signing key, enrolled
+                   in the queue's registered-key store for the
+                   certificate fast path (:mod:`landing_queue.keystore`).
+                   Both or neither.
 ``closed_tip``     Set on close: the branch's tip on the remote at that
                    moment, which is still landed or bounced. A push after
                    the close is not a landing request.
@@ -38,6 +42,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
 
+from landing_queue.keystore import KeyStoreError, is_key_id, normal_public_key
 from landing_queue.notices import escape_unsafe, is_address, parse_session
 from landing_queue.refnames import is_branch_name, is_commit_id, is_repo_name
 from landing_queue.store import RecordStore
@@ -70,6 +75,8 @@ class BranchEntry:
     registered_by: str
     state: str
     closed_tip: str | None = None
+    key_id: str | None = None
+    public_key: str | None = None
     last_landed: tuple[str, str] | None = None
     last_landed_at: Any = None
     schema: str = SCHEMA
@@ -90,12 +97,18 @@ def register(
     registered_by: str,
     now: datetime,
     target: str = "agents",
+    key_id: str | None = None,
+    public_key: str | None = None,
 ) -> None:
     """Register a branch, or re-register it: it becomes ``active`` again.
 
     The queue's ``last_landed`` is kept, so R1 and R2 still apply to the
     branch's next snapshot. ``session`` is the field as stored; build it
     from a session's address and its manager's with :func:`session_field`.
+    ``key_id`` and ``public_key`` name the session's signing key, for the
+    certificate fast path; both or neither. Re-registering without them
+    drops the key from the entry (the queue never forgets a key it
+    enrolled, nor un-revokes one).
     """
     _check_names(repo, branch)
     if not is_branch_name(target):
@@ -110,16 +123,38 @@ def register(
         raise RegistryError(f"session {session!r} must be one word of printable characters, "
                             "not starting with '-'")
 
+    key_id, public_key = _signing_key(key_id, public_key)
+
     def edit(old: BranchEntry | None) -> BranchEntry:
         new = BranchEntry(
             repo=repo, branch=branch, target=target, session=session,
             registered_at=utc_timestamp(now), registered_by=registered_by, state="active",
+            key_id=key_id, public_key=public_key,
         )
         if old is None:
             return new
-        return replace(old, **{key: getattr(new, key) for key in _LAUNCHER_KEYS}, closed_tip=None)
+        return replace(old, **{key: getattr(new, key) for key in _LAUNCHER_KEYS}, closed_tip=None,
+                       key_id=key_id, public_key=public_key)
 
     _update(store, repo, branch, edit, f"landing: register {repo} {branch}")
+
+
+def _signing_key(key_id: Any, public_key: Any) -> tuple[str | None, str | None]:
+    """The signing key as stored, both or neither.
+
+    Raises:
+        RegistryError: one without the other, or either not acceptable.
+    """
+    if key_id is None and public_key is None:
+        return None, None
+    if key_id is None or public_key is None:
+        raise RegistryError("key_id and public_key go together")
+    if not isinstance(key_id, str) or not is_key_id(key_id):
+        raise RegistryError(f"{key_id!r} is not an acceptable key id")
+    try:
+        return key_id, normal_public_key(public_key)
+    except KeyStoreError as error:
+        raise RegistryError(str(error)) from None
 
 
 def session_field(session: str, manager: str | None) -> str:
@@ -227,6 +262,7 @@ def parse_entry(text: str) -> BranchEntry:
     closed_tip = data.pop("closed_tip", None)
     if closed_tip is not None and not (isinstance(closed_tip, str) and is_commit_id(closed_tip)):
         raise RegistryError("closed_tip must be a full commit id")
+    key_id, public_key = _signing_key(data.pop("key_id", None), data.pop("public_key", None))
     schema = data.pop("schema", SCHEMA)
     if schema not in _SCHEMAS:
         raise RegistryError(f"schema {schema!r} is not one this version reads ({', '.join(_SCHEMAS)})")
@@ -239,7 +275,8 @@ def parse_entry(text: str) -> BranchEntry:
     last_landed, last_landed_at = _parse_landed(landed)
     extra = list(data.items())
     return BranchEntry(
-        **values, closed_tip=closed_tip, last_landed=last_landed, last_landed_at=last_landed_at,
+        **values, closed_tip=closed_tip, key_id=key_id, public_key=public_key,
+        last_landed=last_landed, last_landed_at=last_landed_at,
         schema=schema, extra=tuple(extra),
     )
 
@@ -263,6 +300,9 @@ def serialize_entry(item: BranchEntry) -> str:
     lines += [f"{key} = {toml_string(getattr(item, key))}" for key in _LAUNCHER_KEYS]
     if item.closed_tip is not None:
         lines.append(f"closed_tip = {toml_string(item.closed_tip)}")
+    if item.key_id is not None and item.public_key is not None:
+        lines.append(f"key_id = {toml_string(item.key_id)}")
+        lines.append(f"public_key = {toml_string(item.public_key)}")
     landed = []
     if item.last_landed is not None:
         landed = [("snapshot", item.last_landed[0]), ("merge", item.last_landed[1])]
