@@ -205,8 +205,9 @@ def close(store: RecordStore, repo: str, branch: str, tip: str | None) -> None:
     _update(store, repo, branch, edit, f"landing: close {repo} {branch}")
 
 
-#: How a snapshot landed, beside a batch: the certificate fast path.
-LANDING_PATHS = ("fast",)
+#: How a snapshot landed, beside a batch: the certificate fast path, or
+#: the docs lane.
+LANDING_PATHS = ("fast", "docs")
 
 
 def record_landing(
@@ -214,7 +215,8 @@ def record_landing(
     path: str | None = None, key_class: str | None = None,
 ) -> None:
     """The queue's write: the snapshot it landed, the merge that landed it,
-    and when; and for a fast-path landing, its path and key class."""
+    and when; and for a fast-path or docs-lane landing, its path and key
+    class."""
     for value in (snapshot, merge):
         if not is_commit_id(value):
             raise RegistryError(f"{value!r} is not a full commit id")

@@ -37,7 +37,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from landing_queue import gitcmd
-from landing_queue.certificates import tree_content_id, whole_tree_claim
+from landing_queue.certificates import scoped_claim, tree_content_id, whole_tree_claim
 
 #: The notes ref certificates travel in (Transport §3, the reference
 #: tooling's vendor).
@@ -101,12 +101,31 @@ def whole_tree_records(checkout: Path, tree: str, ref: str = FETCHED_REF) -> Rec
     Raises:
         gitcmd.GitError: git failed (a missing note is no records).
     """
+    content_id = tree_content_id(checkout, tree)
+    return _records(checkout, tree, ref,
+                    lambda data, what: whole_tree_claim(data, content_id, what))
+
+
+def scoped_records(checkout: Path, scoped: str, scope: tuple[str, ...],
+                   ref: str = FETCHED_REF) -> Records:
+    """The records in ``ref``'s note on ``scoped``, a scoped tree
+    (:func:`certificates.scoped_tree`), that claim it within ``scope``: a
+    scoped certificate travels keyed by its scoped tree (Transport §3).
+
+    Raises:
+        gitcmd.GitError: git failed (a missing note is no records).
+    """
+    content_id = tree_content_id(checkout, scoped)
+    return _records(checkout, scoped, ref,
+                    lambda data, what: scoped_claim(data, content_id, scope, what))
+
+
+def _records(checkout: Path, tree: str, ref: str, claim) -> Records:
     if gitcmd.run(checkout, "rev-parse", "--verify", "--quiet", ref).returncode != 0:
         return Records(())
     shown = gitcmd.run(checkout, "notes", f"--ref={ref}", "show", tree)
     if shown.returncode != 0:
         return Records(())
-    content_id = tree_content_id(checkout, tree)
     kept: list[str] = []
     problems: list[str] = []
     for index, record in enumerate(split(gitcmd.text(shown.stdout))):
@@ -116,7 +135,7 @@ def whole_tree_records(checkout: Path, tree: str, ref: str = FETCHED_REF) -> Rec
         except tomllib.TOMLDecodeError as error:
             problems.append(f"{what} is not valid TOML: {error}")
             continue
-        verdict = whole_tree_claim(data, content_id, what)
+        verdict = claim(data, what)
         if verdict is True:
             kept.append(record)
         elif isinstance(verdict, str):
@@ -164,5 +183,5 @@ def publish(checkout: Path, tree: str, records: tuple[str, ...]) -> None:
                               f"{gitcmd.text(done.stderr)}")
 
 
-__all__ = ["DELIMITER", "FETCHED_REF", "NOTES_REF", "Records", "fetch", "publish", "split",
-           "whole_tree_records"]
+__all__ = ["DELIMITER", "FETCHED_REF", "NOTES_REF", "Records", "fetch", "publish",
+           "scoped_records", "split", "whole_tree_records"]

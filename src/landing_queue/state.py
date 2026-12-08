@@ -51,6 +51,10 @@ every round and at each gate, so a restart resumes where the queue was
     not known green, so a red or timed-out gate checks the tip alone
     before judging anyone (:func:`landing.land`'s ``red_base``). A landing
     that passes a gate, or that check passing, clears it.
+``queue_tip``
+    The last landing tip the queue pushed (a batch, a fast-path landing or
+    a docs landing). The docs lane lands only on it: a tip a direct push
+    made is not known to have passed anything.
 ``fast_bad_tip``
     A landing tip that check found red, or timing out (its ``tip`` and
     ``kind``), so the next rounds on the same tip do not check it again.
@@ -89,7 +93,7 @@ class StateError(Exception):
 #: failed, and, for a certificate fast-path landing, what its record and
 #: the audit need (:mod:`landing_queue.fastpath`).
 IN_FLIGHT_KEYS = ("tip", "base", "tries", "fast_branch", "fast_snapshot", "fast_key_class",
-                  "fast_key_ids", "fast_sampled")
+                  "fast_key_ids", "fast_sampled", "fast_lane")
 
 
 @dataclass
@@ -112,6 +116,7 @@ class QueueState:
     fast_held: list[dict] = field(default_factory=list)
     fast_unconfirmed: dict | None = None
     fast_bad_tip: dict | None = None
+    queue_tip: str | None = None
     fast_waiting: list[tuple[str, str]] = field(default_factory=list)
 
     def count(self, name: str, by: int = 1) -> None:
@@ -145,6 +150,7 @@ def to_json(state: QueueState) -> dict:
         "fast_bad_tip": (dict(state.fast_bad_tip)
                          if state.fast_bad_tip is not None else None),
         "fast_waiting": sorted([a, b] for a, b in state.fast_waiting),
+        "queue_tip": state.queue_tip,
     }
 
 
@@ -189,6 +195,7 @@ def from_json(data: Any) -> QueueState:
                            "kind": str(data["fast_bad_tip"]["kind"])}
                           if data.get("fast_bad_tip") else None),
             fast_waiting=[(str(a), str(b)) for a, b in data.get("fast_waiting", [])],
+            queue_tip=str(data["queue_tip"]) if data.get("queue_tip") else None,
         )
     except StateError:
         raise

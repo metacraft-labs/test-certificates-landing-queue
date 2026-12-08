@@ -72,6 +72,7 @@ from landing_queue.batch import Postponed
 from landing_queue.bounces import BounceRecord, from_postponed
 from landing_queue.checks import CandidateChecks
 from landing_queue.collect import Candidate, collect, fetch_commits, fetch_tips
+from landing_queue.docslane import try_docs_lane
 from landing_queue.fastpath import (
     AUDIT_TRIES, HOST_TRIES, FastLanding, audit_one, plugin_paths, read_releases,
     try_fast_path,
@@ -778,11 +779,14 @@ class Queue:
                     pending.append((branch, snapshot))
             failed: set[tuple[str, str]] = set()
             fast = {}
+            if tip == landing_tip:
+                # The queue pushed the landing tip: the docs lane may land on it.
+                self.state.queue_tip = tip
             if batch.get("fast_key_class"):
                 # A fast-path landing the round did not get to record: its
                 # record names its path, and its audit sample is kept.
                 fast[(batch.get("fast_branch", ""), batch.get("fast_snapshot", ""))] = \
-                    batch["fast_key_class"]
+                    (batch.get("fast_lane") or "fast", batch["fast_key_class"])
                 key_ids = [k for k in batch.get("fast_key_ids", "").split(",") if k]
                 if batch.get("fast_sampled") == "1" and not any(
                         item.get("merge") == tip for item in self.state.fast_pending):
@@ -870,7 +874,15 @@ class Queue:
                 candidates = [c for c in candidates
                               if (c.branch, c.snapshot) != (fast_landed.branch,
                                                             fast_landed.snapshot)]
-        if not candidates and runner is not None and fast_landed is None:
+        docs_landed: FastLanding | None = None
+        if candidates and runner is not None and plugin.docs_lane_on:
+            docs_landed = self._docs_lane(runner, plugin, candidates, sessions, checks)
+            if docs_landed is not None:
+                candidates = [c for c in candidates
+                              if (c.branch, c.snapshot) != (docs_landed.branch,
+                                                            docs_landed.snapshot)]
+        if not candidates and runner is not None and fast_landed is None \
+                and docs_landed is None:
             self._audit(runner, plugin, now_dt)
         for item in self.state.fast_pending:
             if not item.get("at"):
@@ -897,6 +909,7 @@ class Queue:
                 if result.landed_tip is not None:
                     # A gate passed on the landing tip and everything under it.
                     self._tip_confirmed()
+                    self.state.queue_tip = result.landed_tip
                 elif self.state.fast_bad_tip is not None:
                     bad_tip = self.state.fast_bad_tip["tip"]
                     known = set(self.state.fast_waiting)
@@ -905,13 +918,18 @@ class Queue:
                         if tip == bad_tip and (branch, snapshot) not in known]
                 for _, kind in result.repairs:
                     self.state.count(f"repairs:{kind}")
-        fast: dict[tuple[str, str], str] = {}
-        if fast_landed is not None:
-            key = (fast_landed.branch, fast_landed.snapshot)
-            fast[key] = fast_landed.key_class
-            result.landed.insert(0, key)
-            if result.landed_tip is None:
-                result.landed_tip = fast_landed.merge
+        fast: dict[tuple[str, str], tuple[str, str]] = {}
+        # The fast path's landing, then the docs lane's, came before the
+        # batch's, in that order.
+        for landed in (docs_landed, fast_landed):
+            if landed is not None:
+                key = (landed.branch, landed.snapshot)
+                fast[key] = (landed.lane, landed.key_class)
+                result.landed.insert(0, key)
+        if result.landed_tip is None:
+            last = docs_landed or fast_landed
+            if last is not None:
+                result.landed_tip = last.merge
         failed: set[tuple[str, str]] = set()
         self._report(result, collected.ineligible, sessions, landing_tip, entries, now, report,
                      failed=failed, fast=fast)
@@ -926,7 +944,7 @@ class Queue:
                 landing_tip: str, entries: Sequence[BranchEntry], now: int,
                 report: RoundReport, judge: bool = True,
                 failed: set[tuple[str, str]] | None = None,
-                fast: Mapping[tuple[str, str], str] | None = None) -> None:
+                fast: Mapping[tuple[str, str], tuple[str, str]] | None = None) -> None:
         config, plugin = self.config, self.plugin
         self._phase("reporting", now)
         self.tick()
@@ -1157,18 +1175,56 @@ class Queue:
             land=lambda tip, base, facts: self._gate(runner, runner.land_verified,
                                                      facts)(tip, base),
             protected=protected,
-            held=frozenset(key for item in [*self.state.fast_pending, *self.state.fast_held,
-                                            *self._bad_landing()]
-                           for key in item.get("key_ids", [])),
+            held=self._held_keys(),
         )
         self._events("fast:", fast.alerts)
         for branch, why in fast.passed_over:
             self._log(f"fast path: {branch} waits for a batch: {why}")
-        landed = fast.landed
+        return self._landed_unchecked(fast.landed)
+
+    def _held_keys(self) -> frozenset[str]:
+        """Keys that land nothing more without a check: behind a landing
+        that awaits its audit, a parked one, or one that left the tip red
+        or timing out."""
+        return frozenset(key for item in [*self.state.fast_pending, *self.state.fast_held,
+                                          *self._bad_landing()]
+                         for key in item.get("key_ids", []))
+
+    def _docs_lane(self, runner: GateRunner, plugin: Plugin, candidates: Sequence[Candidate],
+                   sessions: Mapping[str, str], checks: CandidateChecks) -> FastLanding | None:
+        """Land at most one docs-only candidate on the docs lane."""
+        config = self.config
+        self._phase("docs-lane", int(self._clock()))
+        try:
+            protected = plugin_paths(config.checkout, self._plugin_revision or checks.revision,
+                                     _plugin_commands(plugin))
+        except gitcmd.GitError as error:
+            self._events("docs:", [f"the docs lane is off: cannot read the plug-in's files: "
+                                   f"{error}"])
+            return None
+        docs = try_docs_lane(
+            config.checkout, config.remote, config.landing_branch,
+            lambda: fetch_landing_tip(config.checkout, config.remote, config.landing_branch),
+            self.state.queue_tip, candidates, sessions, plugin, config.keys_path, checks,
+            prepare=self._counted(runner, runner.prepare),
+            land=lambda tip, base, facts: self._gate(runner, runner.land_verified,
+                                                     facts)(tip, base),
+            protected=protected, held=self._held_keys(),
+        )
+        self._events("docs:", docs.alerts)
+        for branch, why in docs.passed_over:
+            self._log(f"docs lane: {branch} waits for a batch: {why}")
+        return self._landed_unchecked(docs.landed)
+
+    def _landed_unchecked(self, landed: FastLanding | None) -> FastLanding | None:
+        """Keep the books of a landing no gate checked (the fast path's, or
+        the docs lane's): its sample for the audit, and the tip it leaves,
+        which no gate has passed."""
         if landed is None:
             return None
         self.state.strikes.landed([landed.snapshot])
-        self.state.count(f"fast_landings:{landed.key_class}")
+        self.state.count(f"{landed.lane}_landings:{landed.key_class}")
+        self.state.queue_tip = landed.merge
         if landed.sampled:
             self.state.fast_pending.append({"merge": landed.merge, "branch": landed.branch,
                                             "key_ids": list(landed.key_ids),
@@ -1590,6 +1646,10 @@ class Queue:
              [(f'{label},key_class="{key.split(":", 1)[1]}"', value)
               for key, value in sorted(self.state.counters.items())
               if key.startswith("fast_landings:")]),
+            ("landing_docs_lane_landings_total", "counter",
+             [(f'{label},key_class="{key.split(":", 1)[1]}"', value)
+              for key, value in sorted(self.state.counters.items())
+              if key.startswith("docs_landings:")]),
             ("landing_fast_path_audits_total", "counter",
              [(f'{label},result="{key.split(":", 1)[1]}"', value)
               for key, value in sorted(self.state.counters.items())

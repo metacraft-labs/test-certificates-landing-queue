@@ -41,6 +41,23 @@ the checks locally can push a certificate with the branch. When the
 certificate covers exactly the tree the queue would land, the queue lands it
 without running those checks again.
 
+The queue checks each certificate's signature itself, against keys it holds
+in its own store: a contributor's key is enrolled when the branch is
+registered. Because those keys belong to the contributors, the queue audits
+a sample of these landings later by running the checks itself, when it has
+nothing else to do. A key whose landing fails its audit is revoked, and
+lands nothing more this way. A landing the audit cannot judge, because the
+host keeps failing, is parked with its keys held, until the operator
+releases it with `landing-queue fast-release`. Until a later batch passes
+on top of such a landing, the queue does not assume the landing branch is
+green: when a check fails there, it checks the landing branch alone first,
+and bounces no one for a failure that was already there.
+
+A plug-in may also open a docs lane. A candidate that changes only the
+documentation paths the plug-in names, and carries a certificate scoped to
+the documentation its checks read, lands at once on a landing tip the queue
+itself pushed, without waiting for a batch.
+
 This repository depends on the test-certificate standard and on nothing else.
 
 ## Project plug-ins

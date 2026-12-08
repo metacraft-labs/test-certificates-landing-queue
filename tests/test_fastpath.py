@@ -36,7 +36,7 @@ PLATFORM = "test-platform"
 CHECK = """\
 import os, subprocess, sys
 open({steps!r}, "a").write("step\\n")
-if os.path.exists("BAD") or os.path.exists("RED"):
+if os.path.exists("BAD") or os.path.exists("RED") or os.path.exists("docs/BAD"):
     sys.exit(2)
 if os.path.exists("NOANSWER"):
     sys.exit(3)  # not a verdict (red_exit is [2]): no answer
@@ -65,6 +65,8 @@ class FastPathFixture(LoopFixture):
     gate_extra = ""
     #: The stand-in verifier's plan shape (fastpath_verifier.py --shape).
     shape = "platforms"
+    #: The docs certificates' scope the stand-in verifier also judges.
+    scope = ""
 
     def setUp(self) -> None:
         super().setUp()
@@ -80,7 +82,7 @@ class FastPathFixture(LoopFixture):
         notify = self.root / "notify.py"
         verify = [sys.executable, str(HERE / "fastpath_verifier.py"), "--base={base}",
                   "--keys={keys}", "--checkout={checkout}", f"--platform={PLATFORM}",
-                  f"--shape={self.shape}"]
+                  f"--shape={self.shape}", f"--scope={self.scope}"]
         self.plugin(f"""\
             landing_branch = "main"
             [gate]

@@ -256,7 +256,7 @@ timeout = "30s"
 class DerivedTableTest(unittest.TestCase):
     def test_no_derived_paths_by_default(self) -> None:
         derived = parse_plugin(MINIMAL).derived
-        self.assertEqual((derived.paths, derived.regenerate, derived.inputs), ((), None, ()))
+        self.assertEqual((derived.paths, derived.regenerate, derived.inputs), ((), None, None))
 
     def test_paths_regenerate_and_inputs(self) -> None:
         plugin = parse_plugin(MINIMAL + """
@@ -290,13 +290,80 @@ inputs = ["tests/"]
             ('paths = ["x"]\nregenerate = []', "derived.regenerate"),
             ('paths = ["x", "x"]\nregenerate = ["g"]', "twice"),
             ('paths = ["x"]\nregenerate = ["g"]\ninputs = ["*.md"]', "glob"),
-            ('paths = [".git/config"]\nregenerate = ["g"]', "cannot be derived"),
-            ('paths = [".gitmodules"]\nregenerate = ["g"]', "cannot be derived"),
-            ('paths = [".landing-queue.toml"]\nregenerate = ["g"]', "cannot be derived"),
+            ('paths = [".git/config"]\nregenerate = ["g"]', "cannot be listed"),
+            ('paths = [".gitmodules"]\nregenerate = ["g"]', "cannot be listed"),
+            ('paths = [".landing-queue.toml"]\nregenerate = ["g"]', "cannot be listed"),
             ('colour = 1', "unknown key 'derived.colour'"),
         ):
             with self.subTest(body=body), self.assertRaises(PluginError) as caught:
                 parse_plugin(MINIMAL + f"[derived]\n{body}\n")
+            self.assertIn(fragment, str(caught.exception))
+
+
+class DocsLaneTableTest(unittest.TestCase):
+    LANE = """
+[gate]
+verify = ["v", "{checkout}"]
+certificate = "pre-commit"
+step = ["check"]
+[derived]
+paths = ["index.txt"]
+regenerate = ["g"]
+inputs = ["src/"]
+[docs_lane]
+paths = ["docs/", "README.md"]
+scope = ["docs", "README.md"]
+"""
+
+    def test_off_by_default(self) -> None:
+        plugin = parse_plugin(MINIMAL)
+        self.assertEqual((plugin.docs_lane.paths, plugin.docs_lane.certificate), ((), "docs"))
+        self.assertFalse(plugin.docs_lane_on)
+
+    def test_on_with_paths_declared_inputs_and_a_verifier(self) -> None:
+        plugin = parse_plugin(MINIMAL + self.LANE)
+        lane = plugin.docs_lane
+        self.assertTrue(plugin.docs_lane_on)
+        self.assertEqual((lane.paths, lane.scope), (("docs/", "README.md"),
+                                                    ("README.md", "docs")))
+        self.assertTrue(lane.covers("docs/a/b.md"))
+        self.assertTrue(lane.covers("README.md"))
+        self.assertFalse(lane.covers("docs"))
+        self.assertFalse(lane.covers("src/x.py"))
+
+    def test_off_without_declared_inputs_or_a_verifier(self) -> None:
+        without_inputs = self.LANE.replace('inputs = ["src/"]\n', "")
+        self.assertFalse(parse_plugin(MINIMAL + without_inputs).docs_lane_on)
+        empty_inputs = self.LANE.replace('inputs = ["src/"]', "inputs = []")
+        self.assertTrue(parse_plugin(MINIMAL + empty_inputs).docs_lane_on,
+                        "declared and empty is declared")
+        without_verify = self.LANE.replace('verify = ["v", "{checkout}"]\n', "")
+        self.assertFalse(parse_plugin(MINIMAL + without_verify).docs_lane_on)
+
+    def test_a_docs_path_among_the_derived_inputs_is_refused(self) -> None:
+        for inputs, docs in (('["docs/"]', '["docs/"]'), ('["docs/x.md"]', '["docs/"]'),
+                             ('["docs/"]', '["docs/a.md"]'), ('["README.md"]', '["README.md"]'),
+                             ('["d/"]', '["d/e/"]')):
+            body = (MINIMAL + "[derived]\npaths = [\"i\"]\nregenerate = [\"g\"]\n"
+                    f"inputs = {inputs}\n[docs_lane]\npaths = {docs}\nscope = [\"docs\"]\n")
+            with self.subTest(inputs=inputs, docs=docs), self.assertRaises(PluginError) as caught:
+                parse_plugin(body)
+            self.assertIn("among derived.inputs", str(caught.exception))
+        parse_plugin(MINIMAL + "[derived]\npaths = [\"i\"]\nregenerate = [\"g\"]\n"
+                     "inputs = [\"docsx/\"]\n[docs_lane]\npaths = [\"docs/\"]\n"
+                     "scope = [\"docs\"]\n")
+
+    def test_docs_lane_is_validated(self) -> None:
+        for body, fragment in (
+            ('paths = ["docs/"]', "docs_lane.scope is required"),
+            ('paths = ["docs/*.md"]\nscope = ["docs"]', "glob"),
+            ('paths = ["docs/"]\nscope = ["docs/"]', "trailing"),
+            ('paths = ["docs/"]\nscope = ["docs"]\ncertificate = ""', "certificate"),
+            ('paths = [".landing-queue.toml"]\nscope = ["docs"]', "cannot be listed"),
+            ('colour = 1', "unknown key 'docs_lane.colour'"),
+        ):
+            with self.subTest(body=body), self.assertRaises(PluginError) as caught:
+                parse_plugin(MINIMAL + f"[docs_lane]\n{body}\n")
             self.assertIn(fragment, str(caught.exception))
 
 

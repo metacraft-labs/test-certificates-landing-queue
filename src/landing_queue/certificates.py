@@ -32,6 +32,7 @@ from __future__ import annotations
 import os
 import platform
 import re
+import tempfile
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -73,6 +74,53 @@ def tree_content_id(checkout: Path, tree: str) -> str:
     if algorithm not in _DIGEST_LENGTH:
         raise gitcmd.GitError(f"{checkout} uses object format {fmt!r}, which has no content id")
     return f"{algorithm}:{tree}"
+
+
+def scoped_tree(checkout: Path, tree: str, scope: tuple[str, ...]) -> str:
+    """The scoped tree of ``tree`` for ``scope``: the tree holding only the
+    in-scope entries, at their full paths (Content-Id §4.1, "Scoped"). A
+    scoped certificate names it as its content, and travels keyed by it
+    (Transport §3). Computed in a temporary index, as the standard does,
+    with literal pathspecs; a scope matching nothing is the empty tree.
+
+    Raises:
+        gitcmd.GitError: git failed.
+    """
+    with tempfile.TemporaryDirectory(prefix="landing-queue-scope-") as tmp:
+        env = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
+        listed = gitcmd.run(checkout, "--literal-pathspecs", "ls-tree", "-r", "-z",
+                            "--full-tree", tree, "--", *scope)
+        if listed.returncode != 0:
+            raise gitcmd.GitError(f"git ls-tree {tree[:12]} failed: "
+                                  f"{gitcmd.text(listed.stderr)}")
+        for args, data in ((("read-tree", "--empty"), None),
+                           (("update-index", "-z", "--index-info"), listed.stdout)):
+            done = gitcmd.run(checkout, *args, input_bytes=data, extra_env=env)
+            if done.returncode != 0:
+                raise gitcmd.GitError(f"git {args[0]} failed: {gitcmd.text(done.stderr)}")
+        return gitcmd.git(checkout, "write-tree", extra_env=env)
+
+
+def scoped_claim(data: Mapping, content_id: str, scope: tuple[str, ...], what: str
+                 ) -> bool | str:
+    """Whether a parsed record is a ``test-certificate.v1`` that claims
+    exactly ``content_id`` within exactly ``scope`` (Standard §3.2.1), with
+    no untracked files there. False when it is another record or another
+    claim; a problem line when it is malformed, or names other content."""
+    if data.get("schema") != SCHEMA:
+        return False
+    cert = data.get("certificate")
+    if not isinstance(cert, dict):
+        return f"{what} has no [certificate] table"
+    vcs = cert.get("vcs")
+    if not isinstance(vcs, dict) or not isinstance(cert.get("targets"), list):
+        return f"{what} lacks targets or [certificate.vcs]"
+    paths = vcs.get("paths")
+    if not isinstance(paths, list) or sorted(set(paths)) != sorted(scope):
+        return False  # another scope's claim
+    if vcs.get("content") != content_id:
+        return f"{what} names content {vcs.get('content')!r}, not {content_id!r}"
+    return vcs.get("untracked") is False
 
 
 def store_roots(environ: Mapping[str, str] | None = None) -> tuple[list[Path], list[str]]:

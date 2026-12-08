@@ -43,12 +43,14 @@ class DerivedSettings:
         paths: The derived paths; a directory ends with ``/``.
         regenerate: The argv that regenerates them, run at the top of the
             gate checkout; ``None`` when the project declares none.
-        inputs: The paths the generator reads (for the docs lane).
+        inputs: The paths the generator reads (for the docs lane), or
+            ``None`` when the project does not declare them, which keeps
+            the docs lane off.
     """
 
     paths: tuple[str, ...] = ()
     regenerate: tuple[str, ...] | None = None
-    inputs: tuple[str, ...] = ()
+    inputs: tuple[str, ...] | None = None
 
     def covers(self, path: str) -> bool:
         """Whether ``path`` (a file path, relative to the top) is derived."""

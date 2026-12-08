@@ -111,7 +111,7 @@ def report_round(
     notice_budget: float = NOTICE_BUDGET,
     extra_records: Sequence[BounceRecord] = (),
     failed: set[tuple[str, str]] | None = None,
-    fast: Mapping[tuple[str, str], str] | None = None,
+    fast: Mapping[tuple[str, str], tuple[str, str]] | None = None,
 ) -> list[str]:
     """Record the round's landings and bounces, and send their notices.
 
@@ -131,9 +131,10 @@ def report_round(
         failed: Receives each ``(branch, snapshot)`` whose landing or bounce
             could not be recorded, so the caller does not count it handled
             and tries again.
-        fast: The landings that took the certificate fast path, each
-            ``(branch, snapshot)`` with the key class it rested on; their
-            records and notices say so.
+        fast: The landings that took the certificate fast path or the docs
+            lane, each ``(branch, snapshot)`` with its path (``fast`` or
+            ``docs``) and the key class it rested on; their records and
+            notices say so.
         notice_budget: Seconds all the notices together may take. Each
             may take the plug-in's timeout twice (the session, then its
             manager), so a notifier that hangs would otherwise hold the
@@ -172,17 +173,19 @@ def report_round(
             if failed is not None:
                 failed.add((branch, snapshot))
             continue
-        key_class = (fast or {}).get((branch, snapshot))
+        path, key_class = (fast or {}).get((branch, snapshot), (None, None))
         try:
             record_landing(store, repo, branch, snapshot, merge, now,
-                           path="fast" if key_class else None, key_class=key_class)
+                           path=path, key_class=key_class)
         except (RegistryError, StoreError, ValueError) as error:
             alerts.append(f"cannot record the landing of {branch} at {snapshot[:12]}: {error}")
             if failed is not None:
                 failed.add((branch, snapshot))
             continue
         how = (f" on the certificate fast path ({key_class} key), with no check run by the "
-               "queue" if key_class else "")
+               "queue" if path == "fast" else
+               f" on the docs lane ({key_class} key), with no check run by the queue"
+               if path == "docs" else "")
         tell(branch, f"{repo}: {branch} at {snapshot[:12]} landed on {landing_branch} as "
                      f"{merge[:12]}{how}", "its landing")
 

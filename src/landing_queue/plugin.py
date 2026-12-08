@@ -65,6 +65,7 @@ _SCHEMA: dict[str, frozenset[str] | None] = {
     "diagnostics": frozenset({"patterns"}),
     "notify": frozenset({"command", "timeout"}),
     "derived": frozenset({"paths", "regenerate", "inputs"}),
+    "docs_lane": frozenset({"paths", "scope", "certificate"}),
     # Arrays of tables, validated in _repairs and _candidate_checks.
     "repair": None,
     "candidate_check": None,
@@ -139,6 +140,9 @@ class Plugin:
             records are written either way. See :mod:`landing_queue.notices`.
         candidate_checks: The candidate checks (``[[candidate_check]]``),
             in the file's order (Q14). See :mod:`landing_queue.checks`.
+        docs_lane: The docs lane (``[docs_lane]``). See
+            :mod:`landing_queue.docslane`; :attr:`docs_lane_on` says
+            whether it is on.
     """
 
     landing_branch: str
@@ -153,6 +157,40 @@ class Plugin:
     derived: DerivedSettings = field(default_factory=DerivedSettings)
     repairs: tuple[RepairRule, ...] = ()
     candidate_checks: tuple[CandidateCheck, ...] = ()
+    docs_lane: DocsLaneSettings = field(default_factory=lambda: DocsLaneSettings())
+
+    @property
+    def docs_lane_on(self) -> bool:
+        """Whether the docs lane runs: it names docs paths, the derived
+        paths' inputs are declared (so a docs-only change provably leaves
+        them as they are), and a verifier can judge its certificates."""
+        return (bool(self.docs_lane.paths) and self.derived.inputs is not None
+                and self.gate.verify is not None)
+
+
+@dataclass(frozen=True)
+class DocsLaneSettings:
+    """The plug-in's ``[docs_lane]`` table.
+
+    Attributes:
+        paths: The docs paths: a candidate changing only these may take the
+            lane. Exact paths; a directory ends with ``/``.
+        scope: The scope of the docs certificates (Standard §3.2.1): the
+            paths the ``docs`` check set reads, as the repository declares
+            the scope (Tooling §3.1). A scoped certificate travels keyed by
+            its scoped tree (Transport §3), which only the scope computes.
+        certificate: The target a docs certificate names.
+    """
+
+    paths: tuple[str, ...] = ()
+    scope: tuple[str, ...] = ()
+    certificate: str = "docs"
+
+    def covers(self, path: str) -> bool:
+        """Whether ``path`` (a file path, relative to the top) is a docs
+        path."""
+        return any(path == entry if not entry.endswith("/") else path.startswith(entry)
+                   for entry in self.paths)
 
 
 def load_plugin(repo: Path, revision: str) -> Plugin:
@@ -264,10 +302,12 @@ def parse_plugin(text: str) -> Plugin:
             "the hold would lapse while a gate runs"
         )
 
+    derived = _derived(data.get("derived", {}))
     return Plugin(
         diagnostics=_diagnostics(data.get("diagnostics", {})),
         notify=_notify(data.get("notify")),
-        derived=_derived(data.get("derived", {})),
+        derived=derived,
+        docs_lane=_docs_lane(data.get("docs_lane", {}), derived),
         repairs=_repairs(data.get("repair", [])),
         candidate_checks=_candidate_checks(data.get("candidate_check", [])),
         landing_branch=landing_branch,
@@ -316,9 +356,42 @@ def _path_list(name: str, value: Any) -> tuple[str, ...]:
     for path in value:
         top = path.split("/", 1)[0]
         if top == ".git" or path in (PLUGIN_FILE, ".gitmodules"):
-            raise PluginError(f"{name}: {path!r} cannot be derived: it is git's own, the "
+            raise PluginError(f"{name}: {path!r} cannot be listed: it is git's own, the "
                               "plug-in, or the submodule list")
     return tuple(value)
+
+
+def _docs_lane(table: dict[str, Any], derived: DerivedSettings) -> DocsLaneSettings:
+    """The ``[docs_lane]`` table. A docs path among the derived paths'
+    inputs is refused: a docs-only change would then change what
+    regeneration makes, which the lane never runs (§3.6)."""
+    paths = _path_list("docs_lane.paths", table.get("paths", []))
+    scope = _path_list("docs_lane.scope", table.get("scope", []))
+    if any(path.endswith("/") for path in scope):
+        raise PluginError("docs_lane.scope: a scope path names a file or a directory without a "
+                          "trailing '/' (Standard §3.2.1)")
+    if paths and not scope:
+        raise PluginError("docs_lane.scope is required with docs_lane.paths: it is the docs "
+                          "certificates' scope, which finds them")
+    certificate = table.get("certificate", "docs")
+    if not isinstance(certificate, str) or not certificate:
+        raise PluginError("docs_lane.certificate must be a non-empty string")
+    for path in paths:
+        for source in derived.inputs or ():
+            if _overlap(path, source):
+                raise PluginError(f"docs_lane.paths: {path!r} is among derived.inputs "
+                                  f"({source!r}); a docs-only change would change what "
+                                  "regeneration makes")
+    return DocsLaneSettings(paths, tuple(sorted(scope)), certificate)
+
+
+def _overlap(one: str, other: str) -> bool:
+    """Whether two exact paths (a directory ending with ``/``) share a file."""
+    def inside(path: str, entry: str) -> bool:
+        return path == entry or (entry.endswith("/") and path.startswith(entry))
+    return inside(one, other) or inside(other, one) or (
+        one.endswith("/") and other.endswith("/") and (one.startswith(other)
+                                                       or other.startswith(one)))
 
 
 def _repairs(value: Any) -> tuple[RepairRule, ...]:
@@ -381,7 +454,8 @@ def _derived(table: dict[str, Any]) -> DerivedSettings:
     paths = _path_list("derived.paths", table["paths"]) if "paths" in table else ()
     regenerate = (_command("derived.regenerate", table["regenerate"])
                   if "regenerate" in table else None)
-    inputs = _path_list("derived.inputs", table["inputs"]) if "inputs" in table else ()
+    # None: undeclared, which keeps the docs lane off (§3.6).
+    inputs = _path_list("derived.inputs", table["inputs"]) if "inputs" in table else None
     if paths and regenerate is None:
         raise PluginError("derived.regenerate is required with derived.paths")
     if regenerate is not None and not paths:

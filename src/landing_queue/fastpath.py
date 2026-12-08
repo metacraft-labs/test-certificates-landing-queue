@@ -131,6 +131,8 @@ class FastLanding:
         key_class: ``session`` when any of them is a session key, else
             ``protected``: the weakest assurance the landing rests on.
         sampled: Whether the audit re-checks it.
+        lane: ``fast`` (the certificate fast path) or ``docs`` (the docs
+            lane, :mod:`landing_queue.docslane`).
     """
 
     branch: str
@@ -139,6 +141,7 @@ class FastLanding:
     key_ids: tuple[str, ...]
     key_class: str
     sampled: bool
+    lane: str = "fast"
 
 
 @dataclass
@@ -355,18 +358,35 @@ def _ineligible(checkout: Path, base: str, candidate: Candidate, public: Mapping
     if touched:
         return (f"it changes {', '.join(touched)}, which the plug-in is or runs: only a "
                 "batch's check may land that")
-    # Only records that could cover the landing count: they name the
-    # certificate target and say passed. Another target's record, or a
-    # failed one, is not a claim the landing rests on, and its signer must
-    # not answer for the landing in the audit (the separate review).
-    # The signature budget is spent only on records naming a key the store
-    # holds as active: anyone who can push the notes ref could otherwise
-    # bury a session's record behind MAX_RECORDS made-up ones.
-    enrolled = {*public, *(waiting or {})}
-    claims = [record for record in found.records
+    signed = signed_claims(found.records, target, public, waiting or {}, "whole-tree")
+    if isinstance(signed, str):
+        return signed
+    return tree, tuple(signed)
+
+
+def signed_claims(records: Sequence[str], target: str | None, public: Mapping[str, str],
+                  waiting: Mapping[str, str], kind: str) -> str | tuple[tuple[str, str], ...]:
+    """Each of ``records`` (already tied to the content the landing would
+    have) that says ``target`` passed and whose signature verifies with an
+    active key not held, with that key; or why there is none.
+
+    Only records that could cover the landing count: they name the target
+    and say passed. Another target's record, or a failed one, is not a
+    claim the landing rests on, and its signer must not answer for the
+    landing in the audit (the separate review). The signature budget
+    (:data:`MAX_RECORDS`) is spent only on records naming a key the store
+    holds as active: anyone who can push the notes ref could otherwise bury
+    a session's record behind made-up ones. ``kind`` names the records in
+    the reason (``whole-tree``, ``scoped docs``).
+
+    Raises:
+        signatures.SignatureError: signatures cannot be checked here.
+    """
+    enrolled = {*public, *waiting}
+    claims = [record for record in records
               if _claims(record, target) and _key_id(record) in enrolled]
     if not claims:
-        return ("no whole-tree certificate on its tree claims the check passed under a key "
+        return (f"no {kind} certificate on its tree claims the check passed under a key "
                 "active in the queue's store")
     claims = claims[:MAX_RECORDS]
     signed: list[tuple[str, str]] = []
@@ -381,7 +401,7 @@ def _ineligible(checkout: Path, base: str, candidate: Candidate, public: Mapping
                     "or timing out")
         return ("no certificate on its tree carries a signature that verifies with a key "
                 "active in the queue's store")
-    return tree, tuple(signed)
+    return tuple(signed)
 
 
 def _field(record: str, name: str) -> str | None:
@@ -443,13 +463,16 @@ def plugin_paths(checkout: Path, revision: str, commands: Sequence[Sequence[str]
 def _verify(checkout: Path, base: str, candidate: Candidate, tree: str,
             records: tuple[str, ...], settings: GateSettings, keys_path: Path,
             checks: CandidateChecks, prepare: Callable[[str, str], GateOutcome],
-            result: FastResult) -> frozenset[str] | None | str | bool:
+            result: FastResult, commit: str | None = None, target: str | None = None
+            ) -> frozenset[str] | None | str | bool:
     """The platforms the verifier judged (``None`` in that set's place when
-    it names none: wrapped as ``True``) when it finds the candidate's tree
-    covered; why not, when it does not; ``None`` when the verifier, or the
-    queue, failed."""
+    it names none: wrapped as ``True``) when it finds ``target`` (the
+    certificate target by default) covered on ``commit`` (the candidate's
+    snapshot by default), checked out in the gate checkout with the
+    ``records`` published on ``tree``; why not, when it does not; ``None``
+    when the verifier, or the queue, failed."""
     result.steps += 1
-    prepared = prepare(candidate.snapshot, base)
+    prepared = prepare(commit or candidate.snapshot, base)
     if prepared.kind != PREPARED:
         return (f"it could not be checked out with its siblings ({prepared.kind} "
                 f"{prepared.detail}: {prepared.message})")
@@ -468,7 +491,7 @@ def _verify(checkout: Path, base: str, candidate: Candidate, tree: str,
     except subprocess.TimeoutExpired:
         result.alerts.append(f"the fast path's verifier ran longer than {VERIFY_TIMEOUT:g} s")
         return None
-    answer, why = covered(output, settings.certificate or "")
+    answer, why = covered(output, target or settings.certificate or "")
     if answer:
         judged = judged_platforms(output)
         # None: the plan names no platforms at all (a top-level skip). An

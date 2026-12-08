@@ -102,5 +102,57 @@ class StoreTest(unittest.TestCase):
                 find_covering(cid, "pre-commit", self.env)
 
 
+
+class ScopedTreeTest(unittest.TestCase):
+    """Content-Id §4.1, "Scoped": the in-scope entries at their full paths."""
+
+    def test_the_scoped_tree_keeps_full_paths_and_only_the_scope(self) -> None:
+        from gitfixture import git
+        from landing_queue.certificates import scoped_tree
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git(repo, "init", "--quiet")
+            for path in ("docs/a.md", "docs/sub/b.md", "src/db/x.py", "README.md", "d*cs"):
+                (repo / path).parent.mkdir(parents=True, exist_ok=True)
+                (repo / path).write_text(path + "\n")
+            git(repo, "add", ".")
+            tree = git(repo, "write-tree")
+            staged = git(repo, "status", "--porcelain")
+            scoped = scoped_tree(repo, tree, ("docs", "README.md"))
+            self.assertEqual(git(repo, "ls-tree", "-r", "--name-only", scoped).split(),
+                             ["README.md", "docs/a.md", "docs/sub/b.md"])
+            self.assertNotEqual(scoped, git(repo, "rev-parse", f"{tree}:docs"))
+            # A literal path, not a pattern; no match is the empty tree.
+            self.assertEqual(git(repo, "ls-tree", "-r", "--name-only",
+                                 scoped_tree(repo, tree, ("d*cs",))).split(), ["d*cs"])
+            self.assertEqual(scoped_tree(repo, tree, ("nowhere",)),
+                             "4b825dc642cb6eb9a060e54bf8d69288fbee4904")
+            self.assertEqual(git(repo, "status", "--porcelain"), staged,
+                             "the repository's own index was touched")
+
+
+class ScopedClaimTest(unittest.TestCase):
+    def test_a_scoped_claim_names_exactly_the_scope_and_content(self) -> None:
+        from landing_queue.certificates import scoped_claim
+        content = "git-tree-sha1:" + "1" * 40
+
+        def record(paths, content=content, untracked=False):
+            return {"schema": "test-certificate.v1",
+                    "certificate": {"targets": ["docs"],
+                                    "vcs": {"paths": paths, "content": content,
+                                            "untracked": untracked}}}
+
+        self.assertIs(scoped_claim(record(["docs"]), content, ("docs",), "r"), True)
+        self.assertIs(scoped_claim(record(["docs", "docs"]), content, ("docs",), "r"), True)
+        self.assertIs(scoped_claim(record(["docs", "x"]), content, ("docs",), "r"), False)
+        self.assertIs(scoped_claim(record([]), content, ("docs",), "r"), False)
+        self.assertIs(scoped_claim(record(None), content, ("docs",), "r"), False)
+        self.assertIs(scoped_claim(record(["docs"], untracked=True), content, ("docs",), "r"),
+                      False)
+        self.assertIn("names content", scoped_claim(
+            record(["docs"], content="git-tree-sha1:" + "2" * 40), content, ("docs",), "r"))
+        self.assertIs(scoped_claim({"schema": "other"}, content, ("docs",), "r"), False)
+
+
 if __name__ == "__main__":
     unittest.main()
