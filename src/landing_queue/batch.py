@@ -256,9 +256,10 @@ def build_batch(
         deadline: A :func:`time.monotonic` time after which no further
             candidate is started; those left go to ``rest``. It bounds the
             merge phase of a round as a whole, since each candidate's
-            submodule fetches have only their own budget. Candidate checks
-            are bounded by it too: none starts after it, each is stopped at
-            it, and a candidate whose checks it cut short goes to ``rest``.
+            submodule fetches have only their own budget. No candidate check
+            starts after it either (one already running gets its whole
+            timeout), and a candidate whose checks it cut short goes to
+            ``rest``.
         derived: The plug-in's derived paths: a candidate whose conflicts
             are all in them is merged, with the tip's content for them
             (:mod:`landing_queue.derived`).

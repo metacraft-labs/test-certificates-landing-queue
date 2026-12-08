@@ -48,7 +48,10 @@ and tree the batch is built from is there. So:
 
 A check reads the candidate through git and runs none of its code, so it
 runs in the queue's process, outside the gate's wrap, under
-:data:`CHECK_TIMEOUT`. Its process group is ended when it finishes.
+:data:`CHECK_TIMEOUT`. Its process group is ended when it finishes. No
+check starts after the round's merge deadline; the queue's watchdog is
+ticked before each. Cleaning ignored files means a check keeps no build
+cache between runs: checks are meant to read a few objects, not to build.
 
 Exit status
 -----------
@@ -69,7 +72,7 @@ import os
 import shutil
 import signal
 import subprocess
-import tempfile
+import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -201,8 +204,8 @@ class CandidateChecks:
         as ``tree``; the first refusal, or ``None`` when all pass.
 
         Args:
-            deadline: A time on :attr:`clock` by which the checks must have
-                answered: none starts after it, and each is stopped at it.
+            deadline: A time on :attr:`clock` after which no check starts;
+                one already running gets its whole timeout.
 
         Raises:
             CheckError: a check gave no answer. Later checks are not run.
@@ -230,22 +233,20 @@ class CandidateChecks:
              deadline: float | None) -> CheckFailure | None:
         argv = [substitute(argument, values) for argument in check.command]
         self._tick()
-        timeout = self.timeout
-        if deadline is not None:
-            left = deadline - self._clock()
-            if left <= 0:
-                raise OutOfTime(f"no time left for the candidate check {check.name!r}")
-            timeout = min(timeout, left)
+        # No check starts after the deadline; one that has started gets its
+        # whole timeout, so a check that hangs always ends as the queue's
+        # error, alerted, and never as a candidate that silently runs out
+        # of time every round (the separate review). The overrun is one
+        # timeout at most, and the watchdog was ticked just before.
+        if deadline is not None and deadline - self._clock() <= 0:
+            raise OutOfTime(f"no time left for the candidate check {check.name!r}")
         self._at_revision(check)
         try:
-            status, output = _run_capped(argv, self.repository, timeout)
+            status, output = _run_capped(argv, self.repository, self.timeout)
         except OSError as error:
             raise CheckError(f"the candidate check {check.name!r} cannot start: {error}") \
                 from None
         except subprocess.TimeoutExpired:
-            if timeout < self.timeout:
-                raise OutOfTime(f"the round ran out of time during the candidate check "
-                                f"{check.name!r}") from None
             raise CheckError(f"the candidate check {check.name!r} ran longer than "
                              f"{self.timeout:g} s") from None
         finally:
@@ -284,9 +285,12 @@ class CandidateChecks:
                              f"the candidate check {check.name!r}")
 
     def _prepare(self) -> None:
-        """Make the checks' repository, or check that it is one: a
+        """Make the checks' repository, or check that it is still one: a
         repository at :attr:`repository` whose only alternate is the gate
-        checkout's object store.
+        checkout's object store, whose configuration is exactly
+        :data:`_CONFIG`, and which has no hooks and no attributes of its
+        own. Anything else is made afresh, so nothing written into it
+        (a ``core.fsmonitor``, a hook) runs in the queue's process.
 
         Raises:
             gitcmd.GitError: git failed.
@@ -294,9 +298,14 @@ class CandidateChecks:
         """
         objects = Path(gitcmd.git(self.source, "rev-parse", "--path-format=absolute",
                                   "--git-common-dir")) / "objects"
-        alternates = self.repository / ".git" / "objects" / "info" / "alternates"
+        git_dir = self.repository / ".git"
+        alternates = git_dir / "objects" / "info" / "alternates"
         try:
-            ours = alternates.read_text() == f"{objects}\n"
+            ours = (alternates.read_text() == f"{objects}\n"
+                    and (git_dir / "config").read_text() == _CONFIG
+                    and not git_dir.joinpath("hooks").exists()
+                    and not git_dir.joinpath("info", "attributes").exists()
+                    and not git_dir.is_symlink())
         except OSError:
             ours = False
         if ours:
@@ -309,6 +318,14 @@ class CandidateChecks:
             raise gitcmd.GitError(f"cannot make {self.repository}: {gitcmd.text(done.stderr)}")
         alternates.parent.mkdir(parents=True, exist_ok=True)
         alternates.write_text(f"{objects}\n")
+        (git_dir / "config").write_text(_CONFIG)
+        shutil.rmtree(git_dir / "hooks", ignore_errors=True)
+
+
+#: The checks' repository's whole configuration; the user's and the
+#: system's still apply, as in any repository of the queue's user.
+_CONFIG = ("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n"
+           "\tlogallrefupdates = false\n")
 
 
 def _run_capped(argv: list[str], cwd: Path, timeout: float) -> tuple[int, list[str]]:
@@ -316,27 +333,42 @@ def _run_capped(argv: list[str], cwd: Path, timeout: float) -> tuple[int, list[s
     :data:`OUTPUT_BYTES` of its output (standard output and standard error,
     interleaved), as lines.
 
-    The output goes to an anonymous file, so a check that prints a lot (a
-    candidate's large blob, say) never fills the queue's memory. The group
-    is ended when the command finishes, so nothing it started outlives it.
+    The output is read from a pipe as it comes; the first bytes are kept
+    and the rest is discarded, so a check that prints without end (a
+    candidate's large blob, say) fills neither the queue's memory nor its
+    disk. The group is ended when the command finishes, so nothing it
+    started outlives it.
 
     Raises:
         OSError: the command could not be started.
         subprocess.TimeoutExpired: it ran longer than ``timeout``.
     """
-    with tempfile.TemporaryFile() as output:
-        process = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=output,
-                                   stderr=subprocess.STDOUT, env=gitcmd.git_env(cwd),
-                                   start_new_session=True)
+    process = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, env=gitcmd.git_env(cwd),
+                               start_new_session=True)
+    kept = bytearray()
+
+    def drain() -> None:
+        stream = process.stdout
         try:
-            status = process.wait(timeout=timeout)
-        except BaseException:
-            _end_group(process)
-            raise
+            while chunk := stream.read1(65536):
+                if len(kept) < OUTPUT_BYTES:
+                    kept.extend(chunk[:OUTPUT_BYTES - len(kept)])
+        except (OSError, ValueError):
+            pass
+
+    reader = threading.Thread(target=drain, name="candidate-check-output", daemon=True)
+    reader.start()
+    try:
+        status = process.wait(timeout=timeout)
+    finally:
         _end_group(process)
-        output.seek(0)
-        data = output.read(OUTPUT_BYTES)
-    return status, gitcmd.text(data).splitlines()
+        # The group is gone, so the pipe is at its end; a process that left
+        # the group could still hold it, and is not waited for.
+        reader.join(timeout=5.0)
+        if not reader.is_alive():
+            process.stdout.close()
+    return status, gitcmd.text(bytes(kept)).splitlines()
 
 
 def _end_group(process: subprocess.Popen) -> None:

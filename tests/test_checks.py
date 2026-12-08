@@ -407,6 +407,37 @@ class IsolationTest(ChecksFixture):
         self.assertEqual(seen.read_text(), "{print} " + self.base())
 
 
+    def test_what_a_check_starts_does_not_outlive_it(self) -> None:
+        late = self.root / "late"
+        checks = self.checks([CandidateCheck("bg", ("sh", "-c", f"(sleep 2; touch {late}) &"))])
+        batch = self.build([self.candidate("a", {"x": "a\n"})], checks)
+        self.assertEqual([m.branch for m in batch.merged], ["a"])
+        import time
+        time.sleep(3)
+        self.assertFalse(late.exists(), "a check's background child outlived it")
+
+    def test_configuration_written_into_the_checks_repository_is_undone(self) -> None:
+        # Something with the queue's user writes a program into the checks'
+        # repository between rounds: its configuration, or a hook.
+        ran = self.root / "ran"
+        self.build([self.candidate("a", {"x": "a\n"})])
+        for n, plant in enumerate(("config", "hook")):
+            with self.subTest(plant):
+                if plant == "config":
+                    git(self.root / "checks", "config", "core.hooksPath", str(self.root / "h"))
+                    hooks = self.root / "h"
+                else:
+                    hooks = self.root / "checks" / ".git" / "hooks"
+                hooks.mkdir(exist_ok=True)
+                (hooks / "post-checkout").write_text(f"#!/bin/sh\ntouch {ran}\n")
+                (hooks / "post-checkout").chmod(0o755)
+                b = self.candidate(f"b{n}", {f"y{n}": "b\n"}, n + 1)
+                batch = self.build([b])
+                self.assertEqual([m.branch for m in batch.merged], [f"b{n}"])
+                self.assertFalse(ran.exists(), f"a {plant} written into the checks' "
+                                               "repository ran")
+
+
 class DerivedChecksTest(ChecksFixture):
     """judge_against gives the checks the merge with its derived paths
     completed, as the merge itself does."""
@@ -451,18 +482,32 @@ class TimeTest(ChecksFixture):
         # the candidate never reaches the checks at all.
         self.assertEqual((batch.merged, batch.postponed, [c.branch for c in batch.rest]),
                          ((), (), ["b"]))
+        # Within the merge phase's own deadline, but past it by the time the
+        # check would start: left for later, not run, not an error.
+        c = self.candidate("c", {"y": "c\n"})
+        runs = self.check_runs()
+        batch = build_batch(self.gate, self.base(), [c], self.sessions, "main", 4,
+                            self.root / "cache", checks=self.checks(clock=lambda: 1e12),
+                            deadline=time.monotonic() + 3600)
+        self.assertEqual((batch.merged, batch.postponed, [x.branch for x in batch.rest]),
+                         ((), (), ["c"]))
+        self.assertEqual(self.check_runs(), runs)
 
-    def test_a_check_cut_short_by_the_deadline_leaves_the_candidate_for_later(self) -> None:
+    def test_a_started_check_runs_to_its_timeout_and_later_ones_wait(self) -> None:
+        # A check that hangs past the deadline ends as the queue's error,
+        # alerted, never as a candidate silently out of time every round;
+        # the next candidate's checks do not start (the separate review).
         import time
         (self.flags / "SLOW").write_text("")
         a = self.candidate("a", {"README": "a\n"})
+        b = self.candidate("b", {"x": "b\n"}, 1)
         started = time.monotonic()
-        batch = build_batch(self.gate, self.base(), [a], self.sessions, "main", 4,
-                            self.root / "cache", checks=self.checks(),
-                            deadline=time.monotonic() + 2)
+        batch = build_batch(self.gate, self.base(), [a, b], self.sessions, "main", 4,
+                            self.root / "cache", checks=self.checks(timeout=3),
+                            deadline=time.monotonic() + 1)
         self.assertLess(time.monotonic() - started, 20)
-        self.assertEqual((batch.merged, batch.postponed, batch.left_out), ((), (), ()))
-        self.assertEqual([c.branch for c in batch.rest], ["a"])
+        self.assertEqual([(p.branch, p.kind) for p in batch.postponed], [("a", "check-error")])
+        self.assertEqual([c.branch for c in batch.rest], ["b"])
 
     def test_each_check_ticks(self) -> None:
         ticks = []
@@ -649,10 +694,16 @@ class PostponedTest(unittest.TestCase):
         _, alerts = judge_postponed(state, items, 1000)
         self.assertEqual(len(alerts), 1)
         # An hour waiting on a broken check is not held against the
-        # snapshot: its first git failure afterwards starts its own clock.
+        # snapshot: its first git failure afterwards starts its own clock,
+        # also when an earlier git failure had started one before.
         later = Postponed("a", "1" * 40, "git merge-tree timed out", "git-failure")
         bounce, _ = judge_postponed(state, [later], 1000 + POSTPONE_LIMIT)
         self.assertEqual(bounce, [])
+        state = QueueState(arrivals={("a", "1" * 40): T0})
+        judge_postponed(state, [later], 1000)
+        judge_postponed(state, items[:1], 1000 + POSTPONE_LIMIT // 2)
+        bounce, _ = judge_postponed(state, [later], 1000 + POSTPONE_LIMIT)
+        self.assertEqual(bounce, [], "the earlier clock was not restarted")
 
 
 class CheckErrorTest(ChecksFixture):
