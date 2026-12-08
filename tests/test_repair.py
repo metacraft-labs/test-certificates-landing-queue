@@ -34,6 +34,8 @@ class RepairFixture(unittest.TestCase):
     refusal = REFUSAL
     #: Whether the repair command really repairs.
     repair_works = True
+    #: The gate's ceiling, which the repair step has too.
+    timeout = 600
 
     def setUp(self) -> None:
         pin_git_environment()
@@ -53,6 +55,22 @@ class RepairFixture(unittest.TestCase):
                                   text=True).stdout.strip()
             open({str(self.ran)!r}, "a").write(head + "\\n")
             print("building the engine")
+            import os, signal, sys, time
+            root = {str(self.root)!r}
+            if os.path.exists(os.path.join(root, "REPAIR_DIRTY")):
+                open("left-behind.txt", "w").write("x\\n")
+                subprocess.run(["git", "config", "core.planted", "yes"], check=True)
+            if os.path.exists(os.path.join(root, "REPAIR_SLOW")):
+                time.sleep(30)
+            if os.path.exists(os.path.join(root, "REPAIR_KILL")):
+                os.kill(os.getpid(), signal.SIGKILL)
+            if os.path.exists(os.path.join(root, "REPAIR_FORGE")):
+                import json
+                args = open(f"/proc/{{os.getppid()}}/cmdline").read().split("\\0")
+                status = args[args.index("--status") + 1]
+                open(status, "a").write(json.dumps({{"event": "result", "outcome":
+                                                    {{"kind": "queue-error"}}}}) + "\\n")
+                os.kill(os.getppid(), signal.SIGKILL)
             if {self.repair_works!r}:
                 open({str(self.marker)!r}, "w").write("built\\n")
         """))
@@ -62,6 +80,7 @@ class RepairFixture(unittest.TestCase):
             landing_branch = "main"
             [gate]
             step = {json.dumps([sys.executable, str(check)])}
+            timeout = {self.timeout}
             infra_patterns = ['^(?P<hook>envelope): unsupported']
 
             [[repair]]
@@ -103,12 +122,12 @@ class RepairFixture(unittest.TestCase):
         return GateRunner(self.gate, "origin", "main", plugin.gate, None, self.root / "work",
                           lambda line: None, poll=0.05)
 
-    def land(self, candidates, strikes: Strikes | None = None):
+    def land(self, candidates, strikes: Strikes | None = None, tried=None):
         runner = self.runner()
         plugin = load_plugin(self.gate, self.base())
         return land(self.gate, runner.run, candidates, self.sessions, "main", 4,
                     self.root / "cache", strikes or Strikes(), repairs=plugin.repairs,
-                    repair=runner.repair)
+                    repair=runner.repair, repairs_tried=tried)
 
     def repairs_run(self) -> list[str]:
         return self.ran.read_text().split() if self.ran.exists() else []
@@ -135,23 +154,36 @@ class RepairLandingTest(RepairFixture):
     def test_a_known_refusal_is_repaired_and_the_batch_gated_again(self) -> None:
         a = self.candidate("a")
         b = self.candidate("b", 1)
+        base = self.base()
         result = self.land([a, b])
         self.assertEqual([x for x, _ in result.landed], ["a", "b"])
         self.assertEqual(result.repairs, [("unsupported interface envelope version", REPAIRED)])
-        self.assertEqual(len(self.repairs_run()), 1)
+        self.assertEqual(self.repairs_run(), [base], "the repair ran on the landing tip")
         self.assertEqual(result.bounces, [])
 
 
 class RepairThatDoesNotHelpTest(RepairFixture):
     repair_works = False
 
-    def test_a_repair_runs_at_most_once_per_batch(self) -> None:
+    def test_a_repair_that_does_not_help_runs_once_per_landing_tip(self) -> None:
         a = self.candidate("a")
-        result = self.land([a])
-        self.assertEqual(len(self.repairs_run()), 1, "one repair, not one per gate")
-        self.assertEqual(result.landed, [])
-        self.assertEqual(result.bounces, [], "an infrastructure refusal bounces no one")
+        b = self.candidate("b", 1)
+        strikes = Strikes()
+        tried: dict[str, str] = {}
+        result = self.land([a, b], strikes, tried)
+        self.assertEqual(len(self.repairs_run()), 1, "one repair, not one per sub-batch")
+        self.assertEqual((result.landed, result.bounces), ([], []))
         self.assertEqual(result.outcome.kind, NO_VERDICT)
+        self.assertEqual(strikes.no_verdict, {}, "no candidate is struck for the host")
+        self.assertTrue(any("nobody is judged" in line for line in result.alerts))
+        # The next round, on the same landing tip: no second repair.
+        again = self.land([a, b], strikes, tried)
+        self.assertEqual(len(self.repairs_run()), 1)
+        self.assertEqual((again.bounces, strikes.no_verdict), ([], {}))
+        # Once the landing tip moves, the repair runs again.
+        self.scratch.commit_on_origin("proj", "other.txt", "moved\n")
+        self.land([a, b], strikes, tried)
+        self.assertEqual(len(self.repairs_run()), 2)
 
 
 class RepairNeverRedTest(RepairFixture):
@@ -202,6 +234,101 @@ class RepairLoopTest(RepairFixture):
         report = queue.round()
         self.assertEqual([x for x, _ in report.landed], ["a"])
         self.assertIn('landing_repairs_total{repo="proj",result="repaired"} 1', metrics.read_text())
+
+
+class RepairScopeTest(RepairFixture):
+    """What a repair rule matches, and what the repair step leaves."""
+
+    def test_a_red_check_printing_the_pattern_is_still_red(self) -> None:
+        # The check itself fails, printing the refusal's words: a candidate's
+        # failing test, not the push's refusal.
+        check = self.root / "check.py"
+        check.write_text("print('unsupported interface envelope version 7')\n"
+                         "raise SystemExit(1)\n")
+        self.marker.write_text("built\n")  # the push would be accepted
+        a = self.candidate("a")
+        result = self.land([a])
+        self.assertEqual([(x.candidate.branch, x.reason) for x in result.bounces], [("a", "red")])
+        self.assertEqual(result.repairs, [])
+        self.assertEqual(self.repairs_run(), [])
+
+    def test_the_repair_leaves_the_checkout_and_git_as_they_were(self) -> None:
+        (self.root / "REPAIR_DIRTY").write_text("x")
+        base = self.base()
+        outcome = self.runner().repair(base, 0)
+        self.assertEqual(outcome.kind, REPAIRED)
+        self.assertEqual(git(self.gate, "status", "--porcelain", "--untracked-files=all"), "")
+        planted = __import__("subprocess").run(["git", "config", "core.planted"], cwd=self.gate,
+                                               capture_output=True, text=True).stdout.strip()
+        self.assertEqual(planted, "")
+
+    def test_a_killed_repair_is_no_verdict(self) -> None:
+        (self.root / "REPAIR_KILL").write_text("x")
+        outcome = self.runner().repair(self.base(), 0)
+        self.assertEqual((outcome.kind, outcome.detail), (NO_VERDICT, "killed"))
+
+    def test_a_forged_queue_error_from_the_repair_is_no_verdict(self) -> None:
+        import dataclasses
+        (self.root / "REPAIR_FORGE").write_text("x")
+        plugin = load_plugin(self.gate, self.base())
+        settings = dataclasses.replace(plugin.gate, wrap=("sh", "-c", '"$@"; exit 0', "wrap"))
+        runner = GateRunner(self.gate, "origin", "main", settings, None, self.root / "work",
+                            lambda line: None, poll=0.05)
+        self.assertEqual(runner.repair(self.base(), 0).kind, NO_VERDICT)
+
+    def test_a_repair_takes_no_hold(self) -> None:
+        from landing_queue.hold import HoldKeeper, HoldSettings
+        plugin = load_plugin(self.gate, self.base())
+        keeper = HoldKeeper(self.gate, "origin", "test", HoldSettings(), lambda line: None)
+        runner = GateRunner(self.gate, "origin", "main", plugin.gate, keeper, self.root / "work",
+                            lambda line: None, poll=0.05)
+        runner.repair(self.base(), 0)
+        self.assertEqual(keeper.holds_total, 0)
+
+
+class RepairTimeoutTest(RepairFixture):
+    timeout = 4
+
+    def test_a_repair_past_the_ceiling_ends_the_round_with_no_strike(self) -> None:
+        from landing_queue.gate import TIMEOUT
+        (self.root / "REPAIR_SLOW").write_text("x")
+        (self.root / "REPAIR_DIRTY").write_text("x")  # dirties the checkout, then hangs
+        a = self.candidate("a")
+        strikes = Strikes()
+        result = self.land([a], strikes)
+        self.assertEqual(result.repairs, [("unsupported interface envelope version", TIMEOUT)])
+        self.assertEqual((result.bounces, strikes.no_verdict), ([], {}))
+        self.assertEqual(git(self.gate, "status", "--porcelain", "--untracked-files=all"), "",
+                         "the checkout is clean after a repair that ran past the ceiling")
+
+
+class RepairOrderTest(RepairFixture):
+    # Both rules match; the first in the plug-in is used. The refusal's
+    # matching line is not its first: the patterns are matched per line.
+    refusal = "something first\nneeds the broken repair: unsupported interface envelope version"
+
+    def setUp(self) -> None:
+        super().setUp()
+        plugin = (self.seed / ".landing-queue.toml").read_text()
+        (self.seed / ".landing-queue.toml").write_text(
+            plugin.replace('pattern = "needs the broken repair"', 'pattern = "^needs the broken"'))
+        git(self.seed, "commit", "--quiet", "-am", "an anchored pattern")
+        git(self.seed, "push", "--quiet", "origin", "main")
+
+    def test_the_first_matching_rule_is_used(self) -> None:
+        a = self.candidate("a")
+        result = self.land([a])
+        self.assertEqual(result.repairs, [("unsupported interface envelope version", REPAIRED)])
+        self.assertEqual([x for x, _ in result.landed], ["a"])
+
+    def test_an_anchored_pattern_matches_a_later_line(self) -> None:
+        from landing_queue.plugin import RepairRule
+        runner = self.runner()
+        a = self.candidate("a")
+        rules = (RepairRule("^needs the broken", (sys.executable, str(self.root / "broken.py"))),)
+        result = land(self.gate, runner.run, [a], self.sessions, "main", 4, self.root / "cache",
+                      Strikes(), repairs=rules, repair=runner.repair)
+        self.assertEqual([p for p, _ in result.repairs], ["^needs the broken"])
 
 
 if __name__ == "__main__":

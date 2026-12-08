@@ -28,6 +28,9 @@ every round and at each gate, so a restart resumes where the queue was
     other is abandoned, and its candidates are collected again. ``tries``
     counts the settles whose record failed. The queue never pushes outside
     a gate, so nothing half-checked can land.
+``repairs_tried``
+    Each repair rule's pattern and the landing tip its repair last ran on,
+    so a repair that does not help runs again only once the tip has moved.
 ``last_landing_at``, ``restarts``, ``alerts``, ``counters``
     For the alerts and metrics: the last landing, the restarts of the last
     hour, each raised alert with when it was raised, and the counters the
@@ -70,6 +73,7 @@ class QueueState:
     restarts: list[int] = field(default_factory=list)
     alerts: dict[str, int] = field(default_factory=dict)
     counters: dict[str, int] = field(default_factory=dict)
+    repairs_tried: dict[str, str] = field(default_factory=dict)
 
     def count(self, name: str, by: int = 1) -> None:
         """Add to a counter the metrics report."""
@@ -93,6 +97,7 @@ def to_json(state: QueueState) -> dict:
         "restarts": list(state.restarts),
         "alerts": dict(state.alerts),
         "counters": dict(state.counters),
+        "repairs_tried": dict(state.repairs_tried),
     }
 
 
@@ -121,6 +126,7 @@ def from_json(data: Any) -> QueueState:
             restarts=[int(t) for t in data.get("restarts", [])],
             alerts={str(k): int(v) for k, v in data.get("alerts", {}).items()},
             counters={str(k): int(v) for k, v in data.get("counters", {}).items()},
+            repairs_tried={str(k): str(v) for k, v in data.get("repairs_tried", {}).items()},
         )
     except StateError:
         raise

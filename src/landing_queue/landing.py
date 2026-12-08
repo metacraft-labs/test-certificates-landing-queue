@@ -277,6 +277,7 @@ def land(
     regenerate_base: Callable[[str], GateOutcome] | None = None,
     repairs: Sequence[RepairRule] = (),
     repair: Callable[[str, int], GateOutcome] | None = None,
+    repairs_tried: dict[str, str] | None = None,
 ) -> LandingResult:
     """Build a batch of ``candidates`` on the landing tip, gate it, land it.
 
@@ -306,13 +307,16 @@ def land(
         repairs: The plug-in's repair rules (Q12).
         repair: Runs a repair rule on the landing tip:
             ``repair(base, index)``, normally :meth:`gate.GateRunner.repair`.
-            A gate that did not land, and whose output (its lines, the
-            remote's lines and its message) the first matching rule's
-            pattern matches, runs that rule's repair, at most once per batch
-            in a round, and is gated again when the repair succeeds. Such a
-            refusal is never ``red``: it is the infrastructure's, so it
-            counts as no verdict when the repair cannot help. A repair that
-            fails alerts.
+            A push refused by a hook or the remote (``outcome.refusal``,
+            never a check's failure), whose output the first matching
+            rule's pattern matches, runs that rule's repair once per
+            landing tip, and the same candidates are gated again when it
+            succeeds. Such a refusal is never ``red``, and no candidate is
+            judged on it: when the repair did not work, or already ran on
+            this tip, the round ends with an alert, no bounce and no strike.
+        repairs_tried: Each rule's pattern and the landing tip its repair
+            last ran on; the caller keeps it across rounds, so a repair that
+            does not help runs again only once the landing tip has moved.
         Others: as :func:`batch.build_batch`.
 
     Raises:
@@ -325,7 +329,7 @@ def land(
         _land(result, checkout, gate, list(candidates), sessions, landing_branch, batch_max,
               cache_dir, strikes, remote, submodule_hosts, allow_file_urls, deadline,
               diagnostics, merge_budget, tick or (lambda: None), derived, regenerate_base,
-              tuple(repairs), repair)
+              tuple(repairs), repair, {} if repairs_tried is None else repairs_tried)
     finally:
         result.settle(checkout, strikes, candidates, derived)
     return result
@@ -352,6 +356,7 @@ def _land(
     regenerate_base: Callable[[str], GateOutcome] | None,
     repairs: tuple[RepairRule, ...],
     repair: Callable[[str, int], GateOutcome] | None,
+    repairs_tried: dict[str, str],
 ) -> None:
     limit = batch_max
     # A candidate that got no verdict alone is never batched with others
@@ -409,9 +414,11 @@ def _land(
             return True  # unknown: keep it out of the re-gate, for the next round
 
     base_checked: dict[str, GateOutcome] = {}
-    repaired: set[tuple[str, ...]] = set()
-
     def matching_rule(outcome: GateOutcome) -> int | None:
+        """The first rule matching a push refusal's output (never a check's:
+        a candidate's failing test may print the same words)."""
+        if not outcome.refusal:
+            return None
         text = "\n".join((*outcome.lines, *outcome.remote_lines, outcome.message))
         for index, rule in enumerate(repairs):
             if re.search(rule.pattern, text, re.MULTILINE):
@@ -461,22 +468,31 @@ def _land(
         rule = (matching_rule(outcome)
                 if outcome.kind not in (LANDED, LOST_RACE, QUEUE_ERROR) else None)
         if rule is not None:
-            key = tuple(m.snapshot for m in batch.merged)
-            if repair is not None and key not in repaired:
-                repaired.add(key)
+            result.gates += 1
+            pattern = repairs[rule].pattern
+            # The refusal is the infrastructure's: never red, and no
+            # candidate is judged on it. A rule runs once per landing tip
+            # (``repairs_tried`` carries that across rounds); a repair that
+            # works is followed by one more gate of the same candidates.
+            if repair is not None and repairs_tried.get(pattern) != base:
+                repairs_tried[pattern] = base
                 fixed = repair(base, rule)
                 tick()
-                result.repairs.append((repairs[rule].pattern, fixed.kind))
+                result.repairs.append((pattern, fixed.kind))
                 if fixed.kind == REPAIRED:
                     continue  # the same candidates, gated once more
-                result.alerts.append(
-                    f"the repair for {repairs[rule].pattern!r} did not help ({fixed.kind} "
-                    f"{fixed.detail}: {fixed.message})")
-            # Never red: the refusal is the infrastructure's.
-            if outcome.kind in (RED, REGEN_FAILED):
-                outcome = GateOutcome(NO_VERDICT, "repair", outcome.message, lines=outcome.lines,
-                                      remote_lines=outcome.remote_lines, hook=outcome.hook,
-                                      log=outcome.log, tree=outcome.tree)
+                why = (f"the repair for {pattern!r} did not work ({fixed.kind} "
+                       f"{fixed.detail}: {fixed.message})")
+            elif repair is None:
+                why = f"the push was refused with {pattern!r}, and no repair can run"
+            else:
+                why = (f"the push is still refused with {pattern!r} after its repair on "
+                       f"{base[:12]}")
+            result.outcome = GateOutcome(NO_VERDICT, "repair", outcome.message,
+                                         lines=outcome.lines, remote_lines=outcome.remote_lines,
+                                         hook=outcome.hook, log=outcome.log, tree=outcome.tree)
+            result.alerts.append(f"{why}; nobody is judged on it, and the round ends")
+            return
         result.gated = batch
         result.outcome = outcome
         result.gates += 1

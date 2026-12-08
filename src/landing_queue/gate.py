@@ -272,6 +272,9 @@ class GateOutcome:
         waited: Seconds the step waited for admission.
         landed_tip: The commit that landed: the tip, or the tip with its
             derived paths regenerated and amended in (Q2).
+        refusal: Whether the push was refused by a hook or the remote's
+            checks (red or not): the output repair rules are matched
+            against (Q12), never a check's.
     """
 
     kind: str
@@ -287,6 +290,7 @@ class GateOutcome:
     leased: bool | None = None
     waited: float = 0.0
     landed_tip: str | None = None
+    refusal: bool = False
 
     def to_json(self) -> dict:
         data = asdict(self)
@@ -951,7 +955,7 @@ def _push_once(
     red = _match(settings.red_patterns, output)
     if red is not None:
         return GateOutcome(RED, "pre-push", "a pre-push check refused the tip", lines=lines,
-                           remote_lines=remote_lines, hook=red or None)
+                           remote_lines=remote_lines, hook=red or None, refusal=True)
     if is_signal_exit(returncode) or _GIT_SIGNAL.search(output):
         return GateOutcome(NO_VERDICT, "killed", "the push was killed by a signal",
                            lines=lines, remote_lines=remote_lines)
@@ -972,9 +976,10 @@ def _push_once(
     if infra is not None:
         return GateOutcome(NO_VERDICT, "environment",
                            "a pre-push hook refused for a reason outside the tip",
-                           lines=lines, remote_lines=remote_lines, hook=infra or None)
+                           lines=lines, remote_lines=remote_lines, hook=infra or None,
+                           refusal=True)
     return GateOutcome(RED, "pre-push", "a pre-push hook refused the tip", lines=lines,
-                       remote_lines=remote_lines)
+                       remote_lines=remote_lines, refusal=True)
 
 
 def remote_state(
@@ -1956,7 +1961,7 @@ class GateRunner:
         outcome = self._outcome(process, events, stopped, started_at, log_path, waited)
         outcome = self._confirm(outcome, events, url, tip, base)
         killed = [path for path in watched if self._oom_rose(path, oom_before)]
-        if killed and outcome.kind in (RED, NO_VERDICT, REGEN_FAILED) and \
+        if killed and outcome.kind in (RED, NO_VERDICT, REGEN_FAILED, REPAIR_FAILED) and \
                 outcome.detail != "killed":
             return _with(outcome, kind=NO_VERDICT, detail="killed",
                          message=f"the kernel killed a process for memory during the gate "

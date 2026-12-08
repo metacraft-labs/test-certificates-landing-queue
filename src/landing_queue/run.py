@@ -759,8 +759,9 @@ class Queue:
                     self.state.strikes, remote=config.remote,
                     submodule_hosts=plugin.submodule_hosts, diagnostics=plugin.diagnostics,
                     merge_budget=MERGE_BUDGET, tick=self.tick, derived=plugin.derived,
-                    regenerate_base=runner.regenerate, repairs=plugin.repairs,
-                    repair=runner.repair,
+                    regenerate_base=self._counted(runner, runner.regenerate),
+                    repairs=plugin.repairs, repair=self._counted(runner, runner.repair),
+                    repairs_tried=self.state.repairs_tried,
                 )
                 for _, kind in result.repairs:
                     self.state.count(f"repairs:{kind}")
@@ -960,6 +961,19 @@ class Queue:
         self.runner.plugin_revision = self._plugin_revision
         self.runner.derived = plugin.derived
         return self.runner
+
+    def _counted(self, runner: GateRunner, step: Callable) -> Callable:
+        """``step`` (a regenerate-only or repair step), its steps and
+        unleased steps counted into the metrics as a gate's are (Q13)."""
+        def counted(*args):
+            before_unleased, before_steps = runner.unleased_total, runner.steps_total
+            try:
+                return step(*args)
+            finally:
+                self.state.count("gate_unleased", runner.unleased_total - before_unleased)
+                self.state.count("gate_steps", runner.steps_total - before_steps)
+                self._save()
+        return counted
 
     def _gate(self, runner: GateRunner) -> Callable[[str, str], GateOutcome]:
         def gate(tip: str, base: str) -> GateOutcome:
