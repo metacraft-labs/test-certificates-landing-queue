@@ -321,12 +321,12 @@ class RedBatchTest(LandingFixture):
                          GateOutcome(LANDED), push=self.gate_dir)
 
         def slow(tip, base):
-            time_module.sleep(1.2)
+            time_module.sleep(6.0)
             return inner(tip, base)
 
         ticks = []
         result = land(self.gate_dir, slow, cands, self.sessions, "main", 4, self.root / "cache",
-                      self.strikes, diagnostics=(NIM,), merge_budget=1.0,
+                      self.strikes, diagnostics=(NIM,), merge_budget=5.0,
                       tick=lambda: ticks.append(1))
         self.assertEqual([(b.candidate.branch, b.reason) for b in result.bounces], [("c", RED)])
         self.assertEqual(sorted(b for b, _ in result.landed), ["a", "b", "d"])

@@ -488,7 +488,7 @@ class _MergeTree:
     names: tuple[str, ...] = ()
 
 
-def _merge_tree(checkout: Path, ours: str, theirs: str, renames: bool = True) -> _MergeTree:
+def _merge_tree(checkout: Path, ours: str, theirs: str) -> _MergeTree:
     """Merge ``theirs`` onto ``ours`` in the object store.
 
     ``git merge-tree --write-tree`` exits 0 for a clean merge and 1 for a
@@ -501,11 +501,8 @@ def _merge_tree(checkout: Path, ours: str, theirs: str, renames: bool = True) ->
     Raises:
         gitcmd.GitError: merge-tree failed, timed out, or printed no tree.
     """
-    # merge.renames=false turns rename detection off (git-config(1)): see
-    # _derived_merge.
     done = gitcmd.run(
-        checkout, *(() if renames else ("-c", "merge.renames=false")),
-        f"--attr-source={ours}", "merge-tree", "--write-tree", "-z", "--name-only",
+        checkout, f"--attr-source={ours}", "merge-tree", "--write-tree", "-z", "--name-only",
         "--end-of-options", ours, theirs,
         timeout=STEP_TIMEOUT,
     )
@@ -543,24 +540,55 @@ def _derived_merge(checkout: Path, tip: str, snapshot: str, merged: _MergeTree,
     """The merge completed with the tip's content for its conflicted
     derived paths, or ``None`` when some conflict is not in them.
 
-    The merge is redone without rename detection first: a rename can carry
-    a conflict on a file that is not derived into a derived directory
-    (``x.nim`` renamed to ``gen/x.nim`` by one side and edited by the
-    other), where completing it would drop the edit. Without renames such
-    a conflict stays on ``x.nim``, which is not derived, and bounces.
+    The merge is git's own, renames included, so a candidate that renamed a
+    file elsewhere merges as git merges it. One case is refused: a
+    conflicted derived path that one side renamed there from a path that
+    is not derived (``x.nim`` moved to ``gen/x.nim`` on one side, edited on
+    the other). Completing that conflict would replace the edited file
+    with the tip's derived content and drop the edit.
 
     Raises:
         gitcmd.GitError: a git step failed.
     """
     if derived is None or not merged.conflicts or not derived.covers_all(merged.conflicts):
         return None
-    plain = _merge_tree(checkout, tip, snapshot, renames=False)
-    if plain.conflicts and not derived.covers_all(plain.conflicts):
+    base = _merge_base(checkout, tip, snapshot)
+    if base is None:
         return None
-    if not plain.conflicts:
-        return plain
-    tree = _complete_derived(checkout, tip, plain)
+    conflicted = set(merged.conflicts)
+    for side in (tip, snapshot):
+        for old, new in _renames(checkout, base, side):
+            if new in conflicted and not derived.covers(old):
+                return None
+    tree = _complete_derived(checkout, tip, merged)
     return None if tree is None else _MergeTree(tree)
+
+
+def _renames(checkout: Path, base: str, side: str) -> list[tuple[str, str]]:
+    """The renames from ``base`` to ``side``, as git's merge detects them
+    (``diff-tree -M``), each ``(old path, new path)``.
+
+    Raises:
+        gitcmd.GitError: git failed.
+    """
+    done = gitcmd.run(checkout, "diff-tree", "-r", "-M", "--name-status", "-z", base, side,
+                      timeout=STEP_TIMEOUT)
+    if done.returncode != 0:
+        raise gitcmd.GitError(f"git diff-tree failed: {gitcmd.text(done.stderr)}")
+    fields = done.stdout.split(b"\0")
+    found = []
+    index = 0
+    while index < len(fields) and fields[index]:
+        status = fields[index].decode("ascii", "replace")
+        if status.startswith(("R", "C")):
+            if index + 2 >= len(fields):
+                break
+            if status.startswith("R"):
+                found.append((os.fsdecode(fields[index + 1]), os.fsdecode(fields[index + 2])))
+            index += 3
+        else:
+            index += 2
+    return found
 
 
 def _complete_derived(checkout: Path, tip: str, merged: _MergeTree) -> str | None:

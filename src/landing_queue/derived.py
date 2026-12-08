@@ -8,7 +8,11 @@ queue never resolves a conflict"):
 
 * **On merge** (:func:`batch.build_batch`): a candidate whose conflicts are
   all in derived paths is merged anyway, with the tip's content for them.
-  Stale but coherent: no intermediate merge of a batch is ever gated.
+  Stale but coherent: no intermediate merge of a batch is ever gated, and
+  none is consistent either. They reach the landing branch's first-parent
+  history, so a derived file below the landing merge of a batch's last
+  candidate may not match its sources (checking one out, or bisecting to
+  it, shows that); only the batch tip is regenerated.
 * **On the batch tip** (the gate step): the regenerate command runs once;
   the tree may then differ from the tip only in derived paths, with no
   untracked file outside them; any change is amended into the tip, the

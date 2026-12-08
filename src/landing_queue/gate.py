@@ -529,6 +529,15 @@ def _run_step(
 
     regenerated = None
     if plugin.derived.regenerate is not None:
+        # Before the phase starts: a generator that cannot be found is the
+        # tree's fault when it is a path in the tree (a candidate deleted
+        # it), and the queue's own when it is a command on PATH; neither
+        # has run any candidate code.
+        missing = _generator_missing(plugin.derived.regenerate, checkout, env)
+        if missing is not None:
+            if missing.kind == REGEN_FAILED:
+                _reset(checkout, request.tip)
+            return finish(_with(missing, tree=tree))
         status.write("phase", name="regenerate")
         result = _regenerate(request, plugin.derived, candidate_env, snapshot, remaining, status)
         if isinstance(result, GateOutcome):
@@ -639,6 +648,30 @@ def _run_step(
                         landed_tip=request.tip if outcome.kind == LANDED else None))
 
 
+def _generator_missing(argv: tuple[str, ...], checkout: Path,
+                       env: Mapping[str, str]) -> GateOutcome | None:
+    """Why ``argv[0]`` cannot be started, or ``None`` when it can.
+
+    A name with a ``/`` is a path, relative to the checkout: missing or not
+    executable there, it is the tree's fault (:data:`REGEN_FAILED`) when it
+    is inside the checkout. A bare name is looked up on ``PATH``: missing,
+    it is the queue's (:data:`QUEUE_ERROR`).
+    """
+    program = argv[0]
+    if "/" in program:
+        path = Path(program) if os.path.isabs(program) else checkout / program
+        if path.is_file() and os.access(path, os.X_OK):
+            return None
+        inside = os.path.realpath(path).startswith(os.path.realpath(checkout) + os.sep)
+        message = (f"cannot run derived.regenerate {program!r}: not an executable file"
+                   + (" in the tree" if inside else ""))
+        return GateOutcome(REGEN_FAILED if inside else QUEUE_ERROR, "regenerate", message)
+    if shutil.which(program, path=env.get("PATH")) is None:
+        return GateOutcome(QUEUE_ERROR, "regenerate",
+                           f"cannot run derived.regenerate {program!r}: not found on PATH")
+    return None
+
+
 def _changed_paths(checkout: Path, timeout: float) -> list[str]:
     """Every path the work tree changes against HEAD, untracked ones
     included and ignored ones not (git-status(1), ``--porcelain -z``)."""
@@ -685,7 +718,9 @@ def _regenerate(
         _reset(checkout, tip)
         return GateOutcome(TIMEOUT, "regenerate", str(error), lines=_log_tail(request.log))
     except OSError as error:
-        return GateOutcome(QUEUE_ERROR, "regenerate",
+        # Found a moment ago (_generator_missing): the tree's when a path.
+        kind = REGEN_FAILED if "/" in derived.regenerate[0] else QUEUE_ERROR
+        return GateOutcome(kind, "regenerate",
                            f"cannot run derived.regenerate {derived.regenerate[0]!r}: {error}")
     restored, intact = snapshot.restore()
     if restored:

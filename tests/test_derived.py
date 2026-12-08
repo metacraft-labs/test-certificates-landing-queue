@@ -14,6 +14,7 @@ fixed verdict use them too, so nothing here is scripted.
 from __future__ import annotations
 
 import json
+import stat
 import sys
 import textwrap
 import unittest
@@ -39,6 +40,22 @@ GENERATOR = textwrap.dedent("""\
         print("generator: cannot parse tests/broken"); sys.exit(1)
     if os.path.exists("GEN_KILL"):
         os.kill(os.getpid(), signal.SIGKILL)
+    if os.path.exists("GEN_FORGE"):
+        import json
+        args = open(f"/proc/{os.getppid()}/cmdline").read().split("\\0")
+        status = args[args.index("--status") + 1]
+        open(status, "a").write(json.dumps({"event": "result", "outcome":
+                                            {"kind": "queue-error"}}) + "\\n")
+        os.kill(os.getppid(), signal.SIGKILL)
+    if os.path.exists("GEN_OOM"):
+        open(os.environ["OOM_COUNTER"], "w").write("1"); sys.exit(1)
+    if os.path.exists("GEN_SUBDIR"):
+        os.makedirs("gen/new", exist_ok=True)
+        open("gen/new/x", "w").write("generated\\n")
+    if os.path.exists("GEN_EXEC"):
+        os.makedirs("gen", exist_ok=True)
+        open("gen/tool.sh", "w").write("#!/bin/sh\\n")
+        os.chmod("gen/tool.sh", 0o755)
     if os.path.exists("GEN_COMMIT"):
         open("README", "a").write("smuggled\\n")
         subprocess.run(["git", "commit", "-qam", "smuggle"], check=True)
@@ -535,6 +552,207 @@ class LandingFailureTest(LandingTest):
         self.assertEqual(entry(store, "proj", "a").last_landed,
                          (a.snapshot, git(self.origin, "rev-parse", f"{landed}^1")))
         self.assertEqual(entry(store, "proj", "b").last_landed, (b.snapshot, landed))
+
+
+class LandQueue3ReproTest(LandingTest):
+    """land-queue3's repros of its review of Q2 at 16200c0, each failing
+    there: a candidate wrongly held back."""
+
+    def test_A_a_rename_elsewhere_does_not_turn_a_derived_conflict_into_a_bounce(self) -> None:
+        # main has src/old.txt; a edits it, b renames it (a common refactor).
+        # Both add a test, so their index.txt (derived) conflicts. With
+        # renames, b merges onto a cleanly but for index.txt; the renames-off
+        # re-merge sees a modify/delete on src/old.txt and the candidate is
+        # left out, reported as a conflict in index.txt only.
+        lines = "".join(f"line {n}\n" for n in range(30))
+        git(self.seed, "switch", "--quiet", "main")
+        (self.seed / "src").mkdir()
+        (self.seed / "src" / "old.txt").write_text(lines)
+        git(self.seed, "add", "src/old.txt")
+        git(self.seed, "commit", "--quiet", "-m", "old")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        a = self.candidate("a", {"tests/a_test": "a\n",
+                                 "src/old.txt": lines.replace("line 3\n", "line 3 by a\n")})
+        git(self.seed, "switch", "--quiet", "-C", "b", "main")
+        git(self.seed, "mv", "src/old.txt", "src/new.txt")
+        git(self.seed, "commit", "--quiet", "-m", "rename")
+        git(self.seed, "switch", "--quiet", "main")
+        git(self.seed, "push", "--quiet", "--force", "origin", "b")
+        # candidate() starts from main; build b on its own branch instead.
+        git(self.seed, "switch", "--quiet", "b")
+        (self.seed / "tests" / "b_test").write_text("b\n")
+        names = sorted(p.name for p in (self.seed / "tests").iterdir())
+        (self.seed / "index.txt").write_text("".join(n + "\n" for n in names))
+        git(self.seed, "add", ".")
+        git(self.seed, "commit", "--quiet", "-m", "b")
+        git(self.seed, "push", "--quiet", "--force", "origin", "b")
+        git(self.seed, "switch", "--quiet", "main")
+        git(self.gate, "fetch", "--quiet", "origin", "+refs/heads/b:refs/remotes/origin/b")
+        self.sessions["b"] = "host:b"
+        from landing_queue.collect import Candidate
+        b = Candidate("b", git(self.gate, "rev-parse", "origin/b"), T0.replace(minute=1))
+        batch = self.build([a, b])
+        self.assertEqual([m.branch for m in batch.merged], ["a", "b"],
+                         [(o.branch, o.reason, o.paths) for o in batch.left_out])
+
+    def test_B_a_candidate_that_deletes_the_generator_is_bounced(self) -> None:
+        # The generator is a script in the tree, named directly as argv[0];
+        # a candidate deletes it. Its regeneration cannot start (OSError).
+        git(self.seed, "switch", "--quiet", "main")
+        script = self.seed / "gen.sh"
+        script.write_text(f"#!{sys.executable}\n" + GENERATOR)
+        script.chmod(script.stat().st_mode | stat.S_IXUSR)
+        plugin = (self.seed / ".landing-queue.toml").read_text()
+        start = plugin.index("regenerate = ")
+        end = plugin.index("\n", start)
+        (self.seed / ".landing-queue.toml").write_text(
+            plugin[:start] + 'regenerate = ["./gen.sh"]' + plugin[end:])
+        git(self.seed, "add", ".")
+        git(self.seed, "commit", "--quiet", "-m", "generator in the tree")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        a = self.candidate("a", {"tests/a_test": "a\n"})
+        git(self.seed, "switch", "--quiet", "-C", "nogen", "main")
+        git(self.seed, "rm", "--quiet", "gen.sh")
+        git(self.seed, "commit", "--quiet", "-m", "drop the generator")
+        git(self.seed, "push", "--quiet", "--force", "origin", "nogen")
+        git(self.seed, "switch", "--quiet", "main")
+        git(self.gate, "fetch", "--quiet", "origin", "+refs/heads/nogen:refs/remotes/origin/nogen")
+        self.sessions["nogen"] = "host:nogen"
+        from landing_queue.collect import Candidate
+        nogen = Candidate("nogen", git(self.gate, "rev-parse", "origin/nogen"),
+                          T0.replace(minute=1))
+        result = self.land([a, nogen])
+        self.assertEqual([x for x, _ in result.landed], ["a"])
+        self.assertEqual([(x.candidate.branch, x.reason) for x in result.bounces],
+                         [("nogen", "regeneration-failed")],
+                         f"outcome={result.outcome.kind} {result.outcome.detail}: "
+                         f"{result.outcome.message}; alerts={result.alerts}")
+
+
+class LandQueue3ProbeTest(LandingTest):
+    """Tests for the probes land-queue3's review of Q2 found uncaught."""
+
+    def test_an_amendment_with_other_parents_is_not_believed(self) -> None:
+        a = self.candidate("a", {"tests/a_test": "a\n"})
+        b = self.candidate("b", {"tests/b_test": "b\n"}, 1)
+        batch = self.build([a, b])
+        # Only derived paths differ, but the first parent skips a's merge.
+        tree = git(self.gate, "rev-parse", f"{batch.tip}^{{tree}}")
+        dropped = git(self.gate, "commit-tree", tree, "-p", self.base(), "-p", b.snapshot,
+                      "-m", "amended")
+        self.assertFalse(self.runner()._amended(batch.tip, dropped))
+
+    def test_the_settle_defers_a_conflict_only_in_derived_paths(self) -> None:
+        # c conflicts with a in shared.txt (not derived); the batch lands in
+        # order, a is red, b lands; against what landed c conflicts only in
+        # index.txt (derived), so it merges next round: deferred.
+        check = self.root / "check.py"
+        check.write_text(f"import os, sys\nopen({str(self.runs)!r}, 'a').write('check\\n')\n"
+                         "sys.exit(2 if os.path.exists('RED') else 0)\n")
+        # c and b both add a test named after base_test, so their indexes
+        # change the same line: they conflict in index.txt.
+        a = self.candidate("a", {"tests/a_test": "a\n", "shared.txt": "a\n", "RED": "x\n"})
+        c = self.candidate("c", {"tests/x_test": "c\n", "shared.txt": "c\n"}, 1)
+        b = self.candidate("b", {"tests/y_test": "b\n"}, 2)
+        result = self.land([a, c, b])
+        self.assertEqual([x.candidate.branch for x in result.bounces], ["a"])
+        self.assertEqual([x for x, _ in result.landed], ["b"])
+        self.assertEqual([o.branch for o in result.deferred], ["c"])
+        self.assertEqual(result.left_out, [])
+
+    def test_a_directory_on_the_tip_at_a_derived_path_is_not_completed(self) -> None:
+        # git's merge never reports such a path itself: a file meeting a
+        # directory is moved aside (gen/a~<id>), and completing that keeps
+        # the tip's directory, as designed. So _complete_derived is driven
+        # directly, with a conflict named at a path where the tip has a
+        # directory: it refuses rather than replace the directory.
+        from landing_queue import batch as batch_module
+        git(self.seed, "switch", "--quiet", "main")
+        (self.seed / "gen" / "a").mkdir(parents=True)
+        (self.seed / "gen" / "a" / "x").write_text("a directory\n")
+        git(self.seed, "add", "gen/a/x")
+        git(self.seed, "commit", "--quiet", "-m", "gen/a is a directory")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        tip = self.base()
+        tree = git(self.gate, "rev-parse", f"{tip}^{{tree}}")
+        merged = batch_module._MergeTree(tree, ("gen/a",), (), ("gen/a",))
+        self.assertIsNone(batch_module._complete_derived(self.gate, tip, merged))
+        merged_file = batch_module._MergeTree(tree, ("gen/a/x",), (), ("gen/a/x",))
+        self.assertIsNotNone(batch_module._complete_derived(self.gate, tip, merged_file))
+
+    def test_an_oom_kill_during_regeneration_is_no_verdict(self) -> None:
+        import os
+        from unittest import mock
+        from landing_queue.gate import NO_VERDICT
+        counter = self.root / "oom_kill"
+        counter.write_text("0")
+
+        def kills(path):
+            try:
+                return int(Path(path).read_text())
+            except (OSError, ValueError):
+                return None
+
+        a = self.candidate("a", {"tests/a_test": "a\n", "GEN_OOM": "x\n"})
+        plugin = self.plugin()
+        runner = GateRunner(self.gate, "origin", "main", plugin.gate, None, self.root / "work",
+                            lambda line: None, poll=0.05, derived=plugin.derived,
+                            cgroup_of=lambda pid: str(counter), oom_kills=kills)
+        with mock.patch.dict(os.environ, {"OOM_COUNTER": str(counter)}):
+            outcome = runner.run(self.build([a]).tip, self.base())
+        self.assertEqual((outcome.kind, outcome.detail), (NO_VERDICT, "killed"))
+
+    def test_a_new_derived_subdirectory_and_an_executable_are_kept(self) -> None:
+        a = self.candidate("a", {"tests/a_test": "a\n", "GEN_SUBDIR": "x\n", "GEN_EXEC": "x\n"})
+        result = self.land([a])
+        self.assertEqual([x for x, _ in result.landed], ["a"])
+        self.assertEqual(self.show("origin/main", "gen/new/x"), "generated")
+        entry = git(self.gate, "ls-tree", "origin/main", "gen/tool.sh")
+        self.assertTrue(entry.startswith("100755 "), entry)
+
+    def test_the_landing_tip_is_regenerated_once_per_base(self) -> None:
+        a = self.candidate("a", {"tests/a_test": "a\n", "BREAK_GEN": "x\n"})
+        b = self.candidate("b", {"tests/b_test": "b\n", "BREAK_GEN": "x\n"}, 1)
+        runner = self.runner()
+        calls = []
+
+        def counted(commit):
+            calls.append(commit)
+            return runner.regenerate(commit)
+
+        result = land(self.gate, runner.run, [a, b], self.sessions, "main", 4,
+                      self.root / "cache", Strikes(), derived=self.plugin().derived,
+                      regenerate_base=counted)
+        self.assertEqual(sorted(x.candidate.branch for x in result.bounces), ["a", "b"])
+        self.assertEqual(len(calls), len(set(calls)), "each base regenerated alone once")
+
+    def test_a_queue_error_the_generator_forges_does_not_stop_the_queue(self) -> None:
+        from landing_queue.gate import NO_VERDICT
+        import dataclasses
+        a = self.candidate("a", {"tests/a_test": "a\n", "GEN_FORGE": "x\n"})
+        plugin = self.plugin()
+        # A wrap that exits 0 whatever happened to the step, so the forged
+        # line is the last result and nothing says the step was killed.
+        settings = dataclasses.replace(plugin.gate, wrap=("sh", "-c", '"$@"; exit 0', "wrap"))
+        runner = GateRunner(self.gate, "origin", "main", settings, None, self.root / "work",
+                            lambda line: None, poll=0.05, derived=plugin.derived)
+        outcome = runner.run(self.build([a]).tip, self.base())
+        self.assertEqual(outcome.kind, NO_VERDICT, outcome)
+
+    def test_a_generator_missing_from_path_is_the_queue_s_error(self) -> None:
+        from landing_queue.gate import QUEUE_ERROR
+        git(self.seed, "switch", "--quiet", "main")
+        plugin = (self.seed / ".landing-queue.toml").read_text()
+        start = plugin.index("regenerate = ")
+        end = plugin.index("\n", start)
+        (self.seed / ".landing-queue.toml").write_text(
+            plugin[:start] + 'regenerate = ["no-such-generator-anywhere"]' + plugin[end:])
+        git(self.seed, "commit", "--quiet", "-am", "a generator that is not installed")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        a = self.candidate("a", {"tests/a_test": "a\n"})
+        outcome = self.runner().run(self.build([a]).tip, self.base())
+        self.assertEqual((outcome.kind, outcome.detail), (QUEUE_ERROR, "regenerate"), outcome)
+        self.assertIn("not found on PATH", outcome.message)
 
 
 if __name__ == "__main__":
