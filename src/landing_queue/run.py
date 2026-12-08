@@ -61,7 +61,7 @@ import re
 import signal
 import socket
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -134,8 +134,9 @@ class InstanceConfig:
         store: The record store's clone (``LANDING_STORE``).
         instance: This instance's name (``LANDING_INSTANCE``): stable across
             restarts, different for the primary and the standby.
-        state_dir: The state file, gate logs, work directories and the hold
-            keeper's own repository, ``hold.git`` (``LANDING_STATE_DIR``).
+        state_dir: The state file, gate logs, work directories, the hold
+            keeper's own repository (``hold.git``) and the candidate checks'
+            (``checks``) (``LANDING_STATE_DIR``).
         role: ``primary`` (the default) or ``standby`` (``LANDING_ROLE``).
         landing_branch: The branch whose tip holds the plug-in
             (``LANDING_BRANCH``, ``agents`` by default); the plug-in's own
@@ -286,7 +287,8 @@ def sd_notify(message: str, environ: Mapping[str, str] | None = None) -> bool:
 
 
 def judge_postponed(
-    state: QueueState, postponed: Sequence[Postponed], now: int
+    state: QueueState, postponed: Sequence[Postponed], now: int,
+    handled: Iterable[tuple[str, str]] = (),
 ) -> tuple[list[tuple[Postponed, str]], list[str]]:
     """Bound how long a snapshot stays postponed (B4's note).
 
@@ -296,7 +298,11 @@ def judge_postponed(
     ``gate-error`` (a git failure on it). A ``queue-config`` postponement is
     the queue's configuration at fault, so it alerts instead. A
     ``check-error`` one (a candidate check that gave no answer, Q14) is the
-    queue's error too: it alerts at once, every round, and never bounces. A snapshot
+    queue's error too: it alerts at once, once per check rather than per
+    candidate, never bounces, and its time is not counted. It is kept in
+    ``state.check_errors`` until the snapshot is judged otherwise (it is
+    in ``handled``: landed, left out, bounced, merged) or no longer
+    requested, so a round that does not reach it keeps its alert. A snapshot
     keeps its first postponement while it is still requested (in
     ``state.arrivals``), even in a round that did not reach it (it was
     left for a later batch); one no longer requested is forgotten.
@@ -310,13 +316,26 @@ def judge_postponed(
         del state.postponed_since[key]
     bounce: list[tuple[Postponed, str]] = []
     alerts: list[str] = []
+    handled = set(handled)
+    for key in list(state.check_errors):
+        item = current.get(key)
+        if (item is not None and item.kind != "check-error") or key in handled or (
+                item is None and key not in state.arrivals):
+            del state.check_errors[key]
     for key, item in current.items():
-        since = state.postponed_since.setdefault(key, now)
         if item.kind == "check-error":
-            # Worded the same each round (no output, no times), so it is
-            # one alert until it clears.
-            alerts.append(f"{item.branch} at {item.snapshot[:12]} waits: {item.detail}")
+            # The queue's error, so its time is never counted against the
+            # snapshot.
+            state.postponed_since.pop(key, None)
+            state.check_errors[key] = item.detail
+    # One alert per broken check, not per candidate, worded the same each
+    # round (no output, no times), so it is sent once until it clears.
+    for detail in sorted(set(state.check_errors.values())):
+        alerts.append(f"candidates wait on a candidate check that gives no answer: {detail}")
+    for key, item in current.items():
+        if item.kind == "check-error":
             continue
+        since = state.postponed_since.setdefault(key, now)
         if now - since < POSTPONE_LIMIT:
             continue
         if item.kind == "queue-config":
@@ -770,10 +789,12 @@ class Queue:
                     regenerate_base=self._counted(runner, runner.regenerate),
                     repairs=plugin.repairs, repair=self._counted(runner, runner.repair),
                     repairs_tried=self.state.repairs_tried,
-                    # From the plug-in's own revision: its commands are
-                    # the landing tip's, never a candidate's (checks.py).
-                    checks=CandidateChecks(config.checkout, self._plugin_revision or landing_tip,
-                                           plugin.candidate_checks),
+                    # In the queue's own repository, at the plug-in's own
+                    # revision: its commands are the landing tip's, never
+                    # a candidate's (checks.py).
+                    checks=CandidateChecks(config.checkout, config.state_dir / "checks",
+                                           self._plugin_revision or landing_tip,
+                                           plugin.candidate_checks, tick=self.tick),
                 )
                 for _, kind in result.repairs:
                     self.state.count(f"repairs:{kind}")
@@ -795,7 +816,14 @@ class Queue:
         self._phase("reporting", now)
         self.tick()
         now_dt = datetime.fromtimestamp(now, timezone.utc)
-        to_bounce, postponed_alerts = (judge_postponed(self.state, result.postponed, now)
+        handled = {*result.landed, *((i.branch, i.snapshot) for i in result.left_out),
+                   *((i.branch, i.snapshot) for i in result.deferred),
+                   *((b.candidate.branch, b.candidate.snapshot) for b in result.bounces),
+                   *((c.branch, c.snapshot) for c in result.already_landed),
+                   *((m.branch, m.snapshot) for batch in (result.batch, result.gated)
+                     if batch is not None for m in batch.merged)}
+        to_bounce, postponed_alerts = (judge_postponed(self.state, result.postponed, now,
+                                                       handled)
                                        if judge else ([], []))
         extra: list[BounceRecord] = []
         for item, reason in to_bounce:

@@ -51,6 +51,18 @@ generated from the rest of the tree and are regenerated rather than merged,
 which changes count as documentation-only, and how to notify people. The
 queue reads that file from the landing branch, never from a candidate branch.
 
+A plug-in can also name candidate checks: commands that judge each candidate
+before it is merged, for a rule of the project's own (a database migration
+that must be newer than the newest one on the landing branch, say). A check
+exits 0 to pass a candidate and 10 to refuse it; the check's name is the
+reason the candidate is bounced with, and its output goes into the bounce
+record. Any other exit status is the queue's own error, and nobody is
+bounced for it. A check runs from the landing branch, in a repository the
+queue keeps for the purpose, and outside the wrapper the plug-in sets for
+the gate, because it only reads the candidate through git. A change to a
+script that a check runs therefore deserves the same review as a change to
+the plug-in file itself.
+
 ## The pre-push hook
 
 A project lists this repository's `landing-pre-push-check` hook first among

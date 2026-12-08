@@ -31,6 +31,11 @@ every round and at each gate, so a restart resumes where the queue was
 ``repairs_tried``
     Each repair rule's pattern and the landing tip its repair last ran on,
     so a repair that does not help runs again only once the tip has moved.
+``check_errors``
+    Each snapshot a candidate check gave no answer on (Q14), with what was
+    wrong, kept until the snapshot is judged otherwise or no longer
+    requested: a round that does not reach it (it ended after a landing,
+    or at ``batch_max``) keeps its alert raised instead of clearing it.
 ``last_landing_at``, ``restarts``, ``alerts``, ``counters``
     For the alerts and metrics: the last landing, the restarts of the last
     hour, each raised alert with when it was raised, and the counters the
@@ -74,6 +79,7 @@ class QueueState:
     alerts: dict[str, int] = field(default_factory=dict)
     counters: dict[str, int] = field(default_factory=dict)
     repairs_tried: dict[str, str] = field(default_factory=dict)
+    check_errors: dict[tuple[str, str], str] = field(default_factory=dict)
 
     def count(self, name: str, by: int = 1) -> None:
         """Add to a counter the metrics report."""
@@ -98,6 +104,7 @@ def to_json(state: QueueState) -> dict:
         "alerts": dict(state.alerts),
         "counters": dict(state.counters),
         "repairs_tried": dict(state.repairs_tried),
+        "check_errors": _pairs(state.check_errors),
     }
 
 
@@ -127,6 +134,8 @@ def from_json(data: Any) -> QueueState:
             alerts={str(k): int(v) for k, v in data.get("alerts", {}).items()},
             counters={str(k): int(v) for k, v in data.get("counters", {}).items()},
             repairs_tried={str(k): str(v) for k, v in data.get("repairs_tried", {}).items()},
+            check_errors={(str(a), str(b)): str(v)
+                          for a, b, v in data.get("check_errors", [])},
         )
     except StateError:
         raise

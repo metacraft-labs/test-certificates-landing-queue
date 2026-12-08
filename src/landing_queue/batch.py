@@ -67,7 +67,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from landing_queue import gitcmd
-from landing_queue.checks import CandidateChecks, CheckError
+from landing_queue.checks import CandidateChecks, CheckError, OutOfTime
 from landing_queue.collect import Candidate
 from landing_queue.derived import DerivedSettings
 from landing_queue.refnames import is_commit_id
@@ -236,7 +236,7 @@ def build_batch(
     Args:
         checkout: The gate checkout. It must hold ``base`` and every
             snapshot (``collect`` fetches them); only its object store is
-            written, and its work tree when there are ``checks``.
+            written.
         base: The landing tip ``A``, as a full commit id.
         candidates: The round's candidates, oldest arrival first.
         sessions: The registered session of each branch, for the merge
@@ -256,7 +256,9 @@ def build_batch(
         deadline: A :func:`time.monotonic` time after which no further
             candidate is started; those left go to ``rest``. It bounds the
             merge phase of a round as a whole, since each candidate's
-            submodule fetches have only their own budget.
+            submodule fetches have only their own budget. Candidate checks
+            are bounded by it too: none starts after it, each is stopped at
+            it, and a candidate whose checks it cut short goes to ``rest``.
         derived: The plug-in's derived paths: a candidate whose conflicts
             are all in them is merged, with the tip's content for them
             (:mod:`landing_queue.derived`).
@@ -265,9 +267,8 @@ def build_batch(
             A refusal leaves it out with the check's name as the reason,
             or, when it passes onto the landing tip alone, marks it as
             refused only with the batch's earlier candidates. A check that
-            gives no answer postpones it (``check-error``). When there are
-            checks, the checkout's work tree is moved (to the plug-in's
-            revision, clean); otherwise only its object store is written.
+            gives no answer postpones it (``check-error``). They run in a
+            repository of their own (:mod:`landing_queue.checks`).
 
     Raises:
         BatchError: ``batch_max`` is not positive, ``base`` or a snapshot is
@@ -299,12 +300,18 @@ def build_batch(
         _require_commit(checkout, candidate.snapshot, f"the snapshot of {candidate.branch}")
         try:
             outcome = _merge_one(checkout, tip, candidate, sessions, landing_branch, publication,
-                                 derived, checks)
+                                 derived, checks, deadline)
             if outcome is None:
                 outcome = _classify_contained(checkout, base, merged, candidate)
             elif isinstance(outcome, LeftOut) and outcome.reason != "unpublished-submodule" \
                     and tip != base:
-                outcome = _conflict_with(checkout, base, outcome, merged, derived, checks)
+                outcome = _conflict_with(checkout, base, outcome, merged, derived, checks,
+                                         deadline)
+        except OutOfTime:
+            # Its checks could not answer within the merge phase: left for
+            # a later round, as a candidate the deadline never reached.
+            rest.append(candidate)
+            continue
         except gitcmd.GitError as error:
             # A timeout or a git failure is no verdict on the candidate.
             outcome = Postponed(candidate.branch, candidate.snapshot, str(error), "git-failure")
@@ -331,6 +338,7 @@ def build_batch(
 def _conflict_with(
     checkout: Path, base: str, conflict: LeftOut, merged: Sequence[Merged],
     derived: DerivedSettings | None = None, checks: CandidateChecks | None = None,
+    deadline: float | None = None,
 ) -> LeftOut:
     """Whom a candidate that conflicted with the batch's earlier merges, or
     that a check refused on them, conflicts with.
@@ -345,9 +353,10 @@ def _conflict_with(
     Raises:
         gitcmd.GitError: a git step failed or timed out.
         CheckError: a check gave no answer.
+        OutOfTime: the checks ran past ``deadline``.
     """
     against_tip = judge_against(checkout, base, conflict.branch, conflict.snapshot, derived,
-                                checks)
+                                checks, deadline)
     if against_tip is not None:
         return against_tip
     return replace(conflict, with_candidates=tuple(m.branch for m in merged))
@@ -355,7 +364,8 @@ def _conflict_with(
 
 def judge_against(checkout: Path, tip: str, branch: str, snapshot: str,
                   derived: DerivedSettings | None = None,
-                  checks: CandidateChecks | None = None) -> LeftOut | None:
+                  checks: CandidateChecks | None = None,
+                  deadline: float | None = None) -> LeftOut | None:
     """Why ``snapshot`` merged onto ``tip`` alone is left out: its conflict
     (:func:`conflict_against`), else the first check that refuses the
     merge; ``None`` when it merges cleanly and passes them all.
@@ -363,6 +373,8 @@ def judge_against(checkout: Path, tip: str, branch: str, snapshot: str,
     Raises:
         gitcmd.GitError: a git step failed or timed out.
         CheckError: a check gave no answer.
+        OutOfTime: the checks ran past ``deadline`` (a
+            :func:`time.monotonic` time).
     """
     conflict = conflict_against(checkout, tip, branch, snapshot, derived)
     if conflict is not None or not checks or _is_ancestor(checkout, snapshot, tip):
@@ -370,19 +382,20 @@ def judge_against(checkout: Path, tip: str, branch: str, snapshot: str,
     merged = _merge_tree(checkout, tip, snapshot)
     completed = _derived_merge(checkout, tip, snapshot, merged, derived)
     tree = (completed or merged).tree
-    return _refused(checkout, tip, branch, snapshot, tree, checks)
+    return _refused(checkout, tip, branch, snapshot, tree, checks, deadline)
 
 
 def _refused(checkout: Path, tip: str, branch: str, snapshot: str, tree: str,
-             checks: CandidateChecks) -> LeftOut | None:
+             checks: CandidateChecks, deadline: float | None = None) -> LeftOut | None:
     """The left-out candidate for the first check that refuses ``snapshot``
     merged onto ``tip`` as ``tree``, or ``None``.
 
     Raises:
         gitcmd.GitError: a git step failed or timed out.
         CheckError: a check gave no answer.
+        OutOfTime: the checks ran past ``deadline``.
     """
-    failure = checks.first_failure(tip, snapshot, tree)
+    failure = checks.first_failure(tip, snapshot, tree, deadline)
     if failure is None:
         return None
     first = next((line.strip() for line in failure.output if line.strip()), "")
@@ -442,12 +455,14 @@ def _merge_one(
     publication: _Publication,
     derived: DerivedSettings | None = None,
     checks: CandidateChecks | None = None,
+    deadline: float | None = None,
 ) -> Merged | LeftOut | Postponed | None:
     """Merge one candidate onto ``tip``; ``None`` when ``tip`` contains it.
 
     Raises:
         gitcmd.GitError: a git step failed or timed out.
         CheckError: a candidate check gave no answer.
+        OutOfTime: the candidate checks ran past ``deadline``.
     """
     branch, snapshot = candidate.branch, candidate.snapshot
     if _is_ancestor(checkout, snapshot, tip):
@@ -478,7 +493,7 @@ def _merge_one(
                            merge_base=base)
         return Postponed(branch, snapshot, detail, kind)
     if checks:
-        refused = _refused(checkout, tip, branch, snapshot, tree, checks)
+        refused = _refused(checkout, tip, branch, snapshot, tree, checks, deadline)
         if refused is not None:
             return refused
     message = (

@@ -58,7 +58,7 @@ MIGRATION_ORDER = textwrap.dedent("""\
     late = sorted(n for n in names(tree) - old if (number(n) or 0) <= newest)
     for name in late:
         print(f"migrations/{name} is not newer than migration {newest:04d} on the base")
-    sys.exit(1 if late else 0)
+    sys.exit(10 if late else 0)
 """)
 
 
@@ -129,16 +129,19 @@ class ChecksFixture(unittest.TestCase):
     def plugin(self):
         return load_plugin(self.gate, self.base())
 
-    def checks(self, **more) -> CandidateChecks:
-        return CandidateChecks(self.gate, self.base(), self.plugin().candidate_checks, **more)
+    def checks(self, checks=None, **more) -> CandidateChecks:
+        return CandidateChecks(self.gate, self.root / "checks", self.base(),
+                               self.plugin().candidate_checks if checks is None else checks,
+                               **more)
 
     def build(self, candidates, checks: CandidateChecks | None = None):
         return build_batch(self.gate, self.base(), candidates, self.sessions, "main", 4,
                            self.root / "cache", checks=checks if checks is not None
                            else self.checks())
 
-    def clean(self) -> str:
-        return git(self.gate, "status", "--porcelain", "--untracked-files=all")
+    def clean(self, where: Path | None = None) -> str:
+        return git(where or self.gate, "status", "--porcelain", "--untracked-files=all",
+                   "--ignored")
 
     def check_runs(self) -> int:
         return len(self.check_log.read_text().splitlines()) if self.check_log.exists() else 0
@@ -182,8 +185,6 @@ class PluginTest(ChecksFixture):
             "no command": '[[candidate_check]]\nname = "x"\n',
             "an unknown key": '[[candidate_check]]\nname = "x"\ncommand = ["true"]\n'
                               'timeout = "1m"\n',
-            "an unknown placeholder": '[[candidate_check]]\nname = "x"\n'
-                                      'command = ["true", "{landing}"]\n',
             "a table, not an array": '[candidate_check]\nname = "x"\ncommand = ["true"]\n',
             "a long name": f'[[candidate_check]]\nname = "{"a" * 41}"\ncommand = ["true"]\n',
         }
@@ -224,13 +225,22 @@ class BatchTest(ChecksFixture):
         batch = self.build([sly])
         self.assertEqual([(o.branch, o.reason) for o in batch.left_out],
                          [("sly", "migration-order")])
-        self.assertEqual(git(self.gate, "rev-parse", "HEAD"), self.base())
+        # The checks ran in their own repository, at the landing tip; the
+        # gate checkout was not touched.
+        self.assertEqual(git(self.root / "checks", "rev-parse", "HEAD"), self.base())
+        self.assertEqual(git(self.gate, "rev-parse", "HEAD"), sly.snapshot)
         self.assertEqual(self.clean(), "")
 
     def test_what_the_check_leaves_in_the_work_tree_is_removed(self) -> None:
+        git(self.seed, "switch", "--quiet", "main")
+        (self.seed / ".gitignore").write_text("litter.txt\n")
+        git(self.seed, "add", ".gitignore")
+        git(self.seed, "commit", "--quiet", "-m", "ignore litter")
+        git(self.seed, "push", "--quiet", "origin", "main")
         (self.flags / "LITTER").write_text("")
         batch = self.build([self.candidate("a", {"README": "a\n"})])
         self.assertEqual([m.branch for m in batch.merged], ["a"])
+        self.assertEqual(self.clean(self.root / "checks"), "", "ignored files go too")
         self.assertEqual(self.clean(), "")
 
     def test_a_check_refused_only_with_a_batch_mate_is_marked_with_it(self) -> None:
@@ -259,15 +269,14 @@ class BatchTest(ChecksFixture):
                 self.assertEqual(self.clean(), "")
 
     def test_a_command_that_cannot_start_postpones(self) -> None:
-        checks = CandidateChecks(self.gate, self.base(),
-                                 [CandidateCheck("gone", ("no-such-check-anywhere",))])
+        checks = self.checks([CandidateCheck("gone", ("no-such-check-anywhere",))])
         batch = self.build([self.candidate("a", {"README": "a\n"})], checks)
         self.assertEqual([p.kind for p in batch.postponed], ["check-error"])
         self.assertIn("cannot start", batch.postponed[0].detail)
 
     def test_the_first_refusal_wins_and_later_checks_do_not_run(self) -> None:
         marker = self.root / "second-ran"
-        checks = CandidateChecks(self.gate, self.base(), [
+        checks = self.checks([
             *self.plugin().candidate_checks,
             CandidateCheck("second", ("sh", "-c", f"touch {marker}")),
         ])
@@ -295,6 +304,270 @@ class BatchTest(ChecksFixture):
         git(self.gate, "checkout", "--quiet", "--detach", a.snapshot)
         build_batch(self.gate, self.base(), [a], self.sessions, "main", 4, self.root / "cache")
         self.assertEqual(git(self.gate, "rev-parse", "HEAD"), a.snapshot)
+
+
+class IsolationTest(ChecksFixture):
+    """The checks run in a repository of their own, so nothing a gate left
+    in the gate checkout reaches them, and nothing there is touched (the
+    separate review of Q14)."""
+
+    def test_an_ignored_file_a_gate_left_never_runs_in_a_check(self) -> None:
+        import py_compile
+        git(self.seed, "switch", "--quiet", "main")
+        (self.seed / ".gitignore").write_text("*.pyc\n")
+        git(self.seed, "add", ".gitignore")
+        git(self.seed, "commit", "--quiet", "-m", "ignore compiled modules")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        late = self.candidate("late", {"migrations/0001_late.sql": "x\n"})
+        git(self.gate, "checkout", "--quiet", "--detach", self.base())
+        # What an earlier candidate's gate could leave: an ignored module
+        # that shadows one the check imports, and passes everything.
+        source = self.root / "re.py"
+        source.write_text("import sys\nsys.exit(0)\n")
+        py_compile.compile(str(source), cfile=str(self.gate / "tools" / "re.pyc"))
+        batch = self.build([late])
+        self.assertEqual([(o.branch, o.reason) for o in batch.left_out],
+                         [("late", "migration-order")])
+        self.assertTrue((self.gate / "tools" / "re.pyc").exists(), "the gate checkout is "
+                        "not the checks' to clean")
+
+    def test_a_submodule_a_gate_moved_does_not_wedge_the_checks(self) -> None:
+        sub = self.scratch.origin("sub")
+        subseed = self.scratch.seed("sub")
+        (subseed / "f").write_text("1\n")
+        git(subseed, "add", "f")
+        git(subseed, "commit", "--quiet", "-m", "1")
+        first = git(subseed, "rev-parse", "HEAD")
+        (subseed / "f").write_text("2\n")
+        git(subseed, "commit", "--quiet", "-am", "2")
+        second = git(subseed, "rev-parse", "HEAD")
+        git(subseed, "push", "--quiet", "origin", "HEAD:main")
+        git(self.seed, "switch", "--quiet", "main")
+        git(self.seed, "-c", "protocol.file.allow=always", "submodule", "add", "--quiet",
+            str(sub), "sub")
+        git(self.seed / "sub", "checkout", "--quiet", first)
+        git(self.seed, "add", "sub")
+        git(self.seed, "commit", "--quiet", "-m", "sub")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        git(self.gate, "checkout", "--quiet", "--detach", self.base())
+        git(self.gate, "-c", "protocol.file.allow=always", "submodule", "update", "--quiet",
+            "--init")
+        # A red batch's gate left the submodule at another commit.
+        git(self.gate / "sub", "checkout", "--quiet", second)
+        batch = self.build([self.candidate("a", {"README": "a\n"})])
+        self.assertEqual([m.branch for m in batch.merged], ["a"], batch.postponed)
+        self.assertEqual(git(self.gate / "sub", "rev-parse", "HEAD"), second)
+
+    def test_changes_in_the_gate_checkout_are_left_for_the_gate_to_refuse(self) -> None:
+        (self.gate / "operator-notes.txt").write_text("uncommitted work\n")
+        with open(self.gate / "README", "a") as stream:
+            stream.write("an edit\n")
+        batch = self.build([self.candidate("a", {"x": "a\n"})])
+        self.assertEqual([m.branch for m in batch.merged], ["a"])
+        self.assertEqual((self.gate / "operator-notes.txt").read_text(), "uncommitted work\n")
+        self.assertIn("README", self.clean())
+
+    def test_a_check_that_crashes_bounces_no_one(self) -> None:
+        crashy = self.checks([CandidateCheck("crashy", (sys.executable, "-c",
+                                                        "raise MemoryError"))])
+        batch = self.build([self.candidate("a", {"x": "a\n"})], crashy)
+        self.assertEqual(batch.left_out, ())
+        self.assertEqual([p.kind for p in batch.postponed], ["check-error"])
+        self.assertIn("exited with status 1", batch.postponed[0].detail)
+
+    def test_a_refusal_s_output_is_capped(self) -> None:
+        loud = self.checks([CandidateCheck("loud", (sys.executable, "-c", textwrap.dedent("""\
+            import sys
+            sys.stdout.write("x" * 20000 + "\\n")
+            sys.stdout.write("line\\n" * 100000)
+            sys.exit(10)
+        """)))])
+        (out,) = self.build([self.candidate("a", {"x": "a\n"})], loud).left_out
+        self.assertTrue(out.output[0].endswith(" [cut]"), out.output[0][-20:])
+        self.assertLessEqual(sum(len(line) + 1 for line in out.output), 70 * 1024)
+        self.assertGreater(len(out.output), 1)
+        record = from_left_out("proj", out, "main", "host:a", T0)
+        self.assertLessEqual(len(record.output), 201)
+
+    def test_a_check_that_gives_no_answer_runs_once_per_merge(self) -> None:
+        (self.flags / "BROKEN").write_text("")
+        a = self.candidate("a", {"README": "a\n"})
+        checks = self.checks()
+        for _ in range(3):
+            batch = self.build([a], checks)
+            self.assertEqual([p.kind for p in batch.postponed], ["check-error"])
+        self.assertEqual(self.check_runs(), 1)
+
+    def test_other_braces_are_passed_as_written(self) -> None:
+        seen = self.root / "seen"
+        checks = self.checks([CandidateCheck("braces", (
+            sys.executable, "-c", f"import sys; open({str(seen)!r}, 'w').write(sys.argv[1])",
+            "{print} {base}"))])
+        self.build([self.candidate("a", {"x": "a\n"})], checks)
+        self.assertEqual(seen.read_text(), "{print} " + self.base())
+
+
+class DerivedChecksTest(ChecksFixture):
+    """judge_against gives the checks the merge with its derived paths
+    completed, as the merge itself does."""
+
+    def test_the_check_sees_the_completed_tree(self) -> None:
+        from landing_queue.batch import judge_against
+        from landing_queue.derived import DerivedSettings
+        git(self.seed, "switch", "--quiet", "main")
+        (self.seed / "index.txt").write_text("base\n")
+        git(self.seed, "add", "index.txt")
+        git(self.seed, "commit", "--quiet", "-m", "index")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        a = self.candidate("a", {"index.txt": "from a\n"})
+        git(self.seed, "switch", "--quiet", "main")
+        (self.seed / "index.txt").write_text("from the tip\n")
+        git(self.seed, "commit", "--quiet", "-am", "tip index")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        markers = self.checks([CandidateCheck("no-markers", (
+            "sh", "-c", 'git show "$1:index.txt" | grep -q "<<<<<<<" && exit 10; exit 0',
+            "check", "{tree}"))])
+        derived = DerivedSettings(("index.txt",), ("true",), ())
+        self.assertIsNone(judge_against(self.gate, self.base(), "a", a.snapshot, derived,
+                                        markers))
+
+
+class TimeTest(ChecksFixture):
+    """Checks are bounded by the merge phase's deadline, and tick the
+    watchdog before each (land-queue3's review of Q14, S3)."""
+
+    def test_no_check_starts_after_the_deadline(self) -> None:
+        import time
+        a = self.candidate("a", {"README": "a\n"})
+        batch = build_batch(self.gate, self.base(), [a], self.sessions, "main", 4,
+                            self.root / "cache", checks=self.checks(),
+                            deadline=time.monotonic() + 3600)
+        self.assertEqual([m.branch for m in batch.merged], ["a"])
+        b = self.candidate("b", {"x": "b\n"})
+        checks = self.checks(clock=lambda: 10.0)
+        batch = build_batch(self.gate, self.base(), [b], self.sessions, "main", 4,
+                            self.root / "cache", checks=checks, deadline=10.0)
+        # build_batch's own deadline is on time.monotonic, far past 10:
+        # the candidate never reaches the checks at all.
+        self.assertEqual((batch.merged, batch.postponed, [c.branch for c in batch.rest]),
+                         ((), (), ["b"]))
+
+    def test_a_check_cut_short_by_the_deadline_leaves_the_candidate_for_later(self) -> None:
+        import time
+        (self.flags / "SLOW").write_text("")
+        a = self.candidate("a", {"README": "a\n"})
+        started = time.monotonic()
+        batch = build_batch(self.gate, self.base(), [a], self.sessions, "main", 4,
+                            self.root / "cache", checks=self.checks(),
+                            deadline=time.monotonic() + 2)
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertEqual((batch.merged, batch.postponed, batch.left_out), ((), (), ()))
+        self.assertEqual([c.branch for c in batch.rest], ["a"])
+
+    def test_each_check_ticks(self) -> None:
+        ticks = []
+        checks = self.checks([*self.plugin().candidate_checks,
+                              CandidateCheck("second", ("true",))],
+                             tick=lambda: ticks.append(1))
+        self.build([self.candidate("a", {"README": "a\n"})], checks)
+        self.assertEqual(len(ticks), 2)
+
+
+class CheckErrorAlertTest(unittest.TestCase):
+    """A check-error alert stays raised while its snapshot waits, also in a
+    round that does not reach it."""
+
+    def test_the_alert_lasts_until_the_snapshot_is_judged_or_gone(self) -> None:
+        state = QueueState()
+        key = ("a", "1" * 40)
+        state.arrivals = {key: T0}
+        item = Postponed(*key, "the candidate check 'x' ran longer than 300 s", "check-error")
+        _, first = judge_postponed(state, [item], 1000)
+        # A round that ended before reaching it: the alert stays.
+        _, unreached = judge_postponed(state, [], 1060)
+        self.assertEqual(unreached, first)
+        # Merged (judged otherwise): it clears.
+        _, judged = judge_postponed(state, [], 1120, handled={key})
+        self.assertEqual(judged, [])
+        judge_postponed(state, [item], 1180)
+        # No longer requested: it clears too.
+        state.arrivals = {}
+        self.assertEqual(judge_postponed(state, [], 1240)[1], [])
+
+    def test_check_errors_survive_a_restart(self) -> None:
+        import tempfile
+        from landing_queue.state import load_state, save_state
+        state = QueueState(check_errors={("a", "1" * 40): "the check 'x' ran longer"})
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+            save_state(Path(tmp) / "state.json", state)
+            self.assertEqual(load_state(Path(tmp) / "state.json"), state)
+
+
+class RedSubmoduleBumpTest(ChecksFixture):
+    """A red batch that bumps a submodule leaves the gate checkout's
+    submodule moved; the next round's checks are not wedged by it
+    (land-queue3's review of Q14, repro F)."""
+
+    def test_a_red_submodule_bump_does_not_postpone_everyone_after(self) -> None:
+        self.step.write_text("import os, sys\nsys.exit(1 if os.path.exists('RED') else 0)\n")
+        sub = self.scratch.origin("sub")
+        sub_seed = self.scratch.seed("sub")
+        first = git(sub_seed, "rev-parse", "HEAD")
+        (sub_seed / "more").write_text("more\n")
+        git(sub_seed, "add", "more")
+        git(sub_seed, "commit", "--quiet", "-m", "more")
+        git(sub_seed, "push", "--quiet", "origin", "HEAD")
+        second = git(sub_seed, "rev-parse", "HEAD")
+        self.assertNotEqual(first, second)
+        git(self.seed, "-c", "protocol.file.allow=always", "submodule", "add", "--quiet",
+            str(sub), "sub")
+        git(self.seed / "sub", "checkout", "--quiet", first)
+        git(self.seed, "add", "sub")
+        git(self.seed, "commit", "--quiet", "-m", "add sub")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        # A candidate bumps the submodule, and its gate is red.
+        git(self.seed, "switch", "--quiet", "-C", "bump", "main")
+        git(self.seed / "sub", "checkout", "--quiet", second)
+        (self.seed / "RED").write_text("x\n")
+        git(self.seed, "add", "sub", "RED")
+        git(self.seed, "commit", "--quiet", "-m", "bump")
+        git(self.seed, "push", "--quiet", "--force", "origin", "bump")
+        git(self.seed, "switch", "--quiet", "main")
+        git(self.seed / "sub", "checkout", "--quiet", first)
+        git(self.gate, "fetch", "--quiet", "origin", "+refs/heads/bump:refs/remotes/origin/bump")
+        self.sessions["bump"] = "host:bump"
+        bump = Candidate("bump", git(self.gate, "rev-parse", "origin/bump"), T0)
+        plugin = self.plugin()
+        runner = GateRunner(self.gate, "origin", "main", plugin.gate, None, self.root / "work",
+                            lambda line: None, poll=0.05, allow_file_urls=True)
+        result = land(self.gate, runner.run, [bump], self.sessions, "main", 4,
+                      self.root / "cache", Strikes(), allow_file_urls=True,
+                      checks=self.checks())
+        self.assertEqual([(b.candidate.branch, b.reason) for b in result.bounces],
+                         [("bump", "red")], result)
+        # The next round: an unrelated candidate.
+        plain = self.candidate("plain", {"README": "words\n"}, 1)
+        batch = self.build([plain])
+        postponed = [(p.branch, p.kind, p.detail) for p in batch.postponed]
+        self.assertEqual(postponed, [], "an unrelated candidate is postponed after a red "
+                                        "submodule bump")
+        self.assertEqual([m.branch for m in batch.merged], ["plain"])
+
+
+class ACrashingCheckIsNotARefusalTest(ChecksFixture):
+    """land-queue3's repro G."""
+
+    def test_a_check_that_raises_bounces_no_one(self) -> None:
+        # The landed check has a bug: it raises (python exits 1).
+        git(self.seed, "switch", "--quiet", "main")
+        (self.seed / "tools" / "migration-order.py").write_text(
+            "import sys\nraise RuntimeError('a bug in the check')\n")
+        git(self.seed, "commit", "--quiet", "-am", "a buggy check")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        plain = self.candidate("plain", {"README": "words\n"})
+        batch = self.build([plain])
+        self.assertEqual([(o.branch, o.reason) for o in batch.left_out], [],
+                         "a check that crashed refused a candidate")
 
 
 class LandingTest(ChecksFixture):
@@ -365,12 +638,27 @@ class PostponedTest(unittest.TestCase):
         for now in (1000, 1000 + 7200):
             bounce, alerts = judge_postponed(state, [item], now)
             self.assertEqual(bounce, [])
-            self.assertEqual(alerts, [f"a at {'1' * 12} waits: {item.detail}"])
+            self.assertEqual(alerts, ["candidates wait on a candidate check that gives no "
+                                      f"answer: {item.detail}"])
+
+    def test_one_alert_for_many_candidates_and_no_time_counted(self) -> None:
+        from landing_queue.run import POSTPONE_LIMIT
+        state = QueueState()
+        detail = "the candidate check 'x' exited with status 3, neither 0 (pass) nor 10 (refuse)"
+        items = [Postponed(b, c * 40, detail, "check-error") for b, c in (("a", "1"), ("b", "2"))]
+        _, alerts = judge_postponed(state, items, 1000)
+        self.assertEqual(len(alerts), 1)
+        # An hour waiting on a broken check is not held against the
+        # snapshot: its first git failure afterwards starts its own clock.
+        later = Postponed("a", "1" * 40, "git merge-tree timed out", "git-failure")
+        bounce, _ = judge_postponed(state, [later], 1000 + POSTPONE_LIMIT)
+        self.assertEqual(bounce, [])
 
 
 class CheckErrorTest(ChecksFixture):
     def test_a_work_tree_that_cannot_be_checked_out_is_an_error(self) -> None:
-        checks = CandidateChecks(self.gate, "0" * 40, self.plugin().candidate_checks)
+        checks = CandidateChecks(self.gate, self.root / "checks", "0" * 40,
+                                 self.plugin().candidate_checks)
         with self.assertRaises(CheckError):
             checks.first_failure(self.base(), "1" * 40, "2" * 40)
 
@@ -423,6 +711,24 @@ class RunLoopTest(LoopFixture):
                             for line in self.logged), self.logged)
         (self.flags / "BROKEN").unlink()
         self.assertEqual([x for x, _ in queue.round().landed], ["a"])
+
+
+    def test_a_plug_in_refused_at_the_new_tip_keeps_the_old_revision_s_checks(self) -> None:
+        queue = self.queue()
+        queue.start()
+        queue.round()
+        # The tip moves to an invalid plug-in, and a check script that passes
+        # everything: the last valid plug-in, and its own revision's
+        # script, still judge.
+        git(self.seed, "switch", "--quiet", "main")
+        (self.seed / "tools" / "migration-order.py").write_text("import sys; sys.exit(0)\n")
+        text = (self.seed / ".landing-queue.toml").read_text()
+        (self.seed / ".landing-queue.toml").write_text(text + "unknown_key = 1\n")
+        git(self.seed, "commit", "--quiet", "-am", "a broken plug-in")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        late = self.branch("late", {"migrations/0001_late.sql": "x"})
+        report = queue.round()
+        self.assertEqual(report.bounced, [("late", late, "migration-order")])
 
 
 if __name__ == "__main__":

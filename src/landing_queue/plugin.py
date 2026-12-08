@@ -42,8 +42,7 @@ from pathlib import Path
 from typing import Any
 
 from landing_queue import gitcmd
-from landing_queue.checks import NAME_CHARS, CandidateCheck, is_check_name, placeholders_in
-from landing_queue.checks import PLACEHOLDERS as CHECK_PLACEHOLDERS
+from landing_queue.checks import NAME_CHARS, CandidateCheck, is_check_name
 from landing_queue.gate import GateSettings
 from landing_queue.hold import HoldError, HoldSettings
 from landing_queue.derived import DerivedSettings
@@ -369,14 +368,9 @@ def _candidate_checks(value: Any) -> tuple[CandidateCheck, ...]:
             raise PluginError(f"candidate_check.name {name!r} is given twice")
         if "command" not in item:
             raise PluginError(f"candidate_check.command is required ({name})")
+        # Only {base}, {snapshot} and {tree} are replaced; other braces
+        # (awk's '{print}', say) are passed as written.
         command = _command(f"candidate_check.command ({name})", item["command"])
-        for argument in command:
-            for placeholder in placeholders_in(argument):
-                if placeholder not in CHECK_PLACEHOLDERS:
-                    raise PluginError(
-                        f"candidate_check.command ({name}): unknown placeholder "
-                        f"{{{placeholder}}}; known: "
-                        + ", ".join(f"{{{known}}}" for known in CHECK_PLACEHOLDERS))
         checks.append(CandidateCheck(name, command))
     return tuple(checks)
 
