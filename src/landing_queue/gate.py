@@ -159,6 +159,9 @@ QUEUE_ERROR = "queue-error"
 REGEN_FAILED = "regeneration-failed"
 #: A regenerate-only step ended well (:meth:`GateRunner.regenerate`).
 REGENERATED = "regenerated"
+#: A repair step's command succeeded, or failed (:meth:`GateRunner.repair`).
+REPAIRED = "repaired"
+REPAIR_FAILED = "repair-failed"
 
 #: The gate ceiling when the plug-in sets none and has no hold cap to
 #: follow; the plug-in loader uses the hold cap instead.
@@ -357,6 +360,9 @@ class StepRequest:
             (the queue keeps the last valid plug-in it ran).
         regenerate_only: Only regenerate the derived paths on the tip and
             say whether that worked (:data:`REGENERATED`); no check, no push.
+        repair_index: Only run the plug-in's repair rule with this index on
+            the tip (the landing tip), and say whether it worked
+            (:data:`REPAIRED`, :data:`REPAIR_FAILED`); no check, no push.
     """
 
     checkout: Path
@@ -373,6 +379,7 @@ class StepRequest:
     scratch: Path | None = None
     plugin_revision: str | None = None
     regenerate_only: bool = False
+    repair_index: int | None = None
 
 
 class StatusWriter:
@@ -527,6 +534,10 @@ def _run_step(
                 lines=_tail(str(error)),
             ))
 
+    if request.repair_index is not None:
+        return finish(_with(_repair(request, plugin, candidate_env, snapshot, remaining,
+                                    status), tree=tree))
+
     regenerated = None
     if plugin.derived.regenerate is not None:
         # Before the phase starts: a generator that cannot be found is the
@@ -646,6 +657,58 @@ def _run_step(
     outcome = _push(request, settings, hooks, remaining, sleep, push_env)
     return finish(_with(outcome, tree=tree, certificate=covering, reused=reused,
                         landed_tip=request.tip if outcome.kind == LANDED else None))
+
+
+def _repair(
+    request: StepRequest,
+    plugin,
+    extra_env: dict[str, str],
+    snapshot: "_GitDirSnapshot",
+    remaining: Callable[[], float],
+    status: StatusWriter,
+) -> GateOutcome:
+    """Run a repair rule's command on the checked-out landing tip (Q12).
+
+    The command is the landing tip's plug-in's, run in the gate checkout as
+    the check is: under the throwaway git configuration, with ``.git``
+    restored after it and the checkout made clean at the tip again. What
+    it repairs lives outside the tree (an engine build, a cache).
+    """
+    checkout, tip = request.checkout, request.tip
+    rules = plugin.repairs
+    if not 0 <= request.repair_index < len(rules):
+        return GateOutcome(QUEUE_ERROR, "repair",
+                           f"the plug-in has no repair rule {request.repair_index}")
+    command = list(rules[request.repair_index].command)
+    status.write("phase", name="repair")
+    try:
+        returncode = _run_logged(command, checkout, request.log, remaining(),
+                                 extra_env=extra_env, status=status)
+    except gitcmd.CommandTimeout as error:
+        snapshot.restore()
+        _reset(checkout, tip)
+        return GateOutcome(TIMEOUT, "repair", str(error), lines=_log_tail(request.log))
+    except OSError as error:
+        return GateOutcome(REPAIR_FAILED, "repair", f"cannot run the repair {command[0]!r}: "
+                           f"{error}")
+    restored, intact = snapshot.restore()
+    if restored:
+        status.write("restored", paths=restored)
+    _reset(checkout, tip)
+    if not intact:
+        return GateOutcome(QUEUE_ERROR, "git-dir",
+                           "the repair changed .git in a way that cannot be undone",
+                           lines=tuple(restored))
+    lines = _log_tail(request.log)
+    if returncode == 0:
+        return GateOutcome(REPAIRED, "repair", f"the repair {command[0]!r} succeeded",
+                           lines=lines)
+    if is_signal_exit(returncode):
+        return GateOutcome(NO_VERDICT, "killed",
+                           f"the repair was killed ({_describe(returncode)})", lines=lines)
+    return GateOutcome(REPAIR_FAILED, "repair",
+                       f"the repair {command[0]!r} failed (exit status {returncode})",
+                       lines=lines)
 
 
 def _generator_missing(argv: tuple[str, ...], checkout: Path,
@@ -1700,6 +1763,7 @@ class GateRunner:
         #: it with plugin_revision.
         self.derived: DerivedSettings = derived or DerivedSettings()
         self._regenerate_only = False
+        self._repair_index: int | None = None
         #: Set when a gate left the checkout's .git in a state that could
         #: not be restored: every later gate is refused (a queue error)
         #: until a new runner is made, after the operator's repair.
@@ -1737,6 +1801,17 @@ class GateRunner:
             return self.run(commit, commit)
         finally:
             self._regenerate_only = False
+
+    def repair(self, base: str, index: int) -> GateOutcome:
+        """Run the plug-in's repair rule ``index`` on ``base``, the landing
+        tip, under the wrap (:data:`REPAIRED`, :data:`REPAIR_FAILED`, with
+        its output). Nothing is checked or pushed, and no hold is taken
+        (Q12)."""
+        self._repair_index = index
+        try:
+            return self.run(base, base)
+        finally:
+            self._repair_index = None
 
     def _run_locked(self, tip: str, base: str) -> GateOutcome:
         if self._hold is not None and not self._hold.finish():
@@ -1785,6 +1860,8 @@ class GateRunner:
         argv = [*self.settings.wrap, *self._step_argv(tip, base, url, status_path, log_path)]
         if self._regenerate_only:
             argv.append("--regenerate-only")
+        elif self._repair_index is not None:
+            argv += ["--repair-index", str(self._repair_index)]
         else:
             argv += ["--ack", str(ack_path)]
         env = gitcmd.git_env(self.checkout)
@@ -1806,8 +1883,9 @@ class GateRunner:
         watched: list[str] = []
         self._note_oom(None, oom_before, watched)
         # A regenerate-only step pushes nothing, so it races no one: no hold.
-        hold = self._hold = _HoldThread(None if self._regenerate_only else self.keeper, base,
-                                        ack_path, self._log)
+        pushes = not self._regenerate_only and self._repair_index is None
+        hold = self._hold = _HoldThread(self.keeper if pushes else None, base, ack_path,
+                                        self._log)
         try:
             with open(log_path.with_suffix(".wrap.log"), "ab") as wrap_log:
                 process = subprocess.Popen(
@@ -1966,14 +2044,15 @@ class GateRunner:
         # Its word is checked like any other: the amendment must keep the
         # tip's parents and change only derived paths.
         claimed = [e.get("tip") for e in events if e.get("event") == "regenerated"
-                   and not self._regenerate_only]
+                   and not self._regenerate_only and self._repair_index is None]
         if claimed and isinstance(claimed[-1], str) and self._amended(tip, claimed[-1]):
             tip = claimed[-1]
         # Anything else the step says about a tip is checked against the
         # remote below, never taken as said: a false claim is either
         # refuted there or gives no verdict.
         outcome = _with(outcome, landed_tip=None)
-        if outcome.kind == QUEUE_ERROR and phases & {"siblings", "regenerate", "check", "push"}:
+        if outcome.kind == QUEUE_ERROR and phases & {"siblings", "regenerate", "repair", "check",
+                                                     "push"}:
             # After candidate code ran, a queue error may have been written
             # by it; it must not stop the queue, so it counts as no verdict.
             outcome = _with(outcome, kind=NO_VERDICT,

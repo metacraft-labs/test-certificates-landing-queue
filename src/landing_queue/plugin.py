@@ -64,6 +64,8 @@ _SCHEMA: dict[str, frozenset[str] | None] = {
     "diagnostics": frozenset({"patterns"}),
     "notify": frozenset({"command", "timeout"}),
     "derived": frozenset({"paths", "regenerate", "inputs"}),
+    # An array of tables, validated in _repairs.
+    "repair": None,
     "gate": frozenset({
         "step", "wrap", "timeout", "certificate", "red_exit",
         "red_patterns", "infra_patterns", "transient_patterns",
@@ -77,6 +79,21 @@ _DURATION = re.compile(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?")
 
 class PluginError(Exception):
     """The plug-in file is missing, unreadable or invalid."""
+
+
+@dataclass(frozen=True)
+class RepairRule:
+    """One ``[[repair]]`` rule (Q12).
+
+    Attributes:
+        pattern: A regular expression over the output of a gate that did
+            not land: the refusal it repairs.
+        command: The argv that repairs it, run in the gate checkout at the
+            landing tip.
+    """
+
+    pattern: str
+    command: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -109,6 +126,10 @@ class Plugin:
         gate: The gate settings (``[gate]``). See :mod:`landing_queue.gate`.
             ``hold.cap`` is never shorter than ``gate.timeout``, so a
             hold cannot lapse while the first gate of a streak runs.
+        repairs: The repair rules (``[[repair]]``), in the file's order:
+            a gate that did not land and whose output a rule's pattern
+            matches runs that rule's command once, then is gated again
+            (Q12; :func:`landing.land`).
         derived: The derived paths and their regenerate command
             (``[derived]``). See :mod:`landing_queue.derived`.
         notify: How landing and bounce notices reach a session
@@ -126,6 +147,7 @@ class Plugin:
     diagnostics: tuple[str, ...] = ()
     notify: NotifySettings | None = None
     derived: DerivedSettings = field(default_factory=DerivedSettings)
+    repairs: tuple[RepairRule, ...] = ()
 
 
 def load_plugin(repo: Path, revision: str) -> Plugin:
@@ -241,6 +263,7 @@ def parse_plugin(text: str) -> Plugin:
         diagnostics=_diagnostics(data.get("diagnostics", {})),
         notify=_notify(data.get("notify")),
         derived=_derived(data.get("derived", {})),
+        repairs=_repairs(data.get("repair", [])),
         landing_branch=landing_branch,
         batch_max=batch_max,
         submodule_hosts=tuple(hosts),
@@ -290,6 +313,29 @@ def _path_list(name: str, value: Any) -> tuple[str, ...]:
             raise PluginError(f"{name}: {path!r} cannot be derived: it is git's own, the "
                               "plug-in, or the submodule list")
     return tuple(value)
+
+
+def _repairs(value: Any) -> tuple[RepairRule, ...]:
+    """The ``[[repair]]`` array of tables, each a pattern and a command."""
+    if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+        raise PluginError("repair must be an array of tables ([[repair]])")
+    rules = []
+    for item in value:
+        for key in item:
+            if key not in ("pattern", "command"):
+                raise PluginError(f"unknown key 'repair.{key}'")
+        pattern = item.get("pattern")
+        if not isinstance(pattern, str) or not pattern:
+            raise PluginError("repair.pattern must be a regular expression")
+        try:
+            re.compile(pattern, re.MULTILINE)
+        except re.error as error:
+            raise PluginError(f"repair.pattern: {pattern!r} is not a regular expression: "
+                              f"{error}")
+        if "command" not in item:
+            raise PluginError("repair.command is required")
+        rules.append(RepairRule(pattern, _command("repair.command", item["command"])))
+    return tuple(rules)
 
 
 def _derived(table: dict[str, Any]) -> DerivedSettings:

@@ -46,10 +46,12 @@ A red gate of one candidate bounces that candidate.
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from landing_queue import gitcmd
 from landing_queue.attribution import diagnostic_paths, find_culprit, read_log
@@ -57,9 +59,12 @@ from landing_queue.batch import Batch, LeftOut, Merged, Postponed, build_batch, 
 from landing_queue.collect import Candidate
 from landing_queue.derived import DerivedSettings
 from landing_queue.gate import (
-    LANDED, LOST_RACE, NO_VERDICT, QUEUE_ERROR, RED, REGEN_FAILED, REGENERATED, TIMEOUT,
-    GateOutcome, Strikes,
+    LANDED, LOST_RACE, NO_VERDICT, QUEUE_ERROR, RED, REGEN_FAILED, REGENERATED, REPAIRED,
+    TIMEOUT, GateOutcome, Strikes,
 )
+
+if TYPE_CHECKING:  # the plug-in module imports the gate, as this one does
+    from landing_queue.plugin import RepairRule
 
 #: The bounce reason of a snapshot struck out after two no-verdict gates.
 NO_VERDICT_REASON = "no-verdict"
@@ -129,6 +134,8 @@ class LandingResult:
         lost_races: Lost races in this attempt.
         gates: Gates run.
         landed_tip: The tip of the last batch that landed, or ``None``.
+        repairs: The repairs run (Q12), each its rule's pattern and how it
+            ended (:data:`gate.REPAIRED`, :data:`gate.REPAIR_FAILED`, ...).
     """
 
     batch: Batch | None = None
@@ -144,6 +151,7 @@ class LandingResult:
     lost_races: int = 0
     gates: int = 0
     landed_tip: str | None = None
+    repairs: list[tuple[str, str]] = field(default_factory=list)
 
     def take(self, batch: Batch) -> None:
         """Gather what a newly built batch says about its candidates.
@@ -267,6 +275,8 @@ def land(
     tick: Callable[[], None] | None = None,
     derived: DerivedSettings | None = None,
     regenerate_base: Callable[[str], GateOutcome] | None = None,
+    repairs: Sequence[RepairRule] = (),
+    repair: Callable[[str, int], GateOutcome] | None = None,
 ) -> LandingResult:
     """Build a batch of ``candidates`` on the landing tip, gate it, land it.
 
@@ -293,6 +303,16 @@ def land(
             bounces no one; otherwise the batch lands in order, and the
             candidate whose own regeneration fails is bounced as
             ``regeneration-failed``.
+        repairs: The plug-in's repair rules (Q12).
+        repair: Runs a repair rule on the landing tip:
+            ``repair(base, index)``, normally :meth:`gate.GateRunner.repair`.
+            A gate that did not land, and whose output (its lines, the
+            remote's lines and its message) the first matching rule's
+            pattern matches, runs that rule's repair, at most once per batch
+            in a round, and is gated again when the repair succeeds. Such a
+            refusal is never ``red``: it is the infrastructure's, so it
+            counts as no verdict when the repair cannot help. A repair that
+            fails alerts.
         Others: as :func:`batch.build_batch`.
 
     Raises:
@@ -304,7 +324,8 @@ def land(
     try:
         _land(result, checkout, gate, list(candidates), sessions, landing_branch, batch_max,
               cache_dir, strikes, remote, submodule_hosts, allow_file_urls, deadline,
-              diagnostics, merge_budget, tick or (lambda: None), derived, regenerate_base)
+              diagnostics, merge_budget, tick or (lambda: None), derived, regenerate_base,
+              tuple(repairs), repair)
     finally:
         result.settle(checkout, strikes, candidates, derived)
     return result
@@ -329,6 +350,8 @@ def _land(
     tick: Callable[[], None],
     derived: DerivedSettings | None,
     regenerate_base: Callable[[str], GateOutcome] | None,
+    repairs: tuple[RepairRule, ...],
+    repair: Callable[[str, int], GateOutcome] | None,
 ) -> None:
     limit = batch_max
     # A candidate that got no verdict alone is never batched with others
@@ -386,6 +409,14 @@ def _land(
             return True  # unknown: keep it out of the re-gate, for the next round
 
     base_checked: dict[str, GateOutcome] = {}
+    repaired: set[tuple[str, ...]] = set()
+
+    def matching_rule(outcome: GateOutcome) -> int | None:
+        text = "\n".join((*outcome.lines, *outcome.remote_lines, outcome.message))
+        for index, rule in enumerate(repairs):
+            if re.search(rule.pattern, text, re.MULTILINE):
+                return index
+        return None
 
     def base_check(base: str) -> GateOutcome | None:
         """How regenerating ``base`` alone went (once per base and round),
@@ -427,6 +458,25 @@ def _land(
             return
         outcome = gate(batch.tip, base)
         tick()
+        rule = (matching_rule(outcome)
+                if outcome.kind not in (LANDED, LOST_RACE, QUEUE_ERROR) else None)
+        if rule is not None:
+            key = tuple(m.snapshot for m in batch.merged)
+            if repair is not None and key not in repaired:
+                repaired.add(key)
+                fixed = repair(base, rule)
+                tick()
+                result.repairs.append((repairs[rule].pattern, fixed.kind))
+                if fixed.kind == REPAIRED:
+                    continue  # the same candidates, gated once more
+                result.alerts.append(
+                    f"the repair for {repairs[rule].pattern!r} did not help ({fixed.kind} "
+                    f"{fixed.detail}: {fixed.message})")
+            # Never red: the refusal is the infrastructure's.
+            if outcome.kind in (RED, REGEN_FAILED):
+                outcome = GateOutcome(NO_VERDICT, "repair", outcome.message, lines=outcome.lines,
+                                      remote_lines=outcome.remote_lines, hook=outcome.hook,
+                                      log=outcome.log, tree=outcome.tree)
         result.gated = batch
         result.outcome = outcome
         result.gates += 1

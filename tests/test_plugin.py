@@ -297,6 +297,39 @@ inputs = ["tests/"]
             self.assertIn(fragment, str(caught.exception))
 
 
+class RepairTableTest(unittest.TestCase):
+    def test_no_repairs_by_default(self) -> None:
+        self.assertEqual(parse_plugin(MINIMAL).repairs, ())
+
+    def test_repair_rules_in_order(self) -> None:
+        plugin = parse_plugin(MINIMAL + """
+[[repair]]
+pattern = "unsupported interface envelope version"
+command = ["nix", "develop", "--command", "just", "build"]
+
+[[repair]]
+pattern = '^stale cache'
+command = ["rm-cache"]
+""")
+        self.assertEqual([r.pattern for r in plugin.repairs],
+                         ["unsupported interface envelope version", "^stale cache"])
+        self.assertEqual(plugin.repairs[0].command, ("nix", "develop", "--command", "just", "build"))
+
+    def test_repairs_are_validated(self) -> None:
+        for body, fragment in (
+            ('[[repair]]\npattern = "("\ncommand = ["x"]', "not a regular expression"),
+            ('[[repair]]\npattern = ""\ncommand = ["x"]', "repair.pattern"),
+            ('[[repair]]\ncommand = ["x"]', "repair.pattern"),
+            ('[[repair]]\npattern = "p"', "repair.command"),
+            ('[[repair]]\npattern = "p"\ncommand = []', "repair.command"),
+            ('[[repair]]\npattern = "p"\ncommand = ["x"]\nwhen = 1', "unknown key 'repair.when'"),
+            ('repair = {pattern = "p", command = ["x"]}', "an array of tables"),
+        ):
+            with self.subTest(body=body), self.assertRaises(PluginError) as caught:
+                parse_plugin(MINIMAL + body + "\n")
+            self.assertIn(fragment, str(caught.exception))
+
+
 class DurationTest(unittest.TestCase):
     def test_accepted_forms(self) -> None:
         for value, seconds in ((90, 90), (0, 0), ("45s", 45), ("90m", 5400), ("2h", 7200),

@@ -759,8 +759,11 @@ class Queue:
                     self.state.strikes, remote=config.remote,
                     submodule_hosts=plugin.submodule_hosts, diagnostics=plugin.diagnostics,
                     merge_budget=MERGE_BUDGET, tick=self.tick, derived=plugin.derived,
-                    regenerate_base=runner.regenerate,
+                    regenerate_base=runner.regenerate, repairs=plugin.repairs,
+                    repair=runner.repair,
                 )
+                for _, kind in result.repairs:
+                    self.state.count(f"repairs:{kind}")
         failed: set[tuple[str, str]] = set()
         self._report(result, collected.ineligible, sessions, landing_tip, entries, now, report,
                      failed=failed)
@@ -1094,6 +1097,10 @@ class Queue:
              [(f'{label},reason="{key.split(":", 1)[1]}"', value)
               for key, value in sorted(self.state.counters.items())
               if key.startswith("bounces:")]),
+            ("landing_repairs_total", "counter",
+             [(f'{label},result="{key.split(":", 1)[1]}"', value)
+              for key, value in sorted(self.state.counters.items())
+              if key.startswith("repairs:")]),
             ("landing_lease_reclaims_total", "counter",
              [(label, sum(v for k, v in self.state.counters.items()
                           if k.startswith("lease_reclaims:")))]),
