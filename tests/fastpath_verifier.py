@@ -10,6 +10,7 @@ are the ones the queue published, and a certificate is judged on its
 content, platform, scope and signature.
 
 Usage: fastpath_verifier.py --base=A --keys=STORE --checkout=DIR --platform=P
+       [--shape=platforms|top|nameless]
 
 It reads the notes on ``HEAD^{tree}`` in ``DIR``
 (``refs/notes/test-certificates/certificates``), and counts a record when:
@@ -18,7 +19,9 @@ it is a ``test-certificate.v1`` naming that tree's content, the platform
 and it is signed (``ssh-keygen -Y verify``, namespace
 ``test-certificate-v1``, Standard §6.1) by a key ``active`` in ``STORE``.
 It prints ``{"platforms": [{"platform": P, "skip": [targets...]}]}`` and
-exits 0, as a plan does for any verdict.
+exits 0, as a plan does for any verdict. ``--shape=top`` prints a top-level
+``{"skip": [...]}`` instead (a plan naming no platform), and
+``--shape=nameless`` a platform entry without its name.
 """
 
 from __future__ import annotations
@@ -76,6 +79,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     for name in ("base", "keys", "checkout", "platform"):
         parser.add_argument(f"--{name}", required=True)
+    parser.add_argument("--shape", default="platforms", choices=("platforms", "top", "nameless"))
     args = parser.parse_args()
     print("verifying", file=sys.stderr)  # stderr must not break the JSON
     try:
@@ -105,7 +109,13 @@ def main() -> int:
                 and key_id in active and value
                 and signed(payload.rstrip("\n") + "\n", value, key_id, active[key_id])):
             covered.update(cert.get("targets", []))
-    print(json.dumps({"platforms": [{"platform": args.platform, "skip": sorted(covered)}]}))
+    if args.shape == "top":
+        print(json.dumps({"skip": sorted(covered)}))
+    elif args.shape == "nameless":
+        print(json.dumps({"platforms": [{"skip": sorted(covered)}]}))
+    else:
+        print(json.dumps({"platforms": [{"platform": args.platform,
+                                         "skip": sorted(covered)}]}))
     return 0
 
 

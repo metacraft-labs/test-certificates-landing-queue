@@ -1894,11 +1894,28 @@ class GateRunner:
         without the check, with the managed pre-push gate."""
         return self._in_mode("verified", tip, base)
 
-    def audit(self, tip: str) -> GateOutcome:
+    def audit(self, tip: str, settings: GateSettings | None = None,
+              derived: DerivedSettings | None = None) -> GateOutcome:
         """Run the check alone on ``tip``, a fast-path landing, under the
         wrap (:data:`CHECKED`, or ``red``). Nothing is pushed, and no hold
-        is taken."""
-        return self._in_mode("audit", tip, tip)
+        is taken.
+
+        With ``settings`` (and ``derived``), the check is the one of the
+        plug-in ``tip`` itself carries, read from ``tip``: a landing is
+        judged by the plug-in it landed under, never by one a later batch
+        changed, under which an old tree may have no answer at all
+        (land-queue3's review). The runner's own settings are restored
+        afterwards.
+        """
+        if settings is None:
+            return self._in_mode("audit", tip, tip)
+        kept = (self.settings, self.plugin_revision, self.derived)
+        self.settings, self.plugin_revision = settings, tip
+        self.derived = derived or DerivedSettings()
+        try:
+            return self._in_mode("audit", tip, tip)
+        finally:
+            self.settings, self.plugin_revision, self.derived = kept
 
     def _in_mode(self, mode: str, tip: str, base: str) -> GateOutcome:
         self._mode = mode

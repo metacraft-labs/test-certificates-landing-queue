@@ -72,9 +72,10 @@ from landing_queue.bounces import BounceRecord, from_postponed
 from landing_queue.checks import CandidateChecks
 from landing_queue.collect import Candidate, collect, fetch_commits, fetch_tips
 from landing_queue.fastpath import (
-    AUDIT_TRIES, HOST_TRIES, FastLanding, audit_one, plugin_paths, try_fast_path,
+    AUDIT_TRIES, HOST_TRIES, FastLanding, audit_one, plugin_paths, read_releases,
+    try_fast_path,
 )
-from landing_queue.gate import CHECKED, LANDED, RED, GateOutcome, GateRunner
+from landing_queue.gate import CHECKED, LANDED, QUEUE_ERROR, RED, GateOutcome, GateRunner
 from landing_queue.hold import HoldKeeper
 from landing_queue.landing import LandingError, LandingResult, fetch_landing_tip, land
 from landing_queue.lease import (
@@ -264,6 +265,10 @@ class InstanceConfig:
                           path("LANDING_WORKSPACE_ROOT")),
         )
 
+
+#: Where ``landing-queue fast-release`` leaves its requests, in the state
+#: directory.
+RELEASES = "fast-release"
 
 #: How long a sampled fast-path landing may wait for its audit before the
 #: queue alerts that it is never idle enough to audit.
@@ -775,12 +780,21 @@ class Queue:
                 # record names its path, and its audit sample is kept.
                 fast[(batch.get("fast_branch", ""), batch.get("fast_snapshot", ""))] = \
                     batch["fast_key_class"]
+                key_ids = [k for k in batch.get("fast_key_ids", "").split(",") if k]
                 if batch.get("fast_sampled") == "1" and not any(
                         item.get("merge") == tip for item in self.state.fast_pending):
                     self.state.fast_pending.append({
                         "merge": tip, "branch": batch.get("fast_branch", ""),
-                        "key_ids": [k for k in batch.get("fast_key_ids", "").split(",") if k],
-                        "at": now})
+                        "key_ids": key_ids, "at": now})
+                unconfirmed = self.state.fast_unconfirmed
+                if unconfirmed is None or self._holds(tip, unconfirmed["merge"]):
+                    self.state.fast_unconfirmed = {"merge": tip,
+                                                   "branch": batch.get("fast_branch", ""),
+                                                   "key_ids": key_ids}
+            elif self.state.fast_unconfirmed is not None and self._holds(
+                    tip, self.state.fast_unconfirmed["merge"]):
+                # A gate passed on a tree holding the fast-path landing.
+                self._tip_confirmed()
             if pending:
                 self._log(f"the batch {tip[:12]} landed; recording "
                           f"{', '.join(branch for branch, _ in pending)}")
@@ -835,6 +849,7 @@ class Queue:
             self._handled(by_branch, branch, snapshot)
 
         self._enrol(entries, now_dt)
+        self._apply_releases(now)
 
         before = {id(batch) for batch in self.state.in_flight}
         result = LandingResult()
@@ -872,7 +887,11 @@ class Queue:
                     regenerate_base=self._counted(runner, runner.regenerate),
                     repairs=plugin.repairs, repair=self._counted(runner, runner.repair),
                     repairs_tried=self.state.repairs_tried, checks=checks,
+                    red_base=self._red_base(runner),
                 )
+                if result.landed_tip is not None:
+                    # A gate passed on the landing tip and everything under it.
+                    self._tip_confirmed()
                 for _, kind in result.repairs:
                     self.state.count(f"repairs:{kind}")
         fast: dict[tuple[str, str], str] = {}
@@ -1142,8 +1161,145 @@ class Queue:
             self.state.fast_pending.append({"merge": landed.merge, "branch": landed.branch,
                                             "key_ids": list(landed.key_ids),
                                             "at": int(self._clock())})
+        # No gate has passed on the landing tip now: until one does, a red
+        # gate on it checks the tip alone before bouncing anyone.
+        self.state.fast_unconfirmed = {"merge": landed.merge, "branch": landed.branch,
+                                       "key_ids": list(landed.key_ids)}
+        self.state.fast_red_tip = None
         self._save()
         return landed
+
+    def _audit_at(self, runner: GateRunner, commit: str) -> GateOutcome:
+        """The check alone on ``commit``, under the plug-in ``commit``
+        carries: a landing is judged by the plug-in it landed under, never
+        by one a later batch changed (land-queue3's review). A plug-in that
+        cannot be read there is the queue's error, never the tree's."""
+        try:
+            plugin = load_plugin(self.config.checkout, commit)
+        except PluginError as error:
+            return GateOutcome(QUEUE_ERROR, "plugin",
+                               f"the plug-in at {commit[:12]} cannot be read: {error}")
+        if plugin.gate.step is None:
+            return GateOutcome(QUEUE_ERROR, "plugin",
+                               f"the plug-in at {commit[:12]} has no gate step")
+        return runner.audit(commit, plugin.gate, plugin.derived)
+
+    def _red_base(self, runner: GateRunner) -> Callable[[str], GateOutcome | None]:
+        """For :func:`landing.land`: after a red gate on ``base``, ``None``
+        when ``base`` is known green; otherwise the check's outcome on it
+        alone.
+
+        ``base`` is not known green while it holds a fast-path landing no
+        gate has passed since (``fast_unconfirmed``). A red outcome there is
+        the fast-path landing's: when ``base`` is that landing itself, its
+        claim was false, and its keys are revoked as a red audit would, so
+        an unsampled landing is caught too. Either way the owner is alerted,
+        and nobody is bounced red on it until a landing passes its gate."""
+        def red_base(base: str) -> GateOutcome | None:
+            item = self.state.fast_unconfirmed
+            config = self.config
+            if item is None:
+                return None
+            try:
+                if not _contains(config.checkout, base, item["merge"]):
+                    return None
+            except gitcmd.GitError:
+                pass  # unknown: check the tip
+            if self.state.fast_red_tip == base:
+                return GateOutcome(RED, "landing-tip",
+                                   f"{config.landing_branch} at {base[:12]} is red alone")
+            self._phase("checking-tip", int(self._clock()))
+            outcome = self._counted(runner, self._audit_at)(runner, base)
+            if outcome.kind == CHECKED:
+                if base == item["merge"] and self._audited(base):
+                    self.state.count("fast_audits:passed")
+                self._tip_confirmed()
+                self._save()
+                return outcome
+            if outcome.kind != RED:
+                self._save()
+                return outcome
+            self.state.fast_red_tip = base
+            revoked: list[str] = []
+            problems = ""
+            if base == item["merge"]:
+                because = (f"the fast-path landing {base} is red: a gate on it was red, and "
+                           "so was its check alone")
+                for key_id in item.get("key_ids", []):
+                    try:
+                        if keystore.revoke(config.keys_path, key_id, because,
+                                           datetime.fromtimestamp(self._clock(),
+                                                                  timezone.utc)) is not None:
+                            revoked.append(key_id)
+                    except keystore.KeyStoreError as error:
+                        problems = f"; a key could not be revoked: {error}"
+                self._audited(base)
+                self.state.count("fast_audits:failed")
+            self._alert(f"red-tip:{base}",
+                        f"{config.landing_branch} at {base[:12]} is red with no candidate "
+                        f"merged; it holds the fast-path landing {item['merge'][:12]} of "
+                        f"{item.get('branch') or 'an unknown branch'}, which no gate checked. "
+                        + (f"Revoked {', '.join(revoked) or 'no key'}{problems}. "
+                           if base == item["merge"] else
+                           "The tip has moved since, so no key is revoked. ")
+                        + "No candidate is bounced red until one lands that fixes it: "
+                        f"{outcome.message}")
+            self._save()
+            return outcome
+        return red_base
+
+    def _holds(self, descendant: str, ancestor: str) -> bool:
+        """Whether ``descendant`` contains ``ancestor``; ``False`` when git
+        cannot tell, which leaves the fast-path bookkeeping as it was."""
+        try:
+            return _contains(self.config.checkout, descendant, ancestor)
+        except gitcmd.GitError:
+            return False
+
+    def _audited(self, merge: str) -> bool:
+        """Drop ``merge``'s audit sample, if it has one: it was checked."""
+        kept = [item for item in self.state.fast_pending if item.get("merge") != merge]
+        dropped = len(kept) != len(self.state.fast_pending)
+        self.state.fast_pending[:] = kept
+        return dropped
+
+    def _tip_confirmed(self) -> None:
+        """A gate passed on the landing tip: it is known green again."""
+        self.state.fast_unconfirmed = None
+        self.state.fast_red_tip = None
+        for key in [key for key in self.state.alerts if key.startswith("red-tip:")]:
+            self._clear(key)
+
+    def _apply_releases(self, now: int) -> None:
+        """Apply the operator's ``landing-queue fast-release`` requests: a
+        parked landing leaves ``fast_held``, its keys free again, or goes
+        back to the audit. Requests are files, so the running queue, the
+        state file's only writer, applies them (an edit of the state file
+        would be lost at its next save)."""
+        directory = self.config.state_dir / RELEASES
+        for release in read_releases(directory, self._log):
+            matches = [item for item in self.state.fast_held
+                       if item["merge"].startswith(release.merge)]
+            if len(matches) != 1:
+                self._log(f"fast-release {release.merge}: "
+                          + ("no parked fast-path landing has that commit" if not matches
+                             else "more than one parked landing matches; give more of it"))
+            else:
+                item = matches[0]
+                self.state.fast_held.remove(item)
+                self._clear(f"audit-parked:{item['merge']}")
+                if release.audit:
+                    self.state.fast_pending.append({
+                        "merge": item["merge"], "branch": item.get("branch", ""),
+                        "key_ids": list(item.get("key_ids", [])), "at": now, "tries": 0,
+                        "host_tries": 0})
+                self._log(f"fast-release {item['merge'][:12]}: the parked fast-path landing "
+                          + ("goes back to the audit, its keys still held" if release.audit
+                             else f"is released; its keys "
+                                  f"({', '.join(item.get('key_ids', [])) or 'none'}) "
+                                  "may land on the fast path again"))
+            release.done()
+        self._save()
 
     def _audit(self, runner: GateRunner, plugin: Plugin, now: datetime) -> None:
         """In idle time, audit one sampled fast-path landing (N5): run the
@@ -1152,7 +1308,9 @@ class Queue:
             return
         self._phase("auditing", int(self._clock()))
         try:
-            audited = audit_one(self.state.fast_pending, self._counted(runner, runner.audit),
+            audited = audit_one(self.state.fast_pending,
+                                lambda merge: self._counted(runner, self._audit_at)(runner,
+                                                                                     merge),
                                 self.config.keys_path, now)
         except keystore.KeyStoreError as error:
             self._events("audit:", [f"the audit cannot revoke a key: {error}"])
@@ -1170,12 +1328,15 @@ class Queue:
                     "key_ids": list(audited.key_ids)}
             self.state.fast_held.append(item)
             self._alert(f"audit-parked:{audited.merge}",
-                        f"the audit of the fast-path landing {audited.merge[:12]} ended in a "
-                        f"host failure {HOST_TRIES} times ({audited.outcome.kind} "
+                        f"the audit of the fast-path landing {audited.merge[:12]} of "
+                        f"{audited.branch or 'an unknown branch'} ended in a host failure "
+                        f"{HOST_TRIES} times ({audited.outcome.kind} "
                         f"{audited.outcome.detail}); it is no longer audited, and its keys "
-                        f"({', '.join(item.get('key_ids', [])) or 'none'}) land nothing more "
-                        "on the fast path until the operator removes it from fast_held in "
-                        "the state file, or revokes them")
+                        f"({self._key_owners(audited.key_ids)}) land nothing more on the fast "
+                        "path until the operator runs 'landing-queue fast-release "
+                        f"{audited.merge[:12]}' (add --audit to audit it again), or revokes "
+                        "them. A session whose key is held can still register a new key "
+                        "pair")
         if audited.given_up:
             self._alert(f"audit-given-up:{audited.merge}",
                         f"the audit of the fast-path landing {audited.merge[:12]} gave no "
@@ -1194,6 +1355,18 @@ class Queue:
                         f"check; revoked {', '.join(audited.revoked) or 'no key'}: "
                         f"{audited.outcome.message}")
         self._save()
+
+    def _key_owners(self, key_ids: Sequence[str]) -> str:
+        """Each key id with the session that enrolled it, for an alert."""
+        named = []
+        for key_id in key_ids:
+            try:
+                key = keystore.find(self.config.keys_path, key_id)
+            except keystore.KeyStoreError:
+                key = None
+            named.append(f"{key_id} of {key.session}" if key is not None and key.session
+                         else key_id)
+        return ", ".join(named) or "none"
 
     def _counted(self, runner: GateRunner, step: Callable) -> Callable:
         """``step`` (a regenerate-only or repair step), its steps and

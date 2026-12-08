@@ -24,6 +24,10 @@ Subcommands so far:
     (:mod:`landing_queue.statusrec`).
 ``check-unit``
     Refuse an installed unit that differs from the template (Q7).
+``fast-release``
+    Release a certificate fast-path landing the audit parked (its keys
+    held), or send it back to the audit (``--audit``). The running queue
+    applies the request in its next round.
 ``step``
     One gate step: check a batch tip and push it. The queue runs it under
     the project's ``gate.wrap``; see :mod:`landing_queue.gate`. Its events
@@ -151,6 +155,15 @@ def _parser() -> argparse.ArgumentParser:
     )
     status.add_argument("--repo", required=True, help="the project's repository name")
     status.set_defaults(run=_status)
+
+    release = commands.add_parser(
+        "fast-release", help="release a fast-path landing the audit parked, freeing its keys")
+    release.add_argument("merge", help="the parked landing's merge commit (or a prefix of it)")
+    release.add_argument("--audit", action="store_true",
+                         help="audit it again instead, its keys held meanwhile")
+    release.add_argument("--state-dir", type=Path,
+                         help="the instance's state directory (default: LANDING_STATE_DIR)")
+    release.set_defaults(run=_fast_release)
 
     unit = commands.add_parser("check-unit",
                                help="refuse an installed unit that is not the template (Q7)")
@@ -289,6 +302,26 @@ def _close(args: argparse.Namespace) -> None:
     tip = tips[0]
     close(_store(args), args.repo, args.branch, tip=tip)
     print(f"closed {args.repo} {args.branch} at {tip[:12]}: that tip still lands or bounces")
+
+
+def _fast_release(args: argparse.Namespace) -> None:
+    from landing_queue.fastpath import request_release
+    from landing_queue.run import RELEASES
+
+    state_dir = args.state_dir or (Path(os.path.expanduser(os.environ["LANDING_STATE_DIR"]))
+                                   if os.environ.get("LANDING_STATE_DIR") else None)
+    if state_dir is None:
+        raise CliError("give --state-dir, or set LANDING_STATE_DIR")
+    if not (state_dir / "state.json").is_file():
+        raise CliError(f"{state_dir} holds no queue state")
+    try:
+        request_release(state_dir / RELEASES, args.merge, args.audit)
+    except ValueError as error:
+        raise CliError(str(error)) from None
+    except OSError as error:
+        raise CliError(f"cannot leave the request in {state_dir}: {error}") from None
+    print(f"asked the queue to {'audit again' if args.audit else 'release'} the parked "
+          f"fast-path landing {args.merge}; it does so in its next round, and logs it")
 
 
 def _step(args: argparse.Namespace) -> None:

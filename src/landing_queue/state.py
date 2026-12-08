@@ -42,7 +42,18 @@ every round and at each gate, so a restart resumes where the queue was
 ``fast_held``
     Fast-path landings whose audit ended in a host failure too often to go
     on: their keys land nothing more on the fast path. The operator ends
-    it by removing the entry (or by revoking the key in the key store).
+    it with ``landing-queue fast-release``, which the running queue applies
+    in its next round (an edit of this file would be lost at the running
+    queue's next save), or by revoking the key in the key store.
+``fast_unconfirmed``
+    The newest fast-path landing no gate has passed since: its merge,
+    branch and signing keys. While the landing tip holds it, the tip is
+    not known green, so a red gate checks the tip alone before bouncing
+    anyone (:func:`landing.land`'s ``red_base``). A landing that passes a
+    gate, or that check passing, clears it.
+``fast_red_tip``
+    A landing tip that check found red, so the next rounds on the same tip
+    do not check it again.
 ``last_landing_at``, ``restarts``, ``alerts``, ``counters``
     For the alerts and metrics: the last landing, the restarts of the last
     hour, each raised alert with when it was raised, and the counters the
@@ -96,6 +107,8 @@ class QueueState:
     check_errors: dict[tuple[str, str], str] = field(default_factory=dict)
     fast_pending: list[dict] = field(default_factory=list)
     fast_held: list[dict] = field(default_factory=list)
+    fast_unconfirmed: dict | None = None
+    fast_red_tip: str | None = None
 
     def count(self, name: str, by: int = 1) -> None:
         """Add to a counter the metrics report."""
@@ -123,6 +136,9 @@ def to_json(state: QueueState) -> dict:
         "check_errors": _pairs(state.check_errors),
         "fast_pending": [dict(item) for item in state.fast_pending],
         "fast_held": [dict(item) for item in state.fast_held],
+        "fast_unconfirmed": (dict(state.fast_unconfirmed)
+                             if state.fast_unconfirmed is not None else None),
+        "fast_red_tip": state.fast_red_tip,
     }
 
 
@@ -162,11 +178,20 @@ def from_json(data: Any) -> QueueState:
             fast_held=[{"merge": str(item["merge"]), "branch": str(item.get("branch", "")),
                         "key_ids": [str(k) for k in item.get("key_ids", [])]}
                        for item in data.get("fast_held", [])],
+            fast_unconfirmed=_unconfirmed(data.get("fast_unconfirmed")),
+            fast_red_tip=(str(data["fast_red_tip"]) if data.get("fast_red_tip") else None),
         )
     except StateError:
         raise
     except (TypeError, ValueError, AttributeError, KeyError) as error:
         raise StateError(f"invalid state: {error}") from error
+
+
+def _unconfirmed(item: Any) -> dict | None:
+    if item is None:
+        return None
+    return {"merge": str(item["merge"]), "branch": str(item.get("branch", "")),
+            "key_ids": [str(k) for k in item.get("key_ids", [])]}
 
 
 def load_state(path: Path) -> QueueState:

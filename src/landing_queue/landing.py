@@ -41,7 +41,13 @@ together for one round:
   counts as landed, whatever an earlier batch or gate said about it: a
   bounced or left-out candidate whose commits landed inside another's.
 
-A red gate of one candidate bounces that candidate.
+A red gate of one candidate bounces that candidate, while the landing tip
+is known green: every tree on it passed a gate. A certificate fast-path
+landing puts a tree on it no gate checked, so a red gate on a landing tip
+that holds one the queue has not confirmed first checks the landing tip
+alone (``red_base``). When that is red too, nobody is bounced red on it:
+the batch lands in order, and a candidate that is green there (one that
+fixes the tip) lands, while the red ones wait. A landing confirms the tip.
 """
 
 from __future__ import annotations
@@ -60,7 +66,7 @@ from landing_queue.checks import CandidateChecks, CheckError
 from landing_queue.collect import Candidate
 from landing_queue.derived import DerivedSettings
 from landing_queue.gate import (
-    LANDED, LOST_RACE, NO_VERDICT, QUEUE_ERROR, RED, REGEN_FAILED, REGENERATED, REPAIRED,
+    CHECKED, LANDED, LOST_RACE, NO_VERDICT, QUEUE_ERROR, RED, REGEN_FAILED, REGENERATED, REPAIRED,
     TIMEOUT, GateOutcome, Strikes,
 )
 
@@ -283,6 +289,7 @@ def land(
     repair: Callable[[str, int], GateOutcome] | None = None,
     repairs_tried: dict[str, str] | None = None,
     checks: CandidateChecks | None = None,
+    red_base: Callable[[str], GateOutcome | None] | None = None,
 ) -> LandingResult:
     """Build a batch of ``candidates`` on the landing tip, gate it, land it.
 
@@ -328,6 +335,14 @@ def land(
         checks: The plug-in's candidate checks (Q14), run on each merge
             (:func:`batch.build_batch`) and on the round's end judgement of
             what a candidate's batch-mates did.
+        red_base: Checks a landing tip alone after a red gate on it:
+            ``red_base(base)`` is ``None`` when the tip is known green (it
+            holds no fast-path landing the queue has not confirmed), and
+            otherwise the check's outcome on the tip (normally the fast
+            path's audit). Asked at most once per tip a round, and never
+            after a landing in the round: that tip passed its gate. A red
+            tip bounces nobody red; no answer ends the round, bouncing no
+            one.
         Others: as :func:`batch.build_batch`.
 
     Raises:
@@ -340,7 +355,8 @@ def land(
         _land(result, checkout, gate, list(candidates), sessions, landing_branch, batch_max,
               cache_dir, strikes, remote, submodule_hosts, allow_file_urls, deadline,
               diagnostics, merge_budget, tick or (lambda: None), derived, regenerate_base,
-              tuple(repairs), repair, {} if repairs_tried is None else repairs_tried, checks)
+              tuple(repairs), repair, {} if repairs_tried is None else repairs_tried, checks,
+              red_base)
     finally:
         result.settle(checkout, strikes, candidates, derived, checks)
     return result
@@ -369,6 +385,7 @@ def _land(
     repair: Callable[[str, int], GateOutcome] | None,
     repairs_tried: dict[str, str],
     checks: CandidateChecks | None,
+    red_base: Callable[[str], GateOutcome | None] | None = None,
 ) -> None:
     limit = batch_max
     # A candidate that got no verdict alone is never batched with others
@@ -426,6 +443,22 @@ def _land(
             return True  # unknown: keep it out of the re-gate, for the next round
 
     base_checked: dict[str, GateOutcome] = {}
+    # Each landing tip a red gate found red alone (red_base), and whether a
+    # gate landed in the round: the tip it left passed that gate.
+    red_tips: dict[str, GateOutcome | None] = {}
+    tip_green = False
+
+    def tip_is_red(base: str) -> GateOutcome | None:
+        """After a red gate on ``base``: ``None`` when ``base`` is known
+        green, or is green alone; the outcome on it alone otherwise."""
+        if red_base is None or tip_green:
+            return None
+        if base not in red_tips:
+            tick()
+            alone = red_base(base)
+            tick()
+            red_tips[base] = None if alone is None or alone.kind == CHECKED else alone
+        return red_tips[base]
     def matching_rule(outcome: GateOutcome) -> int | None:
         """The first rule matching a push refusal's output (never a check's:
         a candidate's failing test may print the same words)."""
@@ -537,6 +570,7 @@ def _land(
             result.bounces.append(provisional)
             provisional = None
         if outcome.kind == LANDED:
+            tip_green = True
             snapshots = [m.snapshot for m in merged] + [c.snapshot for c in batch.carried]
             strikes.landed(snapshots)
             # The tip that landed: the batch tip, or the batch tip with its
@@ -619,6 +653,26 @@ def _land(
                 in_order.pop(0)
                 continue
             in_order = groups_of(batch)
+            continue
+        alone = tip_is_red(base) if outcome.kind == RED else None
+        if alone is not None and alone.kind != RED:
+            # Whether the landing tip is red alone is unknown: nobody is
+            # judged on it this round.
+            result.alerts.append(
+                f"a gate was red on {landing_branch} at {base[:12]}, which holds a fast-path "
+                f"landing no gate has passed, and checking it alone gave no answer "
+                f"({alone.kind} {alone.detail}: {alone.message}); nobody is bounced")
+            return
+        if alone is not None:
+            # The landing tip is red alone: red is no verdict on a
+            # candidate. A batch lands in order, so one that fixes the tip
+            # lands; the others wait.
+            if len(merged) > 1:
+                in_order = groups_of(batch)
+                continue
+            if in_order is None:
+                return
+            in_order.pop(0)
             continue
         if outcome.kind in (RED, TIMEOUT) and len(merged) == 1:
             single = merged[0]

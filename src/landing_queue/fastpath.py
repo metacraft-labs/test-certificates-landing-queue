@@ -58,14 +58,26 @@ Who may sign is the operator's decision of 2026-12-04 (option (c)):
 session keys, enrolled at registration (:mod:`landing_queue.keystore`),
 checked afterwards by a sampled audit (:func:`audit_one`) that runs the
 check on a fast-path landing and revokes the keys behind one that fails.
+The audit runs under the plug-in the landing carries, so a later plug-in
+cannot turn an honest key's tree into a failure. A landing the audit gave
+up on with the host failing (parked) keeps its keys held until the
+operator's ``landing-queue fast-release`` (:func:`request_release`).
+
+A fast-path landing is also the one tree on the landing tip no gate
+passed, so the run loop does not take the tip as green while it holds one:
+a red gate on it first checks the tip alone (:func:`landing.land`'s
+``red_base``), and a red tip bounces nobody and revokes the keys behind it.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import posixpath
 import random
+import re
 import subprocess
+import tempfile
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -264,7 +276,9 @@ def try_fast_path(
         if isinstance(why, str):
             result.passed_over.append((candidate.branch, why))
             continue
-        tree, records, keys = why
+        tree, signed = why
+        records = tuple(record for record, _ in signed)
+        keys = tuple(dict.fromkeys(key for _, key in signed))
         verdict = _verify(checkout, base, candidate, tree, records, settings, keys_path, checks,
                           prepare, result)
         if verdict is None:
@@ -276,10 +290,10 @@ def try_fast_path(
             # Only claims for a platform the verifier judged stand behind
             # the landing: a key's honest claim for another platform is no
             # claim about the gate host's check (the separate review).
-            keys = tuple(key for key in keys
-                         if any(_platform(r) in verdict and
-                                signatures.verified_key(r, {key: public[key]})
-                                for r in records))
+            # The pairs are the signatures _ineligible verified: no record
+            # is checked twice.
+            keys = tuple(dict.fromkeys(key for record, key in signed
+                                       if _platform(record) in verdict))
             if not keys:
                 result.passed_over.append(
                     (candidate.branch, "no verified claim is for a platform the verifier "
@@ -313,10 +327,10 @@ def try_fast_path(
 def _ineligible(checkout: Path, base: str, candidate: Candidate, public: Mapping[str, str],
                 protected: frozenset[str], waiting: Mapping[str, str] | None = None,
                 target: str | None = None
-                ) -> str | tuple[str, tuple[str, ...], tuple[str, ...]]:
+                ) -> str | tuple[str, tuple[tuple[str, str], ...]]:
     """Why the candidate cannot take the fast path, cheaply, before any
-    step runs; or its tree, the whole-tree records on it whose signatures
-    verify against the queue's active keys, and those keys.
+    step runs; or its tree, and each whole-tree record on it whose
+    signature verifies against the queue's active keys, with that key.
 
     Only verified records count: a record's ``key_id`` is a claim, and the
     keys behind a landing are the ones the audit revokes.
@@ -343,32 +357,46 @@ def _ineligible(checkout: Path, base: str, candidate: Candidate, public: Mapping
     # certificate target and say passed. Another target's record, or a
     # failed one, is not a claim the landing rests on, and its signer must
     # not answer for the landing in the audit (the separate review).
-    claims = [record for record in found.records if _claims(record, target)][:MAX_RECORDS]
+    # The signature budget is spent only on records naming a key the store
+    # holds as active: anyone who can push the notes ref could otherwise
+    # bury a session's record behind MAX_RECORDS made-up ones.
+    enrolled = {*public, *(waiting or {})}
+    claims = [record for record in found.records
+              if _claims(record, target) and _key_id(record) in enrolled]
     if not claims:
-        return "no whole-tree certificate on its tree claims the check passed"
-    records, keys = [], []
+        return ("no whole-tree certificate on its tree claims the check passed under a key "
+                "active in the queue's store")
+    claims = claims[:MAX_RECORDS]
+    signed: list[tuple[str, str]] = []
     for record in claims:
         key_id = signatures.verified_key(record, public)
         if key_id is not None:
-            records.append(record)
-            if key_id not in keys:
-                keys.append(key_id)
-    if not records:
+            signed.append((record, key_id))
+    if not signed:
         if waiting and any(signatures.verified_key(record, waiting) for record in claims):
             return ("its key's earlier fast-path landing awaits its audit, which runs in an "
                     "idle round")
         return ("no certificate on its tree carries a signature that verifies with a key "
                 "active in the queue's store")
-    return tree, tuple(records), tuple(keys)
+    return tree, tuple(signed)
 
 
-def _platform(record: str) -> str | None:
+def _field(record: str, name: str) -> str | None:
+    """A record's ``[certificate]`` string field, or ``None``."""
     try:
         cert = tomllib.loads(record).get("certificate")
     except tomllib.TOMLDecodeError:
         return None
-    platform = cert.get("platform") if isinstance(cert, dict) else None
-    return platform if isinstance(platform, str) else None
+    value = cert.get(name) if isinstance(cert, dict) else None
+    return value if isinstance(value, str) else None
+
+
+def _platform(record: str) -> str | None:
+    return _field(record, "platform")
+
+
+def _key_id(record: str) -> str | None:
+    return _field(record, "key_id")
 
 
 def _claims(record: str, target: str | None) -> bool:
@@ -566,6 +594,88 @@ def _revoke(item: Mapping, keys_path: Path, now: datetime, because: str) -> tupl
     return tuple(revoked)
 
 
+#: A commit id, or an unambiguous prefix of one, as an operator gives it.
+_COMMIT_PREFIX = re.compile(r"[0-9a-f]{7,64}")
+
+
+@dataclass(frozen=True)
+class Release:
+    """One ``landing-queue fast-release`` request.
+
+    Attributes:
+        merge: The parked landing's merge commit, or a prefix of it.
+        audit: Audit it again, its keys held meanwhile, instead of freeing
+            its keys.
+        path: The request file, removed by :meth:`done`.
+    """
+
+    merge: str
+    audit: bool
+    path: Path
+
+    def done(self) -> None:
+        """Remove the request: it was applied, or refused with a log line."""
+        try:
+            self.path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def request_release(directory: Path, merge: str, audit: bool) -> Path:
+    """Leave a request for the queue to release a parked fast-path landing
+    (one in the state's ``fast_held``); the running queue applies it in its
+    next round, and a stopped one when it starts. The file is written
+    whole, then renamed into place, so the queue never reads part of one.
+
+    Raises:
+        ValueError: ``merge`` is not a commit id or a prefix of one.
+        OSError: the request cannot be written.
+    """
+    merge = merge.strip().lower()
+    if not _COMMIT_PREFIX.fullmatch(merge):
+        raise ValueError(f"{merge!r} is not a commit id (7 to 64 hex digits)")
+    directory.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".request-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            json.dump({"merge": merge, "audit": bool(audit)}, out)
+        final = directory / f"{merge}-{os.path.basename(temporary)[len('.request-'):]}.json"
+        os.replace(temporary, final)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+    return final
+
+
+def read_releases(directory: Path, log: Callable[[str], None]) -> list[Release]:
+    """The requests waiting in ``directory``, oldest first. One that cannot
+    be read is logged and removed: it would otherwise be refused again
+    every round."""
+    try:
+        paths = sorted((path for path in directory.glob("*.json")),
+                       key=lambda path: path.stat().st_mtime)
+    except OSError:
+        return []
+    releases = []
+    for path in paths:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            merge = data["merge"]
+            if not isinstance(merge, str) or not _COMMIT_PREFIX.fullmatch(merge):
+                raise ValueError(f"{merge!r} is not a commit id")
+            releases.append(Release(merge, bool(data.get("audit", False)), path))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            log(f"fast-release: the request {path.name} cannot be read, and is dropped: "
+                f"{error}")
+            Release("", False, path).done()
+    return releases
+
+
 __all__ = ["AUDIT_TRIES", "AuditResult", "FastLanding", "FastResult", "PLACEHOLDERS",
-           "PLUGIN_FILE", "HOST_TRIES", "audit_one", "covered", "plugin_paths",
-           "try_fast_path"]
+           "PLUGIN_FILE", "HOST_TRIES", "Release", "audit_one", "covered", "plugin_paths",
+           "read_releases", "request_release", "try_fast_path"]
