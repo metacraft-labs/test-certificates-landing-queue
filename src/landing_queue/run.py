@@ -792,12 +792,14 @@ class Queue:
                         item.get("merge") == tip for item in self.state.fast_pending):
                     self.state.fast_pending.append({
                         "merge": tip, "branch": batch.get("fast_branch", ""),
-                        "key_ids": key_ids, "at": now})
+                        "key_ids": key_ids, "at": now,
+                        "lane": batch.get("fast_lane") or "fast"})
                 unconfirmed = self.state.fast_unconfirmed
                 if unconfirmed is None or self._holds(tip, unconfirmed["merge"]):
                     self.state.fast_unconfirmed = {"merge": tip,
                                                    "branch": batch.get("fast_branch", ""),
-                                                   "key_ids": key_ids}
+                                                   "key_ids": key_ids,
+                                                   "lane": batch.get("fast_lane") or "fast"}
             elif self.state.fast_unconfirmed is not None and self._holds(
                     tip, self.state.fast_unconfirmed["merge"]):
                 # A gate passed on a tree holding the fast-path landing.
@@ -1205,15 +1207,31 @@ class Queue:
         docs = try_docs_lane(
             config.checkout, config.remote, config.landing_branch,
             lambda: fetch_landing_tip(config.checkout, config.remote, config.landing_branch),
-            self.state.queue_tip, candidates, sessions, plugin, config.keys_path, checks,
+            self.state.queue_tip,
+            self.state.fast_unconfirmed is None and self.state.fast_bad_tip is None,
+            candidates, sessions, plugin, config.keys_path, checks,
             prepare=self._counted(runner, runner.prepare),
             land=lambda tip, base, facts: self._gate(runner, runner.land_verified,
                                                      facts)(tip, base),
             protected=protected, held=self._held_keys(),
+            refused=frozenset(self.state.docs_refused),
         )
         self._events("docs:", docs.alerts)
         for branch, why in docs.passed_over:
             self._log(f"docs lane: {branch} waits for a batch: {why}")
+        live = {(c.branch, c.snapshot) for c in candidates}
+        self.state.docs_refused = [pair for pair in self.state.docs_refused if pair in live]
+        for branch, snapshot, why in docs.refused:
+            # It goes to a batch from now on, so one candidate whose landing
+            # keeps failing never holds the lane; its owner is told why.
+            self.state.docs_refused.append((branch, snapshot))
+            line = (f"{config.repo}: {branch} at {snapshot[:12]} did not land on the docs "
+                    f"lane ({why}); it waits for a batch instead")
+            self._log(line)
+            if plugin.notify is not None and sessions.get(branch):
+                delivery = send(plugin.notify, sessions[branch], line)
+                if delivery.delivered_to is None:
+                    self._log(f"could not tell {branch}: {'; '.join(delivery.errors)}")
         return self._landed_unchecked(docs.landed)
 
     def _landed_unchecked(self, landed: FastLanding | None) -> FastLanding | None:
@@ -1224,15 +1242,32 @@ class Queue:
             return None
         self.state.strikes.landed([landed.snapshot])
         self.state.count(f"{landed.lane}_landings:{landed.key_class}")
+        below = self.state.fast_unconfirmed
+        if below is not None and self.state.fast_bad_tip is not None \
+                and self.state.fast_bad_tip.get("kind") == TIMEOUT \
+                and not any(item["merge"] == below["merge"] for item in self.state.fast_held):
+            # The landing under this one left the tip timing out, and its
+            # keys were held only while it was the tip: keep them held
+            # until the operator decides (the separate review).
+            self.state.fast_held.append({"merge": below["merge"],
+                                         "branch": below.get("branch", ""),
+                                         "key_ids": list(below.get("key_ids", []))})
+            self._alert(f"audit-parked:{below['merge']}",
+                        f"the fast-path landing {below['merge'][:12]} of "
+                        f"{below.get('branch') or 'an unknown branch'} left the landing tip "
+                        f"timing out, and a landing went on top of it; its keys "
+                        f"({self._key_owners(below.get('key_ids', []))}) stay held until "
+                        f"the operator runs 'landing-queue fast-release "
+                        f"{below['merge'][:12]}', or revokes them")
         self.state.queue_tip = landed.merge
         if landed.sampled:
             self.state.fast_pending.append({"merge": landed.merge, "branch": landed.branch,
                                             "key_ids": list(landed.key_ids),
-                                            "at": int(self._clock())})
+                                            "at": int(self._clock()), "lane": landed.lane})
         # No gate has passed on the landing tip now: until one does, a red
         # gate on it checks the tip alone before bouncing anyone.
         self.state.fast_unconfirmed = {"merge": landed.merge, "branch": landed.branch,
-                                       "key_ids": list(landed.key_ids)}
+                                       "key_ids": list(landed.key_ids), "lane": landed.lane}
         self.state.fast_bad_tip = None
         self.state.fast_waiting = []
         self._save()
@@ -1311,7 +1346,14 @@ class Queue:
             self.state.fast_bad_tip = {"tip": base, "kind": RED}
             revoked: list[str] = []
             problems = ""
-            if base == item["merge"]:
+            if base == item["merge"] and item.get("lane") == "docs":
+                # A docs landing on a tip a gate had passed: held, not
+                # revoked, as its audit would (land-queue3's review).
+                self._hold_docs_keys(base, item.get("branch", ""), item.get("key_ids", []),
+                                     "a gate on it was red, and so was its check alone")
+                self._audited(base)
+                self.state.count("fast_audits:failed")
+            elif base == item["merge"]:
                 because = (f"the fast-path landing {base} is red: a gate on it was red, and "
                            "so was its check alone")
                 for key_id in item.get("key_ids", []):
@@ -1328,7 +1370,9 @@ class Queue:
                         f"{config.landing_branch} at {base[:12]} is red with no candidate "
                         f"merged; it holds the fast-path landing {item['merge'][:12]} of "
                         f"{item.get('branch') or 'an unknown branch'}, which no gate checked. "
-                        + (f"Revoked {', '.join(revoked) or 'no key'}{problems}. "
+                        + ("Its keys are held. " if base == item["merge"]
+                           and item.get("lane") == "docs" else
+                           f"Revoked {', '.join(revoked) or 'no key'}{problems}. "
                            if base == item["merge"] else
                            "The tip has moved since, so no key is revoked. ")
                         + "No candidate is bounced red until one lands that fixes it: "
@@ -1344,6 +1388,22 @@ class Queue:
             return _contains(self.config.checkout, descendant, ancestor)
         except gitcmd.GitError:
             return False
+
+    def _hold_docs_keys(self, merge: str, branch: str, key_ids: Sequence[str],
+                        why: str) -> None:
+        """Hold the keys behind a docs landing whose whole check failed,
+        for the operator: a docs certificate claims only the docs check
+        set, and a failing check outside it may read the docs too. Released
+        with ``landing-queue fast-release``, or revoked by hand."""
+        if not any(item["merge"] == merge for item in self.state.fast_held):
+            self.state.fast_held.append({"merge": merge, "branch": branch,
+                                         "key_ids": list(key_ids), "lane": "docs"})
+        self._alert(f"audit-parked:{merge}",
+                    f"the docs-lane landing {merge[:12]} of {branch or 'an unknown branch'} "
+                    f"is red: {why}. Its keys ({self._key_owners(key_ids)}) are held, not "
+                    "revoked: the failing check may be one outside the docs check set. "
+                    f"Run 'landing-queue fast-release {merge[:12]}' to free them, or revoke "
+                    "them")
 
     def _bad_landing(self) -> list[dict]:
         """The unconfirmed fast-path landing, while the tip holding it was
@@ -1408,7 +1468,7 @@ class Queue:
                     self.state.fast_pending.append({
                         "merge": item["merge"], "branch": item.get("branch", ""),
                         "key_ids": list(item.get("key_ids", [])), "at": now, "tries": 0,
-                        "host_tries": 0})
+                        "host_tries": 0, "lane": item.get("lane", "fast")})
                 self._log(f"fast-release {item['merge'][:12]}: the parked fast-path landing "
                           + ("goes back to the audit, its keys still held" if release.audit
                              else f"is released; its keys "
@@ -1439,7 +1499,11 @@ class Queue:
             f"host ({audited.outcome.kind} {audited.outcome.detail}: "
             f"{audited.outcome.message}); it waits, and its keys stay held"]
             if audited.host_failed else [])
-        if audited.parked:
+        if audited.parked and audited.outcome.kind == RED:
+            # A docs landing whose whole check failed: held, not revoked.
+            self._hold_docs_keys(audited.merge, audited.branch, audited.key_ids,
+                                 f"its audit failed the whole check: {audited.outcome.message}")
+        elif audited.parked:
             item = {"merge": audited.merge, "branch": audited.branch,
                     "key_ids": list(audited.key_ids)}
             self.state.fast_held.append(item)
@@ -1465,6 +1529,10 @@ class Queue:
                                             "failed" if kind == RED else
                                             "host-failed" if audited.host_failed else
                                             "no-answer"))
+        if kind == CHECKED and self.state.fast_unconfirmed is not None \
+                and self.state.fast_unconfirmed["merge"] == audited.merge:
+            # The tip it left passed the check alone: known green again.
+            self._tip_confirmed()
         if kind == RED:
             self._alert(f"audit:{audited.merge}",
                         f"the audit of the fast-path landing {audited.merge[:12]} failed its "

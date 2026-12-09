@@ -495,12 +495,34 @@ class SettleTest(FastPathFixture):
         restarted.start()
         restarted.round()
         self.assertEqual(restarted.state.in_flight, [])
-        self.assertEqual(restarted.state.fast_unconfirmed["merge"], merge,
-                         "the settle marks the landing unconfirmed")
         # The sample came back with the settle, and this idle round
-        # audited it: the check ran once, on the landing.
+        # audited it: the check ran once, on the landing, which passed, so
+        # the tip it left is known green.
         self.assertEqual(self.steps_run(), 1)
         self.assertEqual(restarted.state.fast_pending, [])
+        self.assertIsNone(restarted.state.fast_unconfirmed)
+
+    def test_the_settle_marks_the_landing_unconfirmed(self) -> None:
+        snapshot = self.fast_branch("a")
+        queue = self.queue()
+        queue.start()
+        self.assertEqual(queue.round().landed, [("a", snapshot)])
+        merge = self.origin_main()
+        base = git(self.origin, "rev-parse", f"{merge}^1")
+        queue.state.fast_pending.clear()
+        queue.state.fast_unconfirmed = None
+        queue.state.in_flight.append({
+            "tip": merge, "base": base, "fast_branch": "a", "fast_snapshot": snapshot,
+            "fast_key_class": "session", "fast_key_ids": "session-a", "fast_sampled": "0"})
+        queue._save()
+        # A red candidate: with the landing unconfirmed, its red gate is
+        # followed by a check of the tip alone, before it is bounced.
+        git(self.seed, "pull", "--quiet", "--ff-only", "origin", "main")
+        red = self.branch("r", {"BAD": "x"})
+        restarted = self.queue()
+        restarted.start()
+        self.assertEqual(restarted.round().bounced, [("r", red, "red")])
+        self.assertEqual(self.steps_run(), 2, "the candidate's gate and the tip alone")
 
 
 class HeldKeyTest(FastPathFixture):
@@ -698,6 +720,26 @@ class HangingFastLandingTest(FastPathFixture):
         self.assertIsNone(entry(self.store, "proj", "e").last_landed_path)
         self.assertTrue(any("its key is held" in line for line in self.logged), self.logged)
         del held
+
+
+    def test_a_landing_on_top_keeps_the_timed_out_landing_s_keys_held(self) -> None:
+        slow = self.fast_branch("a", {"HANG": "x"})
+        queue = self.queue()
+        queue.start()
+        self.assertEqual(queue.round().landed, [("a", slow)])
+        merge = self.origin_main()
+        git(self.seed, "pull", "--quiet", "--ff-only", "origin", "main")
+        self.branch("c", {"c.txt": "c"})
+        queue.round()  # the tip times out alone
+        self.assertEqual(queue.state.fast_bad_tip["kind"], "timeout")
+        # Another session's certified tree lands on top on the fast path:
+        # a's keys were held only while a's landing was the tip.
+        git(self.seed, "pull", "--quiet", "--ff-only", "origin", "main")
+        g = self.fast_branch("g", {"g.txt": "g"}, key_id="session-g")
+        self.assertIn(("g", g), queue.round().landed)
+        self.assertEqual([item["merge"] for item in queue.state.fast_held], [merge])
+        self.assertTrue(any("ALERT" in line and "stay held" in line for line in self.logged),
+                        self.logged)
 
 
 class WaitingTest(FastPathFixture):

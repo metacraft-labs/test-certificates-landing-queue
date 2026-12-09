@@ -353,11 +353,19 @@ scope = ["docs", "README.md"]
                      "inputs = [\"docsx/\"]\n[docs_lane]\npaths = [\"docs/\"]\n"
                      "scope = [\"docs\"]\n")
 
+    def test_a_docs_path_among_the_derived_paths_is_refused(self) -> None:
+        body = (MINIMAL + "[derived]\npaths = [\"docs/index.md\"]\nregenerate = [\"g\"]\n"
+                "inputs = []\n[docs_lane]\npaths = [\"docs/\"]\nscope = [\"docs\"]\n")
+        with self.assertRaises(PluginError) as caught:
+            parse_plugin(body)
+        self.assertIn("among derived.paths", str(caught.exception))
+
     def test_docs_lane_is_validated(self) -> None:
         for body, fragment in (
             ('paths = ["docs/"]', "docs_lane.scope is required"),
             ('paths = ["docs/*.md"]\nscope = ["docs"]', "glob"),
             ('paths = ["docs/"]\nscope = ["docs/"]', "trailing"),
+            ('paths = ["docs/"]\nscope = ["docs", "docs"]', "twice"),
             ('paths = ["docs/"]\nscope = ["docs"]\ncertificate = ""', "certificate"),
             ('paths = [".landing-queue.toml"]\nscope = ["docs"]', "cannot be listed"),
             ('colour = 1', "unknown key 'docs_lane.colour'"),

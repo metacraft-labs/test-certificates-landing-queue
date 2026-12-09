@@ -155,10 +155,14 @@ class FastResult:
         alerts: The queue's own errors: notes that cannot be fetched, a key
             store that cannot be read, a verifier that gives no answer.
         steps: The gate steps run (prepare and landing), for the metrics.
+        refused: Candidates whose landing step failed, with why, as
+            ``(branch, snapshot, why)`` (the docs lane: they go to a batch
+            from then on, and their owners are told).
     """
 
     landed: FastLanding | None = None
     passed_over: list[tuple[str, str]] = field(default_factory=list)
+    refused: list[tuple[str, str, str]] = field(default_factory=list)
     alerts: list[str] = field(default_factory=list)
     steps: int = 0
 
@@ -598,6 +602,15 @@ def audit_one(pending: list[dict], audit: Callable[[str], GateOutcome], keys_pat
             pending.insert(0, item)
             raise
         return AuditResult(item["merge"], outcome, revoked, given_up=True)
+    if item.get("lane") == "docs":
+        # A docs certificate claims only the docs check set, on a parent a
+        # gate had passed; the whole check failing may be a check outside
+        # that set that also reads the docs. The keys are held for the
+        # operator, never revoked on that alone (land-queue3's review).
+        pending.pop(0)
+        return AuditResult(item["merge"], outcome, parked=True,
+                           key_ids=tuple(item.get("key_ids", [])),
+                           branch=str(item.get("branch", "")))
     revoked = _revoke(item, keys_path, now,
                       f"the audit of the fast-path landing {item['merge']} failed its check")
     pending.pop(0)

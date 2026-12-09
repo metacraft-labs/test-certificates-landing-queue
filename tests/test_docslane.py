@@ -133,6 +133,29 @@ class NotOnTheDocsLaneTest(DocsFixture):
         self.assert_batched(queue, d)
         self.assertTrue(any("outside the docs paths" in line for line in self.logged))
 
+    def test_a_candidate_whose_own_code_change_the_tip_already_has(self) -> None:
+        # The merge would change only docs, but the candidate itself changes
+        # code too: rule 1 of the lane is about the candidate's own changes.
+        queue = self.started()
+        start = git(self.seed, "rev-parse", "main")
+        c = self.branch("c", {"src.txt": "code"})
+        self.assertEqual([branch for branch, _ in queue.round().landed], ["c"])
+        git(self.seed, "pull", "--quiet", "--ff-only", "origin", "main")
+        d = self.docs_branch("d", {"docs/guide.md": "g", "src.txt": "code"}, start=start)
+        queue.round()
+        self.assertIsNone(entry(self.store, "proj", "d").last_landed_path)
+        self.assertTrue(any("it changes src.txt, outside the docs paths" in line
+                            for line in self.logged), self.logged)
+        del c
+
+    def test_a_candidate_whose_docs_landing_failed_before(self) -> None:
+        queue = self.started()
+        d = self.docs_branch("d", {"docs/guide.md": "g"})
+        queue.state.docs_refused = [("d", d)]
+        self.assert_batched(queue, d)
+        self.assertTrue(any("its docs-lane landing failed before" in line
+                            for line in self.logged), self.logged)
+
     def test_a_tip_the_queue_did_not_push(self) -> None:
         queue = self.started()
         self.scratch.commit_on_origin("proj", "direct.txt", "a direct push\n")
@@ -253,10 +276,34 @@ class DocsAuditTest(DocsFixture):
         self.assertEqual(queue.round().landed, [("d", d)])
         # An innocent candidate is red on the docs landing: not bounced,
         # and the tip check revokes the docs key.
+        merge = self.origin_main()
         git(self.seed, "pull", "--quiet", "--ff-only", "origin", "main")
         self.branch("c", {"c.txt": "c"})
         self.assertEqual(queue.round().bounced, [])
-        self.assertEqual(find(self.keys_path(), "session-d").status, "revoked")
+        # A docs certificate claims only the docs check set: its keys are
+        # held for the operator, never revoked on the whole check alone.
+        self.assertEqual(find(self.keys_path(), "session-d").status, "active")
+        self.assertEqual([item["merge"] for item in queue.state.fast_held], [merge])
+        self.assertTrue(any("ALERT" in line and "held, not revoked" in line
+                            for line in self.logged), self.logged)
+
+    def test_a_docs_landing_red_in_its_idle_audit_holds_its_keys(self) -> None:
+        queue = self.queue()
+        queue.start()
+        self.queue_lands_a_batch(queue)
+        d = self.docs_branch("d", {"docs/BAD": "x"})
+        self.assertEqual(queue.round().landed, [("d", d)])
+        merge = self.origin_main()
+        queue.round()  # idle: the audit is red
+        self.assertEqual(find(self.keys_path(), "session-d").status, "active")
+        self.assertEqual([item["merge"] for item in queue.state.fast_held], [merge])
+        self.assertEqual(queue.state.fast_pending, [])
+        git(self.seed, "pull", "--quiet", "--ff-only", "origin", "main")
+        nxt = self.fast_branch("f", key_id="session-d", enrol=None)
+        queue.round()
+        self.assertIsNone(entry(self.store, "proj", "f").last_landed_path,
+                          "a held docs key took the fast path")
+        del nxt
 
     def test_a_docs_landing_is_audited_in_an_idle_round(self) -> None:
         queue = self.queue()
@@ -266,12 +313,19 @@ class DocsAuditTest(DocsFixture):
         d = self.docs_branch("d", {"docs/guide.md": "g"})
         self.assertEqual(queue.round().landed, [("d", d)])
         self.assertEqual(len(queue.state.fast_pending), 1)
-        # Its key is held while the audit waits.
+        # A batch confirms the tip while d's audit still waits (the queue
+        # is busy); d's key is held, so its next docs change goes to a
+        # batch.
+        git(self.seed, "pull", "--quiet", "--ff-only", "origin", "main")
+        self.branch("b", {"b.txt": "b"})
+        self.assertEqual([branch for branch, _ in queue.round().landed], ["b"])
+        self.assertIsNone(queue.state.fast_unconfirmed)
+        self.assertEqual(len(queue.state.fast_pending), 1)
         git(self.seed, "pull", "--quiet", "--ff-only", "origin", "main")
         held = self.docs_branch("h", {"docs/h.md": "h"})
         self.assertEqual(queue.round().landed, [("h", held)])
         self.assertIsNone(entry(self.store, "proj", "h").last_landed_path)
-        self.assertTrue(any("its key is held" in line for line in self.logged))
+        self.assertTrue(any("its key is held" in line for line in self.logged), self.logged)
         queue.round()  # idle: the audit passes
         self.assertEqual(queue.state.fast_pending, [])
         self.assertEqual(find(self.keys_path(), "session-d").status, "active")
@@ -289,6 +343,7 @@ class DocsSettleTest(DocsFixture):
         base = git(self.origin, "rev-parse", f"{merge}^1")
         # As if the queue died after the push, before its books were kept.
         queue.state.fast_unconfirmed = None
+        queue.state.fast_pending.clear()
         queue.state.in_flight.append({
             "tip": merge, "base": base, "fast_branch": "d", "fast_snapshot": d,
             "fast_key_class": "session", "fast_key_ids": "session-d", "fast_sampled": "0",
@@ -309,6 +364,248 @@ class DocsSettleTest(DocsFixture):
         self.assertEqual(restarted.state.queue_tip, merge)
         self.assertEqual(restarted.state.fast_unconfirmed["merge"], merge)
         self.assertEqual(entry(self.store, "proj", "d").last_landed_path, "docs")
+
+
+
+class MergeLandsMoreTest(DocsFixture):
+    """What lands is the merge: a rename on the tip can carry a docs edit
+    into the code (the separate review's M1)."""
+
+    def test_a_docs_edit_a_rename_carries_into_the_code_is_not_on_the_lane(self) -> None:
+        git(self.seed, "switch", "--quiet", "main")
+        (self.seed / "docs" / "example.py").write_text("l1\nl2\nl3\nl4\nl5\n")
+        git(self.seed, "add", "docs")
+        git(self.seed, "commit", "--quiet", "-m", "example")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        queue = self.queue()
+        queue.start()
+        start = git(self.seed, "rev-parse", "main")
+        git(self.seed, "switch", "--quiet", "-C", "r", "main")
+        (self.seed / "src").mkdir(exist_ok=True)
+        git(self.seed, "mv", "docs/example.py", "src/example.py")
+        git(self.seed, "commit", "--quiet", "-m", "r")
+        git(self.seed, "push", "--quiet", "--force", "origin", "r")
+        git(self.seed, "switch", "--quiet", "main")
+        register(self.store, "proj", "r", session="host:r", registered_by="t",
+                 now=datetime.fromtimestamp(self.clock(), timezone.utc))
+        self.assertEqual([b for b, _ in queue.round().landed], ["r"])
+        git(self.seed, "pull", "--quiet", "--ff-only", "origin", "main")
+        d = self.docs_branch("d", {"docs/example.py": "l1\nl2\nEDIT\nl4\nl5"},
+                             certify=False, start=start)
+        # A docs certificate for the docs as the merge leaves them: the
+        # tip's, since the edit lands in the code.
+        scoped = scoped_tree(self.seed, git(self.seed, "rev-parse", "main^{tree}"), ("docs",))
+        self.attach(scoped, self.certificate(scoped, "session-d", target="docs",
+                                             scope='paths = ["docs"]\n'))
+        steps = self.steps_run()
+        self.assertEqual(queue.round().landed, [("d", d)])
+        self.assertEqual(self.steps_run(), steps + 1, "it went to a batch")
+        self.assertIsNone(entry(self.store, "proj", "d").last_landed_path)
+        self.assertTrue(any("its merge onto the landing tip changes src/example.py" in line
+                            for line in self.logged), self.logged)
+
+
+class NarrowScopeTest(DocsFixture):
+    """A docs path outside the certificates' scope is covered by no
+    certificate: a change there would land on whoever certified the docs
+    as they were (the separate review's M2)."""
+
+    derived = LANE.replace('scope = ["docs"]', 'scope = ["docs/guide.md"]')
+    scope = "docs/guide.md"
+
+    def test_a_change_outside_the_scope_is_not_on_the_lane(self) -> None:
+        queue = self.queue()
+        queue.start()
+        self.queue_lands_a_batch(queue)
+        scoped = scoped_tree(self.seed, git(self.seed, "rev-parse", "main^{tree}"),
+                             ("docs/guide.md",))
+        from landing_queue.keystore import enrol
+        enrol(self.keys_path(), "alice", self.key("alice")[0], "a", "host:a",
+              datetime.now(timezone.utc))
+        self.attach(scoped, self.certificate(scoped, "alice", target="docs",
+                                             scope='paths = ["docs/guide.md"]\n'))
+        e = self.docs_branch("e", {"docs/other.md": "x"}, key_id="session-e", certify=False)
+        self.assertEqual(queue.round().landed, [("e", e)])
+        self.assertIsNone(entry(self.store, "proj", "e").last_landed_path)
+        self.assertTrue(any("outside the docs certificates' scope" in line
+                            for line in self.logged), self.logged)
+
+    def test_a_change_within_the_scope_still_lands(self) -> None:
+        queue = self.queue()
+        queue.start()
+        self.queue_lands_a_batch(queue)
+        d = self.docs_branch("d", {"docs/guide.md": "better"}, certify=False)
+        tree = git(self.seed, "rev-parse", f"{d}^{{tree}}")
+        scoped = scoped_tree(self.seed, tree, ("docs/guide.md",))
+        self.attach(scoped, self.certificate(scoped, "session-d", target="docs",
+                                             scope='paths = ["docs/guide.md"]\n'))
+        self.assertEqual(queue.round().landed, [("d", d)])
+        self.assertEqual(entry(self.store, "proj", "d").last_landed_path, "docs")
+
+
+class UnconfirmedTipTest(DocsFixture):
+    """A docs certificate vouches only for the docs: the lane lands only on
+    a tip known green (the separate review's M3)."""
+
+    gate_extra = "audit_rate = 0"
+
+    def test_not_on_a_tip_known_red_and_the_docs_key_is_never_blamed(self) -> None:
+        queue = self.queue()
+        queue.start()
+        self.queue_lands_a_batch(queue)
+        f = self.fast_branch("f", {"BAD": "x"})
+        self.assertEqual(queue.round().landed, [("f", f)])
+        git(self.seed, "pull", "--quiet", "--ff-only", "origin", "main")
+        self.branch("c", {"c.txt": "c"})
+        queue.round()  # the tip is found red
+        self.assertIsNotNone(queue.state.fast_bad_tip)
+        d = self.docs_branch("d", {"docs/guide.md": "fine"})
+        queue.round()
+        self.assertIsNone(entry(self.store, "proj", "d").last_landed_path)
+        self.assertEqual(find(self.keys_path(), "session-d").status, "active")
+        self.assertTrue(any("holds a landing no gate has passed" in line
+                            for line in self.logged), self.logged)
+        del d
+
+    def test_not_right_after_a_fast_path_landing_in_the_same_round(self) -> None:
+        queue = self.queue()
+        queue.start()
+        self.queue_lands_a_batch(queue)
+        f = self.fast_branch("f")
+        d = self.docs_branch("d", {"docs/guide.md": "fine"})
+        b = self.branch("b", {"b.txt": "b"})
+        report = queue.round()
+        # The fast path lands f; the docs lane waits, since no gate has
+        # passed f yet; the batch (d and b) lands on top and confirms it.
+        self.assertEqual(report.landed[0], ("f", f))
+        self.assertEqual(sorted(report.landed[1:]), sorted([("d", d), ("b", b)]))
+        self.assertEqual(entry(self.store, "proj", "f").last_landed_path, "fast")
+        self.assertIsNone(entry(self.store, "proj", "d").last_landed_path)
+        self.assertIsNone(queue.state.fast_unconfirmed)
+
+
+class AuditConfirmsTest(DocsFixture):
+    def test_the_lane_opens_again_once_the_audit_passes(self) -> None:
+        queue = self.queue()
+        queue.start()
+        self.queue_lands_a_batch(queue)
+        d = self.docs_branch("d", {"docs/guide.md": "one"})
+        self.assertEqual(queue.round().landed, [("d", d)])
+        git(self.seed, "pull", "--quiet", "--ff-only", "origin", "main")
+        queue.round()  # idle: the audit of d passes, and confirms the tip
+        self.assertIsNone(queue.state.fast_unconfirmed)
+        e = self.docs_branch("e", {"docs/guide.md": "two"}, key_id="session-e")
+        self.assertEqual(queue.round().landed, [("e", e)])
+        self.assertEqual(entry(self.store, "proj", "e").last_landed_path, "docs")
+
+
+class RefusedLandingTest(DocsFixture):
+    """A docs landing that fails (here, a generator that, against what the
+    plug-in declares, reads the docs) sends the candidate to a batch, tells
+    its owner, and does not hold the lane."""
+
+    derived = """\
+    [derived]
+    paths = ["index.txt"]
+    regenerate = ["python3", "-c", "import os; open('index.txt', 'w').write(''.join(sorted(n + chr(10) for n in os.listdir('docs'))))"]
+    inputs = ["src/"]
+    [docs_lane]
+    paths = ["docs/"]
+    scope = ["docs"]
+"""
+
+    def test_it_goes_to_a_batch_its_owner_is_told_and_the_next_one_lands(self) -> None:
+        git(self.seed, "switch", "--quiet", "main")
+        (self.seed / "index.txt").write_text("guide.md\n")
+        git(self.seed, "add", "index.txt")
+        git(self.seed, "commit", "--quiet", "-m", "index")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        queue = self.queue()
+        queue.start()
+        self.queue_lands_a_batch(queue)
+        d = self.docs_branch("d", {"docs/new.md": "new"})
+        queue.round()
+        self.assertEqual(queue.state.docs_refused, [("d", d)])
+        self.assertTrue(any("did not land on the docs lane" in " ".join(n)
+                            for n in self.deliveries()), self.deliveries())
+        git(self.seed, "pull", "--quiet", "--ff-only", "origin", "main")
+        e = self.docs_branch("e", {"docs/guide.md": "edited"}, key_id="session-e")
+        report = queue.round()
+        self.assertIn(("e", e), report.landed)
+        self.assertEqual(entry(self.store, "proj", "e").last_landed_path, "docs")
+
+
+class MoreNegativeControlsTest(DocsFixture):
+    def started(self):
+        queue = self.queue()
+        queue.start()
+        self.queue_lands_a_batch(queue)
+        return queue
+
+    def test_a_revoked_docs_key(self) -> None:
+        from landing_queue.keystore import enrol, revoke
+        queue = self.started()
+        now = datetime.now(timezone.utc)
+        enrol(self.keys_path(), "session-d", self.key("session-d")[0], "d", "host:d", now)
+        revoke(self.keys_path(), "session-d", "an earlier audit", now)
+        d = self.docs_branch("d", {"docs/guide.md": "g"})
+        self.assertEqual(queue.round().landed, [("d", d)])
+        self.assertIsNone(entry(self.store, "proj", "d").last_landed_path)
+
+    def test_a_merge_that_changes_nothing_on_the_tip(self) -> None:
+        queue = self.started()
+        start = git(self.seed, "rev-parse", "main")
+        e = self.docs_branch("e", {"docs/guide.md": "same"}, key_id="session-e")
+        self.assertEqual(queue.round().landed, [("e", e)])
+        git(self.seed, "pull", "--quiet", "--ff-only", "origin", "main")
+        queue.round()  # idle: e's audit confirms the tip
+        d = self.docs_branch("d", {"docs/guide.md": "same"}, start=start)
+        queue.round()
+        self.assertTrue(any("its merge changes nothing on the landing tip" in line
+                            for line in self.logged), self.logged)
+        del d
+
+    def test_only_the_keys_of_claims_for_a_judged_platform_answer(self) -> None:
+        from landing_queue.keystore import enrol
+        queue = self.started()
+        enrol(self.keys_path(), "other", self.key("other")[0], "o", "host:o",
+              datetime.now(timezone.utc))
+        d = self.docs_branch("d", {"docs/guide.md": "g"})
+        tree = git(self.seed, "rev-parse", f"{d}^{{tree}}")
+        scoped = scoped_tree(self.seed, tree, ("docs",))
+        self.attach(scoped,
+                    self.certificate(scoped, "session-d", target="docs",
+                                     scope='paths = ["docs"]\n'),
+                    self.certificate(scoped, "other", target="docs", platform="elsewhere",
+                                     scope='paths = ["docs"]\n'))
+        self.assertEqual(queue.round().landed, [("d", d)])
+        self.assertEqual(queue.state.fast_pending[0]["key_ids"], ["session-d"])
+
+
+class SettleElsewhereTest(DocsFixture):
+    def test_a_settled_landing_below_the_tip_leaves_the_queue_tip_alone(self) -> None:
+        queue = self.queue()
+        queue.start()
+        self.queue_lands_a_batch(queue)
+        first = self.origin_main()
+        base = git(self.origin, "rev-parse", f"{first}^1")
+        self.branch("b", {"b.txt": "b"})
+        self.assertEqual([branch for branch, _ in queue.round().landed], ["b"])
+        queue.state.in_flight.append({"tip": first, "base": base})
+        queue.state.queue_tip = "e" * 40
+        queue._save()
+        # A direct push on top: no batch being settled is the landing tip.
+        git(self.seed, "pull", "--quiet", "--ff-only", "origin", "main")
+        (self.seed / "direct.txt").write_text("a direct push\n")
+        git(self.seed, "add", "direct.txt")
+        git(self.seed, "commit", "--quiet", "-m", "direct")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        restarted = self.queue()
+        restarted.start()
+        restarted.round()
+        self.assertEqual(restarted.state.in_flight, [])
+        self.assertEqual(restarted.state.queue_tip, "e" * 40,
+                         "a landing below the tip is not the tip the queue pushed")
 
 
 if __name__ == "__main__":

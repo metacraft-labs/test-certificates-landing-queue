@@ -55,6 +55,9 @@ every round and at each gate, so a restart resumes where the queue was
     The last landing tip the queue pushed (a batch, a fast-path landing or
     a docs landing). The docs lane lands only on it: a tip a direct push
     made is not known to have passed anything.
+``docs_refused``
+    Candidates whose docs-lane landing failed (branch, snapshot): they go
+    to a batch from then on, so one cannot hold the lane round after round.
 ``fast_bad_tip``
     A landing tip that check found red, or timing out (its ``tip`` and
     ``kind``), so the next rounds on the same tip do not check it again.
@@ -117,6 +120,7 @@ class QueueState:
     fast_unconfirmed: dict | None = None
     fast_bad_tip: dict | None = None
     queue_tip: str | None = None
+    docs_refused: list[tuple[str, str]] = field(default_factory=list)
     fast_waiting: list[tuple[str, str]] = field(default_factory=list)
 
     def count(self, name: str, by: int = 1) -> None:
@@ -151,6 +155,7 @@ def to_json(state: QueueState) -> dict:
                          if state.fast_bad_tip is not None else None),
         "fast_waiting": sorted([a, b] for a, b in state.fast_waiting),
         "queue_tip": state.queue_tip,
+        "docs_refused": sorted([a, b] for a, b in state.docs_refused),
     }
 
 
@@ -185,10 +190,12 @@ def from_json(data: Any) -> QueueState:
             fast_pending=[{"merge": str(item["merge"]), "branch": str(item.get("branch", "")),
                            "key_ids": [str(k) for k in item.get("key_ids", [])],
                            "at": int(item.get("at", 0)), "tries": int(item.get("tries", 0)),
-                           "host_tries": int(item.get("host_tries", 0))}
+                           "host_tries": int(item.get("host_tries", 0)),
+                           "lane": str(item.get("lane", "fast"))}
                           for item in data.get("fast_pending", [])],
             fast_held=[{"merge": str(item["merge"]), "branch": str(item.get("branch", "")),
-                        "key_ids": [str(k) for k in item.get("key_ids", [])]}
+                        "key_ids": [str(k) for k in item.get("key_ids", [])],
+                        "lane": str(item.get("lane", "fast"))}
                        for item in data.get("fast_held", [])],
             fast_unconfirmed=_unconfirmed(data.get("fast_unconfirmed")),
             fast_bad_tip=({"tip": str(data["fast_bad_tip"]["tip"]),
@@ -196,6 +203,7 @@ def from_json(data: Any) -> QueueState:
                           if data.get("fast_bad_tip") else None),
             fast_waiting=[(str(a), str(b)) for a, b in data.get("fast_waiting", [])],
             queue_tip=str(data["queue_tip"]) if data.get("queue_tip") else None,
+            docs_refused=[(str(a), str(b)) for a, b in data.get("docs_refused", [])],
         )
     except StateError:
         raise
@@ -207,7 +215,8 @@ def _unconfirmed(item: Any) -> dict | None:
     if item is None:
         return None
     return {"merge": str(item["merge"]), "branch": str(item.get("branch", "")),
-            "key_ids": [str(k) for k in item.get("key_ids", [])]}
+            "key_ids": [str(k) for k in item.get("key_ids", [])],
+            "lane": str(item.get("lane", "fast"))}
 
 
 def load_state(path: Path) -> QueueState:

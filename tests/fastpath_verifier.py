@@ -85,6 +85,7 @@ def main() -> int:
         parser.add_argument(f"--{name}", required=True)
     parser.add_argument("--shape", default="platforms", choices=("platforms", "top", "nameless"))
     parser.add_argument("--scope", default="")
+    parser.add_argument("--docs-target", default="docs")
     args = parser.parse_args()
     print("verifying", file=sys.stderr)  # stderr must not break the JSON
     try:
@@ -150,7 +151,10 @@ def judge(args, active: dict, tree: str, paths: list[str] | None) -> set[str]:
                 and vcs.get("untracked") is False
                 and key_id in active and value
                 and signed(payload.rstrip("\n") + "\n", value, key_id, active[key_id])):
-            covered.update(cert.get("targets", []))
+            # A scoped record vouches only for the docs target: a docs
+            # certificate naming another target covers nothing else.
+            covered.update(target for target in cert.get("targets", [])
+                           if paths is None or target == args.docs_target)
     return covered
 
 

@@ -192,6 +192,11 @@ class DocsLaneSettings:
         return any(path == entry if not entry.endswith("/") else path.startswith(entry)
                    for entry in self.paths)
 
+    def in_scope(self, path: str) -> bool:
+        """Whether ``path`` is within the docs certificates' scope: a scope
+        path names a file, or the directory above it (Standard §3.2.1)."""
+        return any(path == entry or path.startswith(entry + "/") for entry in self.scope)
+
 
 def load_plugin(repo: Path, revision: str) -> Plugin:
     """Read and validate the plug-in at ``revision`` of the repository.
@@ -377,6 +382,10 @@ def _docs_lane(table: dict[str, Any], derived: DerivedSettings) -> DocsLaneSetti
     if not isinstance(certificate, str) or not certificate:
         raise PluginError("docs_lane.certificate must be a non-empty string")
     for path in paths:
+        for generated in derived.paths:
+            if _overlap(path, generated):
+                raise PluginError(f"docs_lane.paths: {path!r} is among derived.paths "
+                                  f"({generated!r}): regeneration would change it")
         for source in derived.inputs or ():
             if _overlap(path, source):
                 raise PluginError(f"docs_lane.paths: {path!r} is among derived.inputs "

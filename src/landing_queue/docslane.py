@@ -12,16 +12,30 @@ the derived paths as they are, and the verifier can judge its certificate.
 How one round tries it (:func:`try_docs_lane`), after the fast path and
 before the batch:
 
-* **Only on a tip the queue made.** The landing tip must be the last one
-  the queue pushed: a batch, a fast-path landing or a docs landing. A tip
-  a direct push made is not known to have passed anything, so the lane
-  waits for a batch to land on top of it.
+* **Only on a tip the queue made, and known green.** The landing tip must
+  be the last one the queue pushed, and no landing that a gate has not
+  passed (a fast-path or docs landing) may be on it unconfirmed. A tip a
+  direct push made is not known to have passed anything. And a docs
+  certificate vouches only for the docs: on a tip not known green, a
+  failure the tip already had would later be held against the docs
+  author's key (the separate review). The lane waits for a gate, or the
+  tip's audit, to confirm the tip.
 * Each waiting candidate is looked at in arrival order, and passed over,
   unbounced, unless:
 
   - its changes since its merge base with the landing tip are all in the
-    docs paths, and none is a file the plug-in is or runs;
-  - it merges cleanly onto the landing tip;
+    docs paths;
+  - it merges cleanly onto the landing tip, and **what the merge changes
+    on the tip** is all in the docs paths and within the docs scope, none
+    of it a file the plug-in is or runs, a symbolic link or a submodule.
+    The merge, not the candidate's own diff, is what lands: git's merge
+    follows renames, so an edit of a docs file the tip has since moved
+    into the code would otherwise land as a code change (the separate
+    review). A change outside the scope is one no docs certificate
+    covers: it would land on whoever certified the docs as they were;
+  - it did not already fail to land on the lane (its landing refused, say,
+    by the pre-push gate): it goes to a batch instead, and its owner is
+    told why;
   - the scoped tree of that merge, for the docs scope (Content-Id §4.1),
     has a note holding a record that claims it, says the docs target
     passed, and whose signature the queue verifies with an active key
@@ -81,6 +95,7 @@ def try_docs_lane(
     landing_branch: str,
     landing_tip: Callable[[], str],
     queue_tip: str | None,
+    tip_confirmed: bool,
     candidates: Sequence[Candidate],
     sessions: Mapping[str, str],
     plugin: Plugin,
@@ -91,12 +106,18 @@ def try_docs_lane(
     sample: Callable[[], float] = random.random,
     protected: frozenset[str] = frozenset(),
     held: frozenset[str] = frozenset(),
+    refused: frozenset[tuple[str, str]] = frozenset(),
 ) -> FastResult:
     """Land at most one docs-only candidate; see the module notes.
 
     Args:
         queue_tip: The last landing tip the queue pushed, or ``None`` when
             it has pushed none it knows of.
+        tip_confirmed: Whether that tip is known green: no fast-path or
+            docs landing on it awaits a gate's confirmation, and it was not
+            found red or timing out.
+        refused: Candidates whose docs-lane landing failed before, as
+            ``(branch, snapshot)``: they go to a batch.
         plugin: The plug-in: its ``docs_lane``, ``derived`` and ``gate``.
         Others: as :func:`fastpath.try_fast_path`.
     """
@@ -117,9 +138,11 @@ def try_docs_lane(
     except LandingError as error:
         result.alerts.append(f"the docs lane cannot read the remote: {error}")
         return result
-    if base != queue_tip:
+    if base != queue_tip or not tip_confirmed:
         why = (f"the landing tip {base[:12]} is not one the queue pushed; the docs lane "
-               "waits for a batch to land on it")
+               "waits for a batch to land on it" if base != queue_tip else
+               f"the landing tip {base[:12]} holds a landing no gate has passed yet; the "
+               "docs lane waits until one does, or its audit passes")
         result.passed_over += [(candidate.branch, why) for candidate in candidates]
         return result
     try:
@@ -130,6 +153,10 @@ def try_docs_lane(
     public = {key_id: key.public_key for key_id, key in active.items() if key_id not in held}
     waiting = {key_id: key.public_key for key_id, key in active.items() if key_id in held}
     for candidate in candidates:
+        if (candidate.branch, candidate.snapshot) in refused:
+            result.passed_over.append((candidate.branch, "its docs-lane landing failed "
+                                                         "before; it waits for a batch"))
+            continue
         try:
             why = _ineligible(checkout, base, candidate, plugin, public, waiting, protected)
         except signatures.SignatureError as error:
@@ -173,9 +200,10 @@ def try_docs_lane(
         result.steps += 1
         outcome = land(merge, base, facts)
         if outcome.kind != LANDED:
-            result.passed_over.append(
-                (candidate.branch, f"its docs-lane landing ended {outcome.kind} "
-                                   f"{outcome.detail}: {outcome.message}"))
+            why = (f"its docs-lane landing ended {outcome.kind} {outcome.detail}: "
+                   f"{outcome.message}")
+            result.passed_over.append((candidate.branch, why))
+            result.refused.append((candidate.branch, candidate.snapshot, why))
             return result  # one try a round: the tip, or the host, changed
         result.landed = FastLanding(candidate.branch, candidate.snapshot,
                                     outcome.landed_tip or merge, keys, key_class, sampled,
@@ -210,17 +238,35 @@ def _ineligible(checkout: Path, base: str, candidate: Candidate, plugin: Plugin,
         return "it changes nothing the landing tip lacks"
     outside = sorted(path for path in changed if not lane.covers(path))
     if outside:
-        return (f"it changes {', '.join(outside[:3])}"
-                + (f" and {len(outside) - 3} more" if len(outside) > 3 else "")
-                + ", outside the docs paths")
-    touched = sorted(changed & protected)
-    if touched:
-        return (f"it changes {', '.join(touched)}, which the plug-in is or runs: only a "
-                "batch's check may land that")
+        return _listed("it changes", outside, "outside the docs paths")
     try:
         merged = _merge_tree(checkout, base, snapshot)
         if merged.conflicts:
             return f"it does not merge cleanly onto the landing tip {base[:12]}"
+        # What lands is the merge: judge its change to the tip, not the
+        # candidate's own diff (a rename on the tip can carry a docs edit
+        # into the code).
+        landed = _changes(checkout, base, merged.tree)
+    except gitcmd.GitError as error:
+        return f"git failed on it: {error}"
+    if not landed:
+        return "its merge changes nothing on the landing tip"
+    outside = sorted(path for path in landed if not lane.covers(path))
+    if outside:
+        return _listed("its merge onto the landing tip changes", outside,
+                       "outside the docs paths")
+    unscoped = sorted(path for path in landed if not lane.in_scope(path))
+    if unscoped:
+        return _listed("it changes", unscoped,
+                       "outside the docs certificates' scope, which no certificate covers")
+    special = sorted(path for path, modes in landed.items() if modes & {"120000", "160000"})
+    if special:
+        return _listed("it changes", special, "a symbolic link or a submodule")
+    touched = sorted((changed | set(landed)) & protected)
+    if touched:
+        return (f"it changes {', '.join(touched)}, which the plug-in is or runs: only a "
+                "batch's check may land that")
+    try:
         scoped = scoped_tree(checkout, merged.tree, lane.scope)
         found = certnotes.scoped_records(checkout, scoped, lane.scope)
     except gitcmd.GitError as error:
@@ -229,6 +275,39 @@ def _ineligible(checkout: Path, base: str, candidate: Candidate, plugin: Plugin,
     if isinstance(signed, str):
         return signed
     return merged.tree, scoped, signed
+
+
+def _changes(checkout: Path, base: str, tree: str) -> dict[str, set[str]]:
+    """Each path that differs between ``base`` and ``tree``, with its old
+    and new modes (``git diff --raw``; a path absent on one side has mode
+    ``000000`` there). No rename detection: a rename is a deletion and an
+    addition, each path judged on its own.
+
+    Raises:
+        gitcmd.GitError: git failed.
+    """
+    done = gitcmd.run(checkout, "diff", "--raw", "-z", "--no-renames", "--no-abbrev",
+                      base, tree)
+    if done.returncode != 0:
+        raise gitcmd.GitError(f"git diff {base[:12]} {tree[:12]} failed: "
+                              f"{gitcmd.text(done.stderr)}")
+    fields = done.stdout.split(b"\0")
+    changes: dict[str, set[str]] = {}
+    # Each entry is ":<old mode> <new mode> <old id> <new id> <status>",
+    # then its path, as separate NUL-terminated fields.
+    for index in range(0, len(fields) - 1, 2):
+        meta = fields[index].decode("ascii", "replace")
+        if not meta.startswith(":"):
+            break
+        old_mode, new_mode = meta[1:].split(" ")[:2]
+        path = fields[index + 1].decode("utf-8", "surrogateescape")
+        changes[path] = {old_mode, new_mode}
+    return changes
+
+
+def _listed(before: str, paths: list[str], after: str) -> str:
+    more = f" and {len(paths) - 3} more" if len(paths) > 3 else ""
+    return f"{before} {', '.join(paths[:3])}{more}, {after}"
 
 
 __all__ = ["try_docs_lane"]
