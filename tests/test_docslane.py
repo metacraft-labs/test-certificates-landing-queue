@@ -796,6 +796,32 @@ class LandingFactsTest(DocsFixture):
                          ("docs", "d", d, "session-d"))
 
 
+
+class DocsParkedTest(DocsFixture):
+    def test_a_docs_landing_parked_by_host_failures_stays_a_docs_landing(self) -> None:
+        # Parked after HOST_TRIES host failures (here the queue's own: no
+        # plug-in at a commit it cannot read), then sent back to the audit:
+        # it is still a docs landing, whose keys a red audit only holds.
+        from landing_queue.cli import main
+        from landing_queue.fastpath import HOST_TRIES
+        queue = self.queue()
+        queue.start()
+        merge = "ab" * 20
+        queue.state.fast_pending.append({"merge": merge, "branch": "d", "key_ids": ["k"],
+                                         "at": int(self.clock()), "tries": 0,
+                                         "host_tries": HOST_TRIES - 1, "lane": "docs"})
+        queue._save()
+        queue.round()  # idle: the audit fails on the host, and parks it
+        self.assertEqual([(i["merge"], i["lane"]) for i in queue.state.fast_held],
+                         [(merge, "docs")])
+        self.assertEqual(main(["fast-release", merge, "--audit", "--state-dir",
+                               str(self.root / "state")]), 0)
+        self.branch("x", {"x.txt": "x"})  # busy: no audit this round
+        queue.round()
+        self.assertEqual([(i["merge"], i["lane"]) for i in queue.state.fast_pending],
+                         [(merge, "docs")])
+
+
 if __name__ == "__main__":
     import unittest
     unittest.main()
