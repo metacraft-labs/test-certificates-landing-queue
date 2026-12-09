@@ -331,6 +331,14 @@ scope = ["docs", "README.md"]
         self.assertFalse(lane.covers("docs"))
         self.assertFalse(lane.covers("src/x.py"))
 
+    def test_the_scope_names_a_file_or_a_directory_never_a_prefix(self) -> None:
+        lane = parse_plugin(MINIMAL + self.LANE).docs_lane
+        self.assertTrue(lane.in_scope("docs/a.md"))
+        self.assertTrue(lane.in_scope("README.md"))
+        self.assertFalse(lane.in_scope("docs.md"))
+        self.assertFalse(lane.in_scope("docsX/a.md"))
+        self.assertFalse(lane.in_scope("README.md.bak"))
+
     def test_off_without_declared_inputs_or_a_verifier(self) -> None:
         without_inputs = self.LANE.replace('inputs = ["src/"]\n', "")
         self.assertFalse(parse_plugin(MINIMAL + without_inputs).docs_lane_on)

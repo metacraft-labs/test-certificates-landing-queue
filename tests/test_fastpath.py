@@ -38,7 +38,7 @@ import os, subprocess, sys
 open({steps!r}, "a").write("step\\n")
 if os.path.exists("BAD") or os.path.exists("RED") or os.path.exists("docs/BAD"):
     sys.exit(2)
-if os.path.exists("NOANSWER"):
+if os.path.exists("NOANSWER") or os.path.exists("docs/NOANSWER"):
     sys.exit(3)  # not a verdict (red_exit is [2]): no answer
 if os.path.exists("HANG"):
     import time
@@ -740,6 +740,34 @@ class HangingFastLandingTest(FastPathFixture):
         self.assertEqual([item["merge"] for item in queue.state.fast_held], [merge])
         self.assertTrue(any("ALERT" in line and "stay held" in line for line in self.logged),
                         self.logged)
+
+
+class RedTipMovedTest(FastPathFixture):
+    gate_extra = "audit_rate = 0"
+
+    def test_a_landing_on_top_keeps_the_keys_of_a_red_landing_below_held(self) -> None:
+        # A red fast-path landing, then a direct push on top: the tip found
+        # red is not the landing itself, so no key is revoked, and its keys
+        # are held only while the tip is bad. A fast-path landing on top
+        # must not release them (the separate review).
+        bad = self.fast_branch("a", {"BAD": "x"})
+        queue = self.queue()
+        queue.start()
+        self.assertEqual(queue.round().landed, [("a", bad)])
+        merge = self.origin_main()
+        git(self.seed, "pull", "--quiet", "--ff-only", "origin", "main")
+        (self.seed / "direct.txt").write_text("a direct push\n")
+        git(self.seed, "add", "direct.txt")
+        git(self.seed, "commit", "--quiet", "-m", "direct")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        self.branch("c", {"c.txt": "c"})
+        queue.round()
+        self.assertEqual(queue.state.fast_bad_tip["kind"], "red")
+        self.assertEqual(find(self.keys_path(), "session-a").status, "active")
+        git(self.seed, "pull", "--quiet", "--ff-only", "origin", "main")
+        g = self.fast_branch("g", {"g.txt": "g"}, key_id="session-g")
+        self.assertIn(("g", g), queue.round().landed)
+        self.assertEqual([item["merge"] for item in queue.state.fast_held], [merge])
 
 
 class WaitingTest(FastPathFixture):

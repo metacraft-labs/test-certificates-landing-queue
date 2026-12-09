@@ -298,6 +298,8 @@ class DocsAuditTest(DocsFixture):
         self.assertEqual(find(self.keys_path(), "session-d").status, "active")
         self.assertEqual([item["merge"] for item in queue.state.fast_held], [merge])
         self.assertEqual(queue.state.fast_pending, [])
+        self.assertFalse(any("failed its check; revoked" in line for line in self.logged),
+                         "a held docs landing was also announced as revoking")
         git(self.seed, "pull", "--quiet", "--ff-only", "origin", "main")
         nxt = self.fast_branch("f", key_id="session-d", enrol=None)
         queue.round()
@@ -606,6 +608,192 @@ class SettleElsewhereTest(DocsFixture):
         self.assertEqual(restarted.state.in_flight, [])
         self.assertEqual(restarted.state.queue_tip, "e" * 40,
                          "a landing below the tip is not the tip the queue pushed")
+
+
+
+class DocsNoAnswerTest(DocsFixture):
+    def test_a_docs_landing_whose_audit_never_answers_holds_its_keys(self) -> None:
+        from landing_queue.fastpath import AUDIT_TRIES
+        queue = self.queue()
+        queue.start()
+        self.queue_lands_a_batch(queue)
+        d = self.docs_branch("d", {"docs/NOANSWER": "x"})
+        self.assertEqual(queue.round().landed, [("d", d)])
+        merge = self.origin_main()
+        for _ in range(AUDIT_TRIES):
+            queue.round()
+        self.assertEqual(find(self.keys_path(), "session-d").status, "active")
+        self.assertEqual([item["merge"] for item in queue.state.fast_held], [merge])
+        self.assertFalse(any("are revoked" in line for line in self.logged), self.logged)
+        self.assertTrue(any("ALERT" in line and "held, not revoked" in line
+                            for line in self.logged), self.logged)
+
+
+class SpecialEntriesTest(DocsFixture):
+    def test_a_symbolic_link_under_docs_is_not_on_the_lane(self) -> None:
+        import os
+        queue = self.queue()
+        queue.start()
+        self.queue_lands_a_batch(queue)
+        git(self.seed, "switch", "--quiet", "-C", "d", "main")
+        os.symlink("../README", self.seed / "docs" / "link.md")
+        git(self.seed, "add", "docs/link.md")
+        git(self.seed, "commit", "--quiet", "-m", "d")
+        git(self.seed, "push", "--quiet", "--force", "origin", "d")
+        d = git(self.seed, "rev-parse", "d")
+        tree = git(self.seed, "rev-parse", "d^{tree}")
+        git(self.seed, "switch", "--quiet", "main")
+        register(self.store, "proj", "d", session="host:d", registered_by="t",
+                 now=datetime.fromtimestamp(self.clock(), timezone.utc),
+                 key_id="session-d", public_key=self.key("session-d")[0])
+        scoped = scoped_tree(self.seed, tree, ("docs",))
+        self.attach(scoped, self.certificate(scoped, "session-d", target="docs",
+                                             scope='paths = ["docs"]\n'))
+        self.assertEqual(queue.round().landed, [("d", d)])
+        self.assertIsNone(entry(self.store, "proj", "d").last_landed_path)
+        self.assertTrue(any("a symbolic link or a submodule" in line
+                            for line in self.logged), self.logged)
+
+
+class CrissCrossTest(DocsFixture):
+    """With two merge bases, a diff against one of them can look docs-only
+    while the merge (over git's virtual base) reverts a landed file
+    (land-queue3's review, repro D2)."""
+
+    def test_a_merge_that_reverts_a_landed_file_is_not_on_the_lane(self) -> None:
+        queue = self.queue()
+        queue.start()
+        m0 = git(self.seed, "rev-parse", "main")
+        self.branch("e", {"e.txt": "e"})
+        self.assertEqual([b for b, _ in queue.round().landed], ["e"])
+        git(self.seed, "fetch", "--quiet", "origin")
+        e_tip = git(self.seed, "rev-parse", "origin/main")
+        git(self.seed, "switch", "--quiet", "-C", "x", m0)
+        (self.seed / "x.txt").write_text("x\n")
+        git(self.seed, "add", "x.txt")
+        git(self.seed, "commit", "--quiet", "-m", "x")
+        git(self.seed, "push", "--quiet", "--force", "origin", "x")
+        x = git(self.seed, "rev-parse", "x")
+        git(self.seed, "switch", "--quiet", "main")
+        register(self.store, "proj", "x", session="host:x", registered_by="t",
+                 now=datetime.fromtimestamp(self.clock(), timezone.utc))
+        self.assertEqual([b for b, _ in queue.round().landed], ["x"])
+        git(self.seed, "pull", "--quiet", "--ff-only", "origin", "main")
+        tip = git(self.seed, "rev-parse", "main")
+        probe = git(self.seed, "commit-tree", f"{x}^{{tree}}", "-p", x, "-p", e_tip, "-m", "p")
+        base = git(self.seed, "merge-base", tip, probe)
+        git(self.seed, "switch", "--quiet", "--detach", base)
+        (self.seed / "docs" / "guide.md").write_text("a better guide\n")
+        git(self.seed, "add", "docs")
+        tree = git(self.seed, "write-tree")
+        d = git(self.seed, "commit-tree", tree, "-p", x, "-p", e_tip, "-m", "d")
+        git(self.seed, "switch", "--quiet", "--force", "main")
+        git(self.seed, "push", "--quiet", "--force", "origin", f"{d}:refs/heads/d")
+        register(self.store, "proj", "d", session="host:d", registered_by="t",
+                 now=datetime.fromtimestamp(self.clock(), timezone.utc),
+                 key_id="session-d", public_key=self.key("session-d")[0])
+        scoped = scoped_tree(self.seed, tree, ("docs",))
+        self.attach(scoped, self.certificate(scoped, "session-d", target="docs",
+                                             scope='paths = ["docs"]\n'))
+        self.assertEqual(git(self.seed, "diff", "--name-only", base, d), "docs/guide.md")
+        queue.round()
+        self.assertIsNone(entry(self.store, "proj", "d").last_landed_path,
+                          "the docs lane landed a merge that changes more than docs")
+        self.assertTrue(any("its merge onto the landing tip changes" in line
+                            for line in self.logged), self.logged)
+
+
+class LostRaceTest(DocsFixture):
+    def test_a_lost_race_is_tried_again_not_refused(self) -> None:
+        from unittest import mock
+        from landing_queue.gate import LOST_RACE, GateOutcome, GateRunner
+        queue = self.queue()
+        queue.start()
+        self.queue_lands_a_batch(queue)
+        d = self.docs_branch("d", {"docs/guide.md": "g"})
+        lost = GateOutcome(LOST_RACE, "moved", "the landing branch moved")
+        with mock.patch.object(GateRunner, "land_verified", return_value=lost):
+            queue.round()
+        self.assertEqual(queue.state.docs_refused, [])
+        self.assertFalse(any("did not land on the docs lane" in " ".join(n)
+                             for n in self.deliveries()))
+        del d
+
+
+class RefusedPruningTest(DocsFixture):
+    def test_a_refused_candidate_is_kept_while_it_is_requested(self) -> None:
+        queue = self.queue()
+        queue.start()
+        when = datetime.fromtimestamp(self.clock(), timezone.utc)
+        queue.state.arrivals = {("d", "1" * 40): when}
+        queue.state.docs_refused = [("d", "1" * 40), ("old", "2" * 40)]
+        queue._prune_docs_refused()
+        self.assertEqual(queue.state.docs_refused, [("d", "1" * 40)])
+
+
+
+class DocsRestartTest(DocsFixture):
+    """What a docs landing is (its lane) survives a restart, so the queue
+    still holds its keys, never revokes them (land-queue3's review)."""
+
+    def test_a_red_audit_after_a_restart_holds_the_docs_key(self) -> None:
+        queue = self.queue()
+        queue.start()
+        self.queue_lands_a_batch(queue)
+        d = self.docs_branch("d", {"docs/BAD": "x"})
+        self.assertEqual(queue.round().landed, [("d", d)])
+        restarted = self.queue()
+        restarted.start()
+        restarted.round()  # idle: the audit is red
+        self.assertEqual(find(self.keys_path(), "session-d").status, "active")
+        self.assertEqual(restarted.state.fast_held[0]["lane"], "docs")
+
+    def test_a_red_tip_after_a_restart_holds_the_docs_key(self) -> None:
+        queue = self.queue()
+        queue.start()
+        self.queue_lands_a_batch(queue)
+        d = self.docs_branch("d", {"docs/BAD": "x"})
+        self.assertEqual(queue.round().landed, [("d", d)])
+        queue.state.fast_pending.clear()  # unsampled: only the tip check judges it
+        queue._save()
+        restarted = self.queue()
+        restarted.start()
+        git(self.seed, "pull", "--quiet", "--ff-only", "origin", "main")
+        self.branch("c", {"c.txt": "c"})
+        self.assertEqual(restarted.round().bounced, [])
+        self.assertEqual(find(self.keys_path(), "session-d").status, "active")
+
+    def test_a_refused_candidate_stays_refused_after_a_restart(self) -> None:
+        queue = self.queue()
+        queue.start()
+        queue.state.docs_refused = [("d", "1" * 40)]
+        queue._save()
+        restarted = self.queue()
+        restarted.start()
+        self.assertEqual(restarted.state.docs_refused, [("d", "1" * 40)])
+
+
+class LandingFactsTest(DocsFixture):
+    def test_the_landing_is_kept_in_flight_as_a_docs_landing(self) -> None:
+        from unittest import mock
+        from landing_queue.gate import GateRunner
+        queue = self.queue()
+        queue.start()
+        self.queue_lands_a_batch(queue)
+        d = self.docs_branch("d", {"docs/guide.md": "g"})
+        seen: list[dict] = []
+        original = GateRunner.land_verified
+
+        def land_verified(runner, tip, base):
+            seen.append(dict(queue.state.in_flight[-1]))
+            return original(runner, tip, base)
+
+        with mock.patch.object(GateRunner, "land_verified", autospec=True,
+                               side_effect=land_verified):
+            self.assertEqual(queue.round().landed, [("d", d)])
+        self.assertEqual((seen[0]["fast_lane"], seen[0]["fast_branch"],
+                          seen[0]["fast_snapshot"], seen[0]["fast_key_ids"]),
+                         ("docs", "d", d, "session-d"))
 
 
 if __name__ == "__main__":

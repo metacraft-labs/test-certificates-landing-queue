@@ -532,6 +532,10 @@ class AuditResult:
         parked: It did so :data:`HOST_TRIES` times: the landing is no
             longer audited, and the caller keeps its keys held until the
             operator decides (``fast_held`` in the state file).
+        held_docs: A docs-lane landing whose whole check was red, or gave no
+            answer :data:`AUDIT_TRIES` times: its keys are held (``parked``),
+            never revoked, since a docs certificate claims only the docs
+            check set.
     """
 
     merge: str
@@ -542,6 +546,7 @@ class AuditResult:
     parked: bool = False
     key_ids: tuple[str, ...] = ()
     branch: str = ""
+    held_docs: bool = False
 
 
 def audit_one(pending: list[dict], audit: Callable[[str], GateOutcome], keys_path: Path,
@@ -594,6 +599,11 @@ def audit_one(pending: list[dict], audit: Callable[[str], GateOutcome], keys_pat
         if item["tries"] < AUDIT_TRIES:
             pending.append(item)
             return AuditResult(item["merge"], outcome)
+        if item.get("lane") == "docs":
+            # Held, not revoked, as for a red docs audit below.
+            return AuditResult(item["merge"], outcome, given_up=True, parked=True,
+                               key_ids=tuple(item.get("key_ids", [])),
+                               branch=str(item.get("branch", "")), held_docs=True)
         try:
             revoked = _revoke(item, keys_path, now,
                               f"the audit of the fast-path landing {item['merge']} gave no "
@@ -610,7 +620,7 @@ def audit_one(pending: list[dict], audit: Callable[[str], GateOutcome], keys_pat
         pending.pop(0)
         return AuditResult(item["merge"], outcome, parked=True,
                            key_ids=tuple(item.get("key_ids", [])),
-                           branch=str(item.get("branch", "")))
+                           branch=str(item.get("branch", "")), held_docs=True)
     revoked = _revoke(item, keys_path, now,
                       f"the audit of the fast-path landing {item['merge']} failed its check")
     pending.pop(0)

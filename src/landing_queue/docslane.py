@@ -84,9 +84,15 @@ from landing_queue.collect import Candidate
 from landing_queue.fastpath import (
     FastLanding, FastResult, _platform, _verify, signed_claims,
 )
-from landing_queue.gate import LANDED, GateOutcome
+from landing_queue.gate import LANDED, NOT_FAST, RED, REGEN_FAILED, GateOutcome
 from landing_queue.landing import LandingError
 from landing_queue.plugin import Plugin
+
+
+#: How a docs-lane landing ends that its tree caused: refused by the
+#: managed pre-push gate (red), or its derived paths regenerating to
+#: something new, or failing to. The candidate then goes to a batch.
+TREE_REFUSALS = frozenset({RED, NOT_FAST, REGEN_FAILED})
 
 
 def try_docs_lane(
@@ -203,7 +209,10 @@ def try_docs_lane(
             why = (f"its docs-lane landing ended {outcome.kind} {outcome.detail}: "
                    f"{outcome.message}")
             result.passed_over.append((candidate.branch, why))
-            result.refused.append((candidate.branch, candidate.snapshot, why))
+            if outcome.kind in TREE_REFUSALS:
+                # Its own tree's doing: it goes to a batch from now on. A
+                # lost race or the host's failure is tried again.
+                result.refused.append((candidate.branch, candidate.snapshot, why))
             return result  # one try a round: the tip, or the host, changed
         result.landed = FastLanding(candidate.branch, candidate.snapshot,
                                     outcome.landed_tip or merge, keys, key_class, sampled,
@@ -310,4 +319,4 @@ def _listed(before: str, paths: list[str], after: str) -> str:
     return f"{before} {', '.join(paths[:3])}{more}, {after}"
 
 
-__all__ = ["try_docs_lane"]
+__all__ = ["TREE_REFUSALS", "try_docs_lane"]
