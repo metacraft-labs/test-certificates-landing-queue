@@ -31,7 +31,7 @@ from landing_queue.bounces import read_records
 from landing_queue.lease import LeaseLost, acquire
 from landing_queue.processes import ProcessIdentity
 from landing_queue.registry import close, entry, register
-from landing_queue.run import ConfigError, InstanceConfig, Queue, sd_notify
+from landing_queue.run import ConfigError, InstanceConfig, Queue, _spoken_wait, sd_notify
 from landing_queue.state import QueueState, StateError, load_state, save_state
 from landing_queue.statusrec import format_status, read_status
 from landing_queue.store import RecordStore, StoreError
@@ -749,6 +749,37 @@ class NeverStuckTest(LoopFixture):
         self.assertIn("stalled", queue.state.alerts)
         self.assertTrue(any("ALERT" in line and "waited 2 hours or more" in line
                             for line in self.logged), self.logged)
+
+    def test_an_explicit_stall_limit_is_the_loop_s(self) -> None:
+        self.plugin(f"""\
+            landing_branch = "main"
+            [gate]
+            step = {json.dumps([sys.executable, str(self.root / "check.py")])}
+            red_exit = [2]
+            timeout = "45m"
+            stall_alert = "50m"
+            [hold]
+            cap = "45m"
+        """)
+        queue = self.queue()
+        queue.start()
+        now = int(self.clock())
+        queue._waiting = [("x", "1" * 40, datetime.fromtimestamp(now - 3 * 3600, timezone.utc))]
+        queue._not_waiting_on_us = set()
+        queue.state.last_landing_at = now - 49 * 60
+        queue._check_stall(now)
+        self.assertNotIn("stalled", queue.state.alerts)
+        queue.state.last_landing_at = now - 51 * 60
+        queue._check_stall(now)
+        self.assertIn("stalled", queue.state.alerts)
+        self.assertTrue(any("waited 50 minutes or more" in line for line in self.logged))
+
+    def test_the_alert_says_the_wait(self) -> None:
+        for seconds, spoken in ((60, "a minute"), (119, "a minute"), (90, "a minute"),
+                                (4500, "75 minutes"), (3600, "an hour"), (3661, "61 minutes"), (3659, "an hour"),
+                                (7200, "2 hours"), (30, "a minute")):
+            with self.subTest(seconds=seconds):
+                self.assertEqual(_spoken_wait(seconds), spoken)
 
     def test_postponed_and_deferred_candidates_do_not_count_as_stalled(self) -> None:
         queue = self.queue()

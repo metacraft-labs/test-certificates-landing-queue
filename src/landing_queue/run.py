@@ -37,8 +37,10 @@ half-checked can land.
 **Alerts (Q9)** go to the instance's ``LANDING_ALERT_TO`` through the
 plug-in's notify command, each **once, until it clears**:
 
-* a candidate waiting 60 minutes with no landing (deferred and postponed
-  candidates are not counted: they are not waiting on the queue);
+* a candidate waiting with no landing for longer than the plug-in's
+  ``gate.stall_alert`` (by default 60 minutes, or the gate ceiling plus 30
+  minutes; deferred and postponed candidates are not counted: they are not
+  waiting on the queue);
 * more than 3 restarts in an hour;
 * the forge cannot be reached;
 * the standby's: the primary's heartbeat is more than 15 minutes old;
@@ -102,15 +104,6 @@ POSTPONE_LIMIT = 3600
 #: The stalled alert's wait before a plug-in is read; the plug-in's
 #: ``gate.stall_limit()`` replaces it (Q9).
 STALL_LIMIT = STALL_ALERT_FLOOR
-
-
-def _spoken_wait(seconds: int) -> str:
-    """A wait as the alert says it: "an hour", "2 hours", "75 minutes"."""
-    minutes = max(1, seconds // 60)
-    if minutes % 60:
-        return f"{minutes} minutes"
-    hours = minutes // 60
-    return "an hour" if hours == 1 else f"{hours} hours"
 #: Restarts in an hour above which the owner is alerted.
 RESTART_LIMIT = 3
 #: How old the primary's heartbeat may be before the standby alerts.
@@ -118,6 +111,18 @@ HEARTBEAT_LIMIT = 900
 #: How long each merge phase may take, in seconds. Well inside the
 #: watchdog's 15 minutes, which is pinged before and after each phase.
 MERGE_BUDGET = 600.0
+
+
+def _spoken_wait(seconds: int) -> str:
+    """A wait as the alert says it: "an hour", "2 hours", "75 minutes",
+    "a minute"; whole minutes, rounded down, at least one."""
+    minutes = max(1, seconds // 60)
+    if minutes % 60:
+        return "a minute" if minutes == 1 else f"{minutes} minutes"
+    hours = minutes // 60
+    return "an hour" if hours == 1 else f"{hours} hours"
+
+
 #: The shortest lease ttl: longer than a merge phase with its fetches, the
 #: longest stretch between two renewals outside a gate.
 MIN_LEASE_TTL = 1200
@@ -1650,6 +1655,10 @@ class Queue:
             return
         branch, snapshot, arrived = counted[0]
         since = max(int(arrived.timestamp()), self.state.last_landing_at or 0)
+        # The plug-in in force now. A gate already running keeps the
+        # settings it started with, so a plug-in change that shortens
+        # gate.timeout mid-gate could alert early; the limit still exceeds
+        # one whole gate of the new plug-in.
         limit = self.plugin.gate.stall_limit() if self.plugin else STALL_LIMIT
         if now - since >= limit:
             # Worded with the limit, not the time waited, so it is one alert

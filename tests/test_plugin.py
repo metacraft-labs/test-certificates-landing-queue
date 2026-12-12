@@ -213,6 +213,11 @@ class StallAlertTest(unittest.TestCase):
         reprobuild = parse_plugin(MINIMAL + '[gate]\ntimeout = "90m"\n[hold]\ncap = "90m"\n')
         self.assertEqual(reprobuild.gate.stall_limit(), 7200)
 
+    def test_without_a_timeout_the_default_follows_the_hold_cap(self) -> None:
+        # The gate's timeout is then the hold's cap, and so is the margin's base.
+        plugin = parse_plugin(MINIMAL + '[hold]\ncap = "3h"\n')
+        self.assertEqual(plugin.gate.stall_limit(), 3 * 3600 + 1800)
+
     def test_an_explicit_limit(self) -> None:
         plugin = parse_plugin(MINIMAL + '[gate]\ntimeout = "90m"\nstall_alert = "3h"\n'
                               '[hold]\ncap = "90m"\n')
