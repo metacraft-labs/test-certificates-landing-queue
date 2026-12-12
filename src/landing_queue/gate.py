@@ -265,18 +265,20 @@ class GateSettings:
         """The wait, with no landing, that raises the stalled alert.
 
         A candidate that arrives just after a landing waits for the gate in
-        progress, up to ``timeout``, before a landing can follow. So the
-        default is an hour, or the gate ceiling and half an hour when the
-        gate may take longer (two hours for a 90-minute gate); otherwise
-        the alert would fire in normal operation.
+        progress, up to ``timeout``, before a landing can follow, and a red
+        batch costs at least two gates before anything lands (the red one,
+        then the re-gate without its culprit). So the default covers two
+        gates and half an hour, and is never under an hour: three and a
+        half hours for a 90-minute gate. Otherwise the alert would fire on
+        every red batch, in normal operation.
         """
         if self.stall_alert is not None:
             return self.stall_alert
-        return max(STALL_ALERT_FLOOR, self.timeout + STALL_ALERT_MARGIN)
+        return max(STALL_ALERT_FLOOR, 2 * self.timeout + STALL_ALERT_MARGIN)
 
 
-#: The stalled alert's default wait, and the margin it keeps over a longer
-#: gate ceiling (:meth:`GateSettings.stall_limit`).
+#: The stalled alert's shortest default wait, and the margin it keeps over
+#: two gates (:meth:`GateSettings.stall_limit`).
 STALL_ALERT_FLOOR = 3600
 STALL_ALERT_MARGIN = 1800
 

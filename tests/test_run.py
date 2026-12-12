@@ -720,13 +720,14 @@ class NeverStuckTest(LoopFixture):
         queue.state.last_landing_at = now - 600
         queue._check_stall(now)
         self.assertNotIn("stalled", queue.state.alerts)
-        queue.state.last_landing_at = now - 3700
+        # The fixture's gate follows the 30-minute hold cap: 2 x 30 + 30.
+        queue.state.last_landing_at = now - 5500
         queue._check_stall(now)
         self.assertIn("stalled", queue.state.alerts)
 
     def test_the_stall_limit_follows_a_long_gate(self) -> None:
-        # reprobuild's 90-minute gate: a candidate that arrives just after a
-        # landing waits a whole gate, so an hour is no stall; two hours is.
+        # reprobuild's 90-minute gate: a red batch is two or three gates with
+        # no landing, so three hours is no stall; three and a half is.
         self.plugin(f"""\
             landing_branch = "main"
             [gate]
@@ -739,15 +740,15 @@ class NeverStuckTest(LoopFixture):
         queue = self.queue()
         queue.start()
         now = int(self.clock())
-        queue._waiting = [("x", "1" * 40, datetime.fromtimestamp(now - 3 * 3600, timezone.utc))]
+        queue._waiting = [("x", "1" * 40, datetime.fromtimestamp(now - 5 * 3600, timezone.utc))]
         queue._not_waiting_on_us = set()
-        queue.state.last_landing_at = now - 100 * 60
+        queue.state.last_landing_at = now - 200 * 60
         queue._check_stall(now)
         self.assertNotIn("stalled", queue.state.alerts)
-        queue.state.last_landing_at = now - 121 * 60
+        queue.state.last_landing_at = now - 211 * 60
         queue._check_stall(now)
         self.assertIn("stalled", queue.state.alerts)
-        self.assertTrue(any("ALERT" in line and "waited 2 hours or more" in line
+        self.assertTrue(any("ALERT" in line and "waited 210 minutes or more" in line
                             for line in self.logged), self.logged)
 
     def test_an_explicit_stall_limit_is_the_loop_s(self) -> None:

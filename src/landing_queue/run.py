@@ -38,8 +38,8 @@ half-checked can land.
 plug-in's notify command, each **once, until it clears**:
 
 * a candidate waiting with no landing for longer than the plug-in's
-  ``gate.stall_alert`` (by default 60 minutes, or the gate ceiling plus 30
-  minutes; deferred and postponed candidates are not counted: they are not
+  ``gate.stall_alert`` (by default two gate ceilings plus 30 minutes, at
+  least 60 minutes; deferred and postponed candidates are not counted: they are not
   waiting on the queue);
 * more than 3 restarts in an hour;
 * the forge cannot be reached;

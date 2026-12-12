@@ -195,28 +195,31 @@ cap = "90m"
 
 
 class StallAlertTest(unittest.TestCase):
-    """Q9's stalled alert waits longer than one gate (policy §4): a candidate
-    that arrives just after a landing waits a whole gate before its own."""
+    """Q9's stalled alert waits longer than the queue's normal delays (policy
+    §4): a candidate may wait one gate before its own, and a red batch costs
+    two gates before anything lands."""
 
-    def test_by_default_an_hour_or_the_gate_ceiling_and_half_an_hour(self) -> None:
-        self.assertEqual(parse_plugin(MINIMAL).gate.stall_limit(), 3600)
-        short = parse_plugin(MINIMAL + '[gate]\ntimeout = "20m"\n')
+    def test_by_default_two_gates_and_half_an_hour_at_least_an_hour(self) -> None:
+        # MINIMAL's gate follows its 30-minute hold cap: 2 x 30 + 30.
+        self.assertEqual(parse_plugin(MINIMAL).gate.stall_limit(), 5400)
+        short = parse_plugin(MINIMAL + '[gate]\ntimeout = "10m"\n')
         self.assertEqual(short.gate.stall_limit(), 3600)
-        # A 45-minute gate: 75 minutes by default. agent-harbor keeps its hour
+        # A 45-minute gate: two hours by default. agent-harbor keeps its hour
         # by saying so, which is allowed because it exceeds the gate.
         agent_harbor = parse_plugin(MINIMAL + '[gate]\ntimeout = "45m"\n[hold]\ncap = "45m"\n')
-        self.assertEqual(agent_harbor.gate.stall_limit(), 4500)
+        self.assertEqual(agent_harbor.gate.stall_limit(), 7200)
         explicit = parse_plugin(MINIMAL + '[gate]\ntimeout = "45m"\nstall_alert = "60m"\n'
                                 '[hold]\ncap = "45m"\n')
         self.assertEqual(explicit.gate.stall_limit(), 3600)
-        # reprobuild's 90-minute gate: two hours, not one.
+        # reprobuild's 90-minute gate: a red batch is three hours with no
+        # landing, so three and a half.
         reprobuild = parse_plugin(MINIMAL + '[gate]\ntimeout = "90m"\n[hold]\ncap = "90m"\n')
-        self.assertEqual(reprobuild.gate.stall_limit(), 7200)
+        self.assertEqual(reprobuild.gate.stall_limit(), 12600)
 
     def test_without_a_timeout_the_default_follows_the_hold_cap(self) -> None:
         # The gate's timeout is then the hold's cap, and so is the margin's base.
         plugin = parse_plugin(MINIMAL + '[hold]\ncap = "3h"\n')
-        self.assertEqual(plugin.gate.stall_limit(), 3 * 3600 + 1800)
+        self.assertEqual(plugin.gate.stall_limit(), 2 * 3 * 3600 + 1800)
 
     def test_an_explicit_limit(self) -> None:
         plugin = parse_plugin(MINIMAL + '[gate]\ntimeout = "90m"\nstall_alert = "3h"\n'

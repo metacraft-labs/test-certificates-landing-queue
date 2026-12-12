@@ -70,10 +70,10 @@ queue reads that file from the landing branch, never from a candidate branch.
 
 The queue alerts its operator when a candidate has waited too long with no
 landing at all. A candidate that arrives just after a landing waits for the
-gate already running, so that wait must exceed the longest gate. By default
-it is an hour, or the gate's time limit plus half an hour when the gate may
-take longer. `gate.stall_alert` sets it, and must be longer than
-`gate.timeout`.
+gate already running, and a batch that fails costs at least two gates before
+anything lands, so the default wait is two gates' time limits plus half an
+hour, and at least an hour. `gate.stall_alert` sets it, and must be longer
+than `gate.timeout`.
 
 A plug-in can also name candidate checks: commands that judge each candidate
 before it is merged, for a rule of the project's own (a database migration
