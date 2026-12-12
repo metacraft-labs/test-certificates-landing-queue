@@ -72,6 +72,7 @@ _SCHEMA: dict[str, frozenset[str] | None] = {
     "gate": frozenset({
         "step", "wrap", "timeout", "certificate", "red_exit",
         "red_patterns", "infra_patterns", "transient_patterns", "verify", "audit_rate",
+        "stall_alert",
     }),
 }
 
@@ -538,9 +539,19 @@ def _gate_settings(table: dict[str, Any], hold_cap: int) -> GateSettings:
     if isinstance(audit_rate, bool) or not isinstance(audit_rate, (int, float)) or \
             not 0 <= audit_rate <= 1:
         raise PluginError("gate.audit_rate must be a number from 0 to 1")
+    stall_alert = None
+    if "stall_alert" in table:
+        stall_alert = parse_duration("gate.stall_alert", table["stall_alert"])
+        # The alert reports a queue that lands nothing; a wait no longer
+        # than one gate is the queue working (GateSettings.stall_limit).
+        if stall_alert <= timeout:
+            raise PluginError(
+                f"gate.stall_alert ({stall_alert} s) must be longer than gate.timeout "
+                f"({timeout} s): a candidate may wait one whole gate before a landing")
     return GateSettings(
         step=step, wrap=wrap, timeout=timeout, certificate=certificate,
         red_exit=frozenset(red_exit), **patterns, verify=verify, audit_rate=float(audit_rate),
+        stall_alert=stall_alert,
     )
 
 

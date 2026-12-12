@@ -194,6 +194,43 @@ cap = "90m"
                 self.assertRefused(MINIMAL + f"[gate]\n{body}\n", fragment)
 
 
+class StallAlertTest(unittest.TestCase):
+    """Q9's stalled alert waits longer than one gate (policy §4): a candidate
+    that arrives just after a landing waits a whole gate before its own."""
+
+    def test_by_default_an_hour_or_the_gate_ceiling_and_half_an_hour(self) -> None:
+        self.assertEqual(parse_plugin(MINIMAL).gate.stall_limit(), 3600)
+        short = parse_plugin(MINIMAL + '[gate]\ntimeout = "20m"\n')
+        self.assertEqual(short.gate.stall_limit(), 3600)
+        # A 45-minute gate: 75 minutes by default. agent-harbor keeps its hour
+        # by saying so, which is allowed because it exceeds the gate.
+        agent_harbor = parse_plugin(MINIMAL + '[gate]\ntimeout = "45m"\n[hold]\ncap = "45m"\n')
+        self.assertEqual(agent_harbor.gate.stall_limit(), 4500)
+        explicit = parse_plugin(MINIMAL + '[gate]\ntimeout = "45m"\nstall_alert = "60m"\n'
+                                '[hold]\ncap = "45m"\n')
+        self.assertEqual(explicit.gate.stall_limit(), 3600)
+        # reprobuild's 90-minute gate: two hours, not one.
+        reprobuild = parse_plugin(MINIMAL + '[gate]\ntimeout = "90m"\n[hold]\ncap = "90m"\n')
+        self.assertEqual(reprobuild.gate.stall_limit(), 7200)
+
+    def test_an_explicit_limit(self) -> None:
+        plugin = parse_plugin(MINIMAL + '[gate]\ntimeout = "90m"\nstall_alert = "3h"\n'
+                              '[hold]\ncap = "90m"\n')
+        self.assertEqual(plugin.gate.stall_alert, 10800)
+        self.assertEqual(plugin.gate.stall_limit(), 10800)
+
+    def test_a_limit_within_one_gate_is_refused(self) -> None:
+        for value, fragment in (('"90m"', "gate.stall_alert (5400 s) must be longer than "
+                                 "gate.timeout"),
+                                ('"60m"', "gate.stall_alert (3600 s) must be longer than "
+                                 "gate.timeout"),
+                                ("0", "gate.stall_alert"), ('"soon"', "gate.stall_alert")):
+            with self.subTest(value=value), self.assertRaises(PluginError) as caught:
+                parse_plugin(MINIMAL + f'[gate]\ntimeout = "90m"\nstall_alert = {value}\n'
+                             '[hold]\ncap = "90m"\n')
+            self.assertIn(fragment, str(caught.exception))
+
+
 class DiagnosticsTableTest(unittest.TestCase):
     def test_no_patterns_by_default(self) -> None:
         self.assertEqual(parse_plugin(MINIMAL).diagnostics, ())

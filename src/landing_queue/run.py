@@ -78,7 +78,7 @@ from landing_queue.fastpath import (
     try_fast_path,
 )
 from landing_queue.gate import (
-    CHECKED, LANDED, QUEUE_ERROR, RED, TIMEOUT, GateOutcome, GateRunner,
+    CHECKED, LANDED, QUEUE_ERROR, RED, STALL_ALERT_FLOOR, TIMEOUT, GateOutcome, GateRunner,
 )
 from landing_queue.hold import HoldKeeper
 from landing_queue.landing import LandingError, LandingResult, fetch_landing_tip, land
@@ -99,8 +99,18 @@ from landing_queue.tomltext import toml_string
 
 #: How long a snapshot may stay postponed before it is bounced, in seconds.
 POSTPONE_LIMIT = 3600
-#: How long a candidate may wait with no landing before the owner is alerted.
-STALL_LIMIT = 3600
+#: The stalled alert's wait before a plug-in is read; the plug-in's
+#: ``gate.stall_limit()`` replaces it (Q9).
+STALL_LIMIT = STALL_ALERT_FLOOR
+
+
+def _spoken_wait(seconds: int) -> str:
+    """A wait as the alert says it: "an hour", "2 hours", "75 minutes"."""
+    minutes = max(1, seconds // 60)
+    if minutes % 60:
+        return f"{minutes} minutes"
+    hours = minutes // 60
+    return "an hour" if hours == 1 else f"{hours} hours"
 #: Restarts in an hour above which the owner is alerted.
 RESTART_LIMIT = 3
 #: How old the primary's heartbeat may be before the standby alerts.
@@ -1631,7 +1641,8 @@ class Queue:
         return gate
 
     def _check_stall(self, now: int) -> None:
-        """Q9: a candidate waiting an hour with no landing."""
+        """Q9: a candidate waiting with no landing for longer than the
+        plug-in's stall limit (an hour, or more for a longer gate)."""
         excluded = getattr(self, "_not_waiting_on_us", set())
         counted = [(b, s, a) for b, s, a in self._waiting if (b, s) not in excluded]
         if not counted:
@@ -1639,10 +1650,12 @@ class Queue:
             return
         branch, snapshot, arrived = counted[0]
         since = max(int(arrived.timestamp()), self.state.last_landing_at or 0)
-        if now - since >= STALL_LIMIT:
-            # Worded without the minutes, so it is one alert until it clears.
-            self._alert("stalled", f"{branch} at {snapshot[:12]} has waited an hour or more "
-                        "with no landing")
+        limit = self.plugin.gate.stall_limit() if self.plugin else STALL_LIMIT
+        if now - since >= limit:
+            # Worded with the limit, not the time waited, so it is one alert
+            # until it clears.
+            self._alert("stalled", f"{branch} at {snapshot[:12]} has waited "
+                        f"{_spoken_wait(limit)} or more with no landing")
         else:
             self._clear("stalled")
 

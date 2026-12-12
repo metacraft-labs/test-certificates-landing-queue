@@ -724,6 +724,32 @@ class NeverStuckTest(LoopFixture):
         queue._check_stall(now)
         self.assertIn("stalled", queue.state.alerts)
 
+    def test_the_stall_limit_follows_a_long_gate(self) -> None:
+        # reprobuild's 90-minute gate: a candidate that arrives just after a
+        # landing waits a whole gate, so an hour is no stall; two hours is.
+        self.plugin(f"""\
+            landing_branch = "main"
+            [gate]
+            step = {json.dumps([sys.executable, str(self.root / "check.py")])}
+            red_exit = [2]
+            timeout = "90m"
+            [hold]
+            cap = "90m"
+        """)
+        queue = self.queue()
+        queue.start()
+        now = int(self.clock())
+        queue._waiting = [("x", "1" * 40, datetime.fromtimestamp(now - 3 * 3600, timezone.utc))]
+        queue._not_waiting_on_us = set()
+        queue.state.last_landing_at = now - 100 * 60
+        queue._check_stall(now)
+        self.assertNotIn("stalled", queue.state.alerts)
+        queue.state.last_landing_at = now - 121 * 60
+        queue._check_stall(now)
+        self.assertIn("stalled", queue.state.alerts)
+        self.assertTrue(any("ALERT" in line and "waited 2 hours or more" in line
+                            for line in self.logged), self.logged)
+
     def test_postponed_and_deferred_candidates_do_not_count_as_stalled(self) -> None:
         queue = self.queue()
         queue.start()

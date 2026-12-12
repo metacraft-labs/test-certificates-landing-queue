@@ -244,6 +244,9 @@ class GateSettings:
             turns the fast path off (:mod:`landing_queue.fastpath`).
         audit_rate: The share of fast-path landings the audit re-checks,
             from 0 to 1.
+        stall_alert: How long a candidate may wait with no landing before
+            the stalled alert (Q9), in seconds; ``None`` for the default,
+            :meth:`stall_limit`. Longer than ``timeout`` when set.
     """
 
     step: tuple[str, ...] | None = None
@@ -256,6 +259,26 @@ class GateSettings:
     transient_patterns: tuple[str, ...] = ()
     verify: tuple[str, ...] | None = None
     audit_rate: float = 1.0
+    stall_alert: int | None = None
+
+    def stall_limit(self) -> int:
+        """The wait, with no landing, that raises the stalled alert.
+
+        A candidate that arrives just after a landing waits for the gate in
+        progress, up to ``timeout``, before a landing can follow. So the
+        default is an hour, or the gate ceiling and half an hour when the
+        gate may take longer (two hours for a 90-minute gate); otherwise
+        the alert would fire in normal operation.
+        """
+        if self.stall_alert is not None:
+            return self.stall_alert
+        return max(STALL_ALERT_FLOOR, self.timeout + STALL_ALERT_MARGIN)
+
+
+#: The stalled alert's default wait, and the margin it keeps over a longer
+#: gate ceiling (:meth:`GateSettings.stall_limit`).
+STALL_ALERT_FLOOR = 3600
+STALL_ALERT_MARGIN = 1800
 
 
 @dataclass(frozen=True)

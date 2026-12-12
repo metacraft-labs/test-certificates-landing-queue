@@ -68,6 +68,13 @@ generated from the rest of the tree and are regenerated rather than merged,
 which changes count as documentation-only, and how to notify people. The
 queue reads that file from the landing branch, never from a candidate branch.
 
+The queue alerts its operator when a candidate has waited too long with no
+landing at all. A candidate that arrives just after a landing waits for the
+gate already running, so that wait must exceed the longest gate. By default
+it is an hour, or the gate's time limit plus half an hour when the gate may
+take longer. `gate.stall_alert` sets it, and must be longer than
+`gate.timeout`.
+
 A plug-in can also name candidate checks: commands that judge each candidate
 before it is merged, for a rule of the project's own (a database migration
 that must be newer than the newest one on the landing branch, say). A check
