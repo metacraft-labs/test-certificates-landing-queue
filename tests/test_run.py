@@ -289,13 +289,21 @@ class AlertTest(LoopFixture):
     def owner_alerts(self) -> list[str]:
         return [d[1] for d in self.deliveries() if d[0] == "owner:queue"]
 
-    def test_a_candidate_waiting_an_hour_alerts_once_until_it_clears(self) -> None:
+    def test_a_candidate_waiting_past_the_stall_limit_alerts_once_until_it_clears(
+            self) -> None:
         self.branch("infra", {"INFRA": "x"})
         queue = self.queue()
         queue.start()
         queue.round()
         self.assertFalse(any("waited" in a for a in self.owner_alerts()))
+        # The fixture's gate follows its 30-minute hold cap, so the limit is
+        # two gates and half an hour: 90 minutes. An hour is not a stall.
+        limit = queue.plugin.gate.stall_limit()
+        self.assertEqual(limit, 5400)
         self.clock.now += 61 * 60
+        queue.round()
+        self.assertFalse(any("waited" in a for a in self.owner_alerts()))
+        self.clock.now += limit - 61 * 60 + 60
         queue.round()
         self.clock.now += 60
         queue.round()
