@@ -21,7 +21,8 @@ distinctive lines (:data:`DISTINCTIVE_LINE` characters or more, imports
 left out), and a file of it that holds :data:`PASSAGE_LINES` of one
 shipped file's lines counts as a copy of that file.
 
-The other projects are read at their ``HEAD``, tracked content only. This
+The other projects are read at their ``HEAD`` commit, whatever their working
+trees hold, and must be given as the top of their checkouts. This
 project's shipped files are the ones git lists, read from the working tree;
 the report says when that tree has uncommitted changes.
 """
@@ -53,10 +54,6 @@ NOT_SHIPPED = frozenset({".gitignore", "LICENSE", "NOTICE"})
 
 GIT_TIMEOUT = 600
 
-# A trailing comment with no quote after its "#", so "#" inside a string
-# is left alone in the common case.
-_TRAILING_COMMENT = re.compile(r"\s+#[^\"']*$")
-
 
 @dataclass(frozen=True)
 class Passage:
@@ -76,12 +73,32 @@ class CopiedFile:
     lines: int
 
 
+def strip_comment(text: str) -> str:
+    """``text`` without a trailing ``#`` comment: the first ``#`` outside a
+    quoted string, so a comment may hold quotes and a string may hold
+    ``#``."""
+    quote = ""
+    escaped = False
+    for index, char in enumerate(text):
+        if escaped:
+            escaped = False
+        elif quote:
+            if char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = ""
+        elif char in "\"'":
+            quote = char
+        elif char == "#":
+            return text[:index].rstrip()
+    return text
+
+
 def normalise(line: str) -> str | None:
     """A line as passages compare it, or ``None`` when it does not count."""
-    text = line.strip()
-    if not text or text.startswith("#"):
+    text = strip_comment(line.strip())
+    if not text:
         return None
-    text = _TRAILING_COMMENT.sub("", text)
     text = " ".join(text.split())
     return text if len(text) >= MIN_LINE else None
 
@@ -128,15 +145,23 @@ def files_in_checkout(ours: dict[str, str], checkout: Path) -> list[CopiedFile]:
     """The tracked files of ``checkout`` that hold :data:`PASSAGE_LINES` or
     more distinctive lines of one of ``ours``."""
     wanted: dict[str, set[str]] = {}
+    # Each line is searched for as written (stripped of its indentation)
+    # and normalised: a verbatim copy of an aligned line keeps its runs of
+    # spaces, which the normalised form has lost.
+    search: set[str] = set()
     for path, text in ours.items():
-        for _, normal in _kept(text):
-            if len(normal) >= DISTINCTIVE_LINE and not normal.startswith(("import ", "from ")):
-                wanted.setdefault(normal, set()).add(path)
+        for line in text.splitlines():
+            normal = normalise(line)
+            if normal is None or len(normal) < DISTINCTIVE_LINE or \
+                    normal.startswith(("import ", "from ")):
+                continue
+            wanted.setdefault(normal, set()).add(path)
+            search.update((normal, line.strip()))
     if not wanted:
         return []
-    patterns = "\n".join(sorted(wanted)) + "\n"
+    patterns = "\n".join(sorted(search)) + "\n"
     done = subprocess.run(["git", "-C", str(checkout), "grep", "-F", "-I", "--null",
-                           "--no-color", "-H", "-f", "-"],
+                           "--no-color", "-H", "-f", "-", "HEAD"],
                           input=patterns.encode(), capture_output=True, timeout=GIT_TIMEOUT)
     # git grep exits 1 when nothing matches.
     if done.returncode not in (0, 1):
@@ -145,6 +170,7 @@ def files_in_checkout(ours: dict[str, str], checkout: Path) -> list[CopiedFile]:
     held: dict[tuple[str, str], set[str]] = {}
     for record in done.stdout.decode("utf-8", "replace").splitlines():
         theirs, _, content = record.partition("\0")
+        theirs = theirs[len("HEAD:"):] if theirs.startswith("HEAD:") else theirs
         normal = normalise(content)
         for path in wanted.get(normal or "", ()):
             held.setdefault((path, theirs), set()).add(normal or "")
@@ -164,6 +190,12 @@ def shipped_files(project: Path) -> list[Path]:
 
 
 def _head(checkout: Path) -> str | None:
+    """The commit at ``checkout``'s ``HEAD``, or ``None`` unless
+    ``checkout`` is the top of a git working tree with a commit: a
+    subdirectory would be searched only in part."""
+    top = _git(checkout, "rev-parse", "--show-toplevel")
+    if top.returncode != 0 or Path(top.stdout.decode().strip()).resolve() != checkout.resolve():
+        return None
     done = _git(checkout, "rev-parse", "--verify", "HEAD")
     return done.stdout.decode().strip() if done.returncode == 0 else None
 
@@ -182,15 +214,23 @@ def main(argv: Sequence[str], say: Callable[[str], None] = print,
                            ("agent-harbor", args.agent_harbor)):
         head = _head(checkout)
         if head is None:
-            say(f"cannot check: {checkout} ({name}) is not a git repository with a commit")
+            say(f"cannot check: {checkout} ({name}) is not the top of a git working tree "
+                "with a commit")
             return 2
         heads[name] = head
         dirty = _git(checkout, "status", "--porcelain", "--untracked-files=no").stdout.strip()
         changed = " (read with uncommitted changes)" if name == "this project" and dirty else ""
         say(f"{name}: {checkout} at {head}{changed}")
 
-    ours = {path.relative_to(project).as_posix(): path.read_text(errors="replace")
-            for path in shipped_files(project)}
+    try:
+        ours = {path.relative_to(project).as_posix(): path.read_text(errors="replace")
+                for path in shipped_files(project)}
+    except (RuntimeError, OSError) as error:
+        say(f"cannot check: cannot read this project's shipped files: {error}")
+        return 2
+    if not ours:
+        say("cannot check: git lists no shipped file in this project")
+        return 2
 
     theirs = {}
     for relative in AGENT_HARBOR_FILES:

@@ -95,11 +95,10 @@ its pre-push hooks (with prek or pre-commit), or runs
 direct push to the landing branch while a queue run is in progress (or
 refuses it, if the project says so), points direct pushers at the queue
 once the project has switched to it, and refuses a rebased or force-pushed
-registered branch, whose owner must merge instead. It finds the record
-store's clone through `LANDING_STORE`, or else through the path the plug-in
-names as `store.search`, looked for in the checkout and each directory above
-it; it reads that setting from the landing branch, never from the branch
-being pushed. It needs no install, and
+registered branch, whose owner must merge instead. It reads the record
+store from the clone `LANDING_STORE` names, and looks nowhere else, so
+nothing a pushed branch carries can hide the store from it. It needs no
+install, and
 on a Python older than 3.11 it never refuses a push of anything but a
 registered branch.
 

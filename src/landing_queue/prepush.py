@@ -53,7 +53,6 @@ import os
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
 from pathlib import Path
 from typing import IO
 
@@ -133,9 +132,7 @@ def _plugin(checkout: Path, remote: str, refs: Sequence[Ref]) -> tuple[Plugin | 
         if at_tip is not None and at_tip.landing_branch == name:
             return at_tip, ""
     if own is not None and not any(tracked(name) for name in named):
-        # A pushed commit's plug-in, for want of any other: it may not say
-        # where the store is, or a candidate could choose its own (T9).
-        return replace(own, store_search=None), ""
+        return own, ""
     if default is None and own is None:
         return None, ""  # no plug-in anywhere: a repository the queue does not manage
     head = gitcmd.try_git(checkout, "symbolic-ref", "--quiet", "--short",
@@ -249,7 +246,7 @@ def check_push(
                 status = 1
 
     view: _StoreView | None = None
-    store_dir = hookenv.find_store(str(checkout), environ, plugin.store_search)
+    store_dir = hookenv.find_store(environ)
     remedy = (f"set LANDING_STORE to a clone of the record store"
               f"{' (' + plugin.store_hint + ')' if plugin.store_hint else ''}")
     if store_dir is None:

@@ -18,11 +18,11 @@ with prek 0.5.11). Both are read; under prek, the remaining refs of a push
 of several are not checked, and the queue's collection still applies R1 to
 whatever was pushed.
 
-**The record store** is the clone named by ``LANDING_STORE``, or else the
-plug-in's ``store.search``, a relative path looked for in the checkout and
-each directory above it. That plug-in is the landing branch's, as last
-fetched, never a pushed commit's (:func:`trusted_store_search`). With
-neither, there is no store. Its branch is
+**The record store** is the clone named by ``LANDING_STORE``, and nothing
+else. The pusher's own environment is the one source a pushed branch cannot
+change: a location read from a plug-in could come from a candidate's own
+commit, which can make its plug-in look trusted, and any default path would
+be one project's. Its branch is
 ``LANDING_STORE_BRANCH``, or else the branch the clone's checkout tracks,
 or else the clone's default (``origin/HEAD``).
 
@@ -117,29 +117,17 @@ def run_git(cwd, *args):
     return done.returncode, done.stdout.decode("utf-8", "replace").strip()
 
 
-def find_store(checkout, environ, search=None):
-    """The record store's clone, or ``None`` when there is none.
-
-    ``search`` is the plug-in's ``store.search``; without it only
-    ``LANDING_STORE`` names a store."""
+def find_store(environ):
+    """The record store's clone named by ``LANDING_STORE``, or ``None``
+    when the variable is unset or names no clone."""
     named = environ.get("LANDING_STORE", "")
-    if named:
-        named = os.path.expanduser(named)
-        # A clone (.git a directory), a linked worktree (.git a file), or
-        # a bare clone.
-        return named if os.path.exists(os.path.join(named, ".git")) or \
-            os.path.isfile(os.path.join(named, "HEAD")) else None
-    if not search:
+    if not named:
         return None
-    here = os.path.realpath(checkout)
-    while True:
-        candidate = os.path.join(here, *search.split("/"))
-        if os.path.isdir(candidate):
-            return candidate
-        parent = os.path.dirname(here)
-        if parent == here:
-            return None
-        here = parent
+    named = os.path.expanduser(named)
+    # A clone (.git a directory), a linked worktree (.git a file), or
+    # a bare clone.
+    return named if os.path.exists(os.path.join(named, ".git")) or \
+        os.path.isfile(os.path.join(named, "HEAD")) else None
 
 
 def store_branch(store, environ):
@@ -189,68 +177,12 @@ def project_remote(checkout, remote, url, environ):
 def plugin_landing_branch(checkout, commit):
     """The plug-in's ``landing_branch`` at ``commit``, read without a TOML
     parser (old interpreters have none), or ``None``."""
-    return _plugin_value(checkout, commit, "landing_branch")
-
-
-def _plugin_value(checkout, revision, key, table=None):
-    """A string key of the plug-in at ``revision``, read without a TOML
-    parser, or ``None``. ``table`` names the table it is in; without one,
-    the key is a top-level one, before any table."""
-    status, text = run_git(checkout, "show", "{}:{}".format(revision, PLUGIN_FILE))
+    status, text = run_git(checkout, "show", "{}:{}".format(commit, PLUGIN_FILE))
     if status != 0:
         return None
-    if table is None:
-        text = re.split(r"^\s*\[", text, maxsplit=1, flags=re.MULTILINE)[0]
-    else:
-        parts = re.split(r"^\s*\[\s*{}\s*\]\s*(?:#.*)?$".format(re.escape(table)), text,
-                         maxsplit=1, flags=re.MULTILINE)
-        if len(parts) < 2:
-            return None
-        text = re.split(r"^\s*\[", parts[1], maxsplit=1, flags=re.MULTILINE)[0]
-    match = re.search(r"""^\s*{}\s*=\s*(?:"([^"\\]+)"|'([^']+)')\s*(#.*)?$""".format(re.escape(key)),
+    match = re.search(r"""^\s*landing_branch\s*=\s*(?:"([^"\\]+)"|'([^']+)')\s*(#.*)?$""",
                       text, re.MULTILINE)
     return (match.group(1) or match.group(2)) if match else None
-
-
-def trusted_store_search(checkout, remote, refs):
-    """The plug-in's ``store.search`` as the landing branch has it, as last
-    fetched from ``remote``, or ``None``.
-
-    The same trust as the full hook's: a branch name, taken from the
-    remote's default branch, the pushed branches, and each pushed commit's
-    plug-in, counts only when ``refs/remotes/<remote>/<name>`` exists and
-    its plug-in names that same branch; the value is read from that ref,
-    never from a pushed commit, so a candidate cannot point the hook at a
-    store of its choosing."""
-    names = []
-    default = _plugin_value(checkout, "refs/remotes/{}/HEAD".format(remote), "landing_branch")
-    if default:
-        names.append(default)
-    for _, local_id, remote_ref, _ in refs:
-        name = _branch(remote_ref)
-        if name:
-            names.append(name)
-        if not is_zero(local_id):
-            own = _plugin_value(checkout, local_id, "landing_branch")
-            if own:
-                names.append(own)
-    seen = set()
-    for name in names:
-        if name in seen:
-            continue
-        seen.add(name)
-        tip = "refs/remotes/{}/{}".format(remote, name)
-        if _plugin_value(checkout, tip, "landing_branch") == name:
-            search = _plugin_value(checkout, tip, "search", table="store")
-            return search if search and _search_path_ok(search) else None
-    return None
-
-
-def _search_path_ok(value):
-    """The plug-in loader's rule for ``store.search`` (its
-    ``is_search_path``), restated for interpreters that cannot import it."""
-    return all(re.fullmatch(r"[A-Za-z0-9._-]+", part) and part not in (".", "..")
-               for part in value.split("/"))
 
 
 def _branch(remote_ref):
@@ -286,10 +218,9 @@ def old_python_main(argv, stdin, environ, stderr=None):
     text = stdin.read() if len(argv) >= 2 and stdin is not None else ""
     remote, url, refs = read_push(argv, text, environ)
     checkout = os.getcwd()
-    remote_name = project_remote(checkout, remote or url, url or remote, environ)
-    if remote_name is None:
+    if project_remote(checkout, remote or url, url or remote, environ) is None:
         return 0
-    store = find_store(checkout, environ, trusted_store_search(checkout, remote_name, refs))
+    store = find_store(environ)
     repo = repo_name(url, environ)
     version = ".".join(str(part) for part in interpreter_version(environ))
     status = 0

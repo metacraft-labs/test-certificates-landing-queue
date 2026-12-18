@@ -67,12 +67,19 @@ UNRELATED = textwrap.dedent("""\
 """)
 
 
+#: Names of reprobuild and of its fleet's commands that shipped files must
+#: not carry. ``repro`` followed by no letter catches ``repro_x`` too, and
+#: leaves "reproducible" alone.
+NAMES = re.compile(r"\breprobuild\b|\brepro(?![a-z])|\.repro/|\bci-plan\b|\bfleet-campaign\b",
+                   re.IGNORECASE)
+
+
 class ShippedFilesTest(unittest.TestCase):
     """The shipped source names no reprobuild path or command: those belong
     to reprobuild's plug-in and to the test fixtures."""
 
     def test_no_shipped_file_names_reprobuild(self) -> None:
-        pattern = re.compile(r"\breprobuild\b|\brepro\b|\.repro/", re.IGNORECASE)
+        pattern = NAMES
         files = boundary.shipped_files(ROOT)
         # Vacuity guard: the walk really reaches the package, the hook and
         # the unit, so an empty list cannot pass.
@@ -88,9 +95,10 @@ class ShippedFilesTest(unittest.TestCase):
 
     def test_the_pattern_catches_each_form(self) -> None:
         # Negative control for the test above.
-        pattern = re.compile(r"\breprobuild\b|\brepro\b|\.repro/", re.IGNORECASE)
+        pattern = NAMES
         for line in ("reprobuild's plan", "run `repro ci plan`", "a .repro/records clone",
-                     "Reprobuild.ci-plan.v2"):
+                     "Reprobuild.ci-plan.v2", "repro_tests.nim", "the ci-plan JSON",
+                     "fleet-campaign send"):
             with self.subTest(line=line):
                 self.assertIsNotNone(pattern.search(line))
         self.assertIsNone(pattern.search("the reproducible build"))
@@ -116,6 +124,15 @@ class PassageTest(unittest.TestCase):
         short = "\n".join(OURS.splitlines()[:5]) + "\n"
         self.assertEqual(boundary.shared_passages({"ours.py": OURS},
                                                   {"theirs.py": short + UNRELATED}), [])
+
+    def test_a_comment_holding_a_quote_does_not_hide_it(self) -> None:
+        recommented = "\n".join(line + "  # don't miss \"this\"" if line.strip() else line
+                                 for line in OURS.splitlines()) + "\n"
+        self.assertTrue(boundary.shared_passages({"ours.py": OURS}, {"theirs.py": recommented}))
+
+    def test_a_hash_inside_a_string_is_not_a_comment(self) -> None:
+        self.assertEqual(boundary.strip_comment('x = "a # b"  # note'), 'x = "a # b"')
+        self.assertEqual(boundary.strip_comment("y = 'it\\'s # here'"), "y = 'it\\'s # here'")
 
     def test_short_lines_do_not_count(self) -> None:
         # Lines such as "return None" or "else:" are common to any code.
@@ -150,6 +167,25 @@ class ReprobuildCheckoutTest(unittest.TestCase):
         found = boundary.files_in_checkout({"ours.py": OURS}, self.checkout)
         self.assertEqual([(item.ours, item.theirs) for item in found],
                          [("ours.py", "vendor/landing_queue/hookenv.py")])
+
+    def test_a_verbatim_copy_of_aligned_lines_is_found(self) -> None:
+        aligned = "\n".join([
+            "first_setting      = compute_the_first_value(alpha)",
+            "second_setting     = compute_the_second_value(beta)",
+            "third_setting      = compute_the_third_value(gamma)",
+            "fourth_setting     = compute_the_fourth_value(delta)",
+            "fifth_setting      = compute_the_fifth_value(epsilon)",
+            "sixth_setting      = compute_the_sixth_value(zeta)",
+        ]) + "\n"
+        (self.checkout / "copy.py").write_text(aligned)
+        git(self.checkout, "add", ".")
+        git(self.checkout, "commit", "--quiet", "-m", "copy")
+        self.assertEqual(len(boundary.files_in_checkout({"ours.py": aligned}, self.checkout)), 1)
+
+    def test_an_uncommitted_copy_is_not_reprobuild_s(self) -> None:
+        # The report names HEAD, so HEAD is what is read.
+        (self.checkout / "unrelated.py").write_text(OURS)
+        self.assertEqual(boundary.files_in_checkout({"ours.py": OURS}, self.checkout), [])
 
     def test_an_untracked_copy_is_not_reprobuild_s(self) -> None:
         # git grep reads the tracked tree, which is what reprobuild ships.
@@ -196,6 +232,23 @@ class MainTest(unittest.TestCase):
                                lines.append, project=ROOT)
         self.assertEqual(status, 1)
         self.assertIn("hookenv.py", "\n".join(lines))
+
+    def test_a_subdirectory_is_an_error_not_a_pass(self) -> None:
+        reprobuild = self.repository("reprobuild", {"sub/a.nim": "echo 1\n"})
+        harbor = self.repository("harbor", {name: UNRELATED for name in boundary.AGENT_HARBOR_FILES})
+        lines: list[str] = []
+        status = boundary.main(["--reprobuild", str(reprobuild / "sub"),
+                                "--agent-harbor", str(harbor)], lines.append, project=ROOT)
+        self.assertEqual(status, 2, lines)
+
+    def test_a_project_git_cannot_list_is_an_error_not_a_pass(self) -> None:
+        reprobuild = self.repository("reprobuild", {"a.nim": "echo 1\n"})
+        harbor = self.repository("harbor", {name: UNRELATED for name in boundary.AGENT_HARBOR_FILES})
+        empty = self.repository("empty-project", {"tests/only.py": "x = 1\n"})
+        lines: list[str] = []
+        status = boundary.main(["--reprobuild", str(reprobuild), "--agent-harbor", str(harbor)],
+                               lines.append, project=empty)
+        self.assertEqual(status, 2, lines)
 
     def test_a_missing_agent_harbor_file_is_an_error_not_a_pass(self) -> None:
         reprobuild = self.repository("reprobuild", {"a.nim": "echo 1\n"})
