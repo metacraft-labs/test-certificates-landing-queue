@@ -200,6 +200,19 @@ def _head(checkout: Path) -> str | None:
     return done.stdout.decode().strip() if done.returncode == 0 else None
 
 
+def names_repository(checkout: Path, name: str) -> bool:
+    """Whether one of ``checkout``'s remotes is a repository called
+    ``name``: the last part of its url, without ``.git``. A checkout of the
+    wrong project would otherwise pass for want of anything to find."""
+    done = _git(checkout, "config", "--get-regexp", r"^remote\..*\.url$")
+    for line in done.stdout.decode(errors="replace").splitlines():
+        url = line.split(None, 1)[-1].strip().rstrip("/")
+        last = re.split(r"[/:]", url)[-1]
+        if (last[:-4] if last.endswith(".git") else last) == name:
+            return True
+    return False
+
+
 def main(argv: Sequence[str], say: Callable[[str], None] = print,
          project: Path | None = None) -> int:
     """Run both checks; return the exit status described above."""
@@ -218,6 +231,9 @@ def main(argv: Sequence[str], say: Callable[[str], None] = print,
                 "with a commit")
             return 2
         heads[name] = head
+        if name != "this project" and not names_repository(checkout, name):
+            say(f"cannot check: no remote of {checkout} is a repository named {name}")
+            return 2
         dirty = _git(checkout, "status", "--porcelain", "--untracked-files=no").stdout.strip()
         changed = " (read with uncommitted changes)" if name == "this project" and dirty else ""
         say(f"{name}: {checkout} at {head}{changed}")

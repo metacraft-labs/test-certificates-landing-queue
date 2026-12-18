@@ -199,10 +199,14 @@ class MainTest(unittest.TestCase):
         self.scratch = Scratch()
         self.addCleanup(self.scratch.close)
 
-    def repository(self, name: str, files: dict[str, str]) -> Path:
+    def repository(self, name: str, files: dict[str, str], remote: str | None = None) -> Path:
+        """A one-commit repository whose origin's url names ``remote``
+        (default: the checker's own name for it)."""
         path = self.scratch.root / name
         path.mkdir()
         git(path, "init", "--quiet")
+        project = remote or {"reprobuild": "reprobuild", "harbor": "agent-harbor"}.get(name, name)
+        git(path, "remote", "add", "origin", f"https://example.invalid/org/{project}.git")
         for relative, text in files.items():
             (path / relative).parent.mkdir(parents=True, exist_ok=True)
             (path / relative).write_text(text)
@@ -249,6 +253,21 @@ class MainTest(unittest.TestCase):
         status = boundary.main(["--reprobuild", str(reprobuild), "--agent-harbor", str(harbor)],
                                lines.append, project=empty)
         self.assertEqual(status, 2, lines)
+
+    def test_a_checkout_of_another_project_is_an_error_not_a_pass(self) -> None:
+        other = self.repository("reprobuild", {"a.nim": "echo 1\n"}, remote="some-other-project")
+        harbor = self.repository("harbor", {name: UNRELATED for name in boundary.AGENT_HARBOR_FILES})
+        lines: list[str] = []
+        status = boundary.main(["--reprobuild", str(other), "--agent-harbor", str(harbor)],
+                               lines.append, project=ROOT)
+        self.assertEqual(status, 2, lines)
+        self.assertIn("no remote", "\n".join(lines))
+
+    def test_an_ssh_remote_names_the_repository_too(self) -> None:
+        checkout = self.repository("reprobuild", {"a.nim": "echo 1\n"})
+        git(checkout, "remote", "set-url", "origin", "git@github.com:org/reprobuild.git")
+        self.assertTrue(boundary.names_repository(checkout, "reprobuild"))
+        self.assertFalse(boundary.names_repository(checkout, "agent-harbor"))
 
     def test_a_missing_agent_harbor_file_is_an_error_not_a_pass(self) -> None:
         reprobuild = self.repository("reprobuild", {"a.nim": "echo 1\n"})
