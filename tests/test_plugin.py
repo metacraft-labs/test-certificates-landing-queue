@@ -76,6 +76,21 @@ class ParsePluginTest(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertRefused(MINIMAL + f"[store]\nhint = {bad}\n", "store.hint")
 
+    def test_store_search_is_a_relative_path(self) -> None:
+        plugin = parse_plugin(MINIMAL + '[store]\nsearch = ".repro/records"\n')
+        self.assertEqual(plugin.store_search, ".repro/records")
+        self.assertIsNone(parse_plugin(MINIMAL).store_search)
+        literal = parse_plugin(MINIMAL + "[store]\nsearch = 'state/records'\n")
+        self.assertEqual(literal.store_search, "state/records")
+
+    def test_store_search_must_stay_below_where_it_is_looked_for(self) -> None:
+        # The old interpreters' hook reads it without a TOML parser, so it
+        # is kept to plain path characters too.
+        for bad in ('""', "1", '"/abs/records"', '"../records"', '"a/../b"', '"./records"',
+                    '"a//b"', '"records/"', '"with space"', '"back\\\\slash"'):
+            with self.subTest(bad=bad):
+                self.assertRefused(MINIMAL + f"[store]\nsearch = {bad}\n", "store.search")
+
     def test_pins_must_be_a_nonempty_command(self) -> None:
         for bad in ("[]", '"scripts/pins.sh"', '["ok", ""]', '["ok", 3]'):
             with self.subTest(bad=bad):

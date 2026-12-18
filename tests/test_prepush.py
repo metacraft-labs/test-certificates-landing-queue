@@ -40,6 +40,7 @@ PLUGIN = textwrap.dedent("""\
 
     [store]
     hint = "https://example.invalid/records.git"
+    {search}
 
     [hold]
     cap = "90m"
@@ -50,6 +51,8 @@ PLUGIN = textwrap.dedent("""\
 
 class HookFixture(unittest.TestCase):
     refuse = "false"
+    #: The plug-in's ``store.search`` line, or nothing.
+    search = ""
 
     def setUp(self) -> None:
         pin_git_environment()
@@ -58,7 +61,8 @@ class HookFixture(unittest.TestCase):
         self.root = self.scratch.root
         self.origin = self.scratch.origin("proj")
         self.scratch.commit_on_origin("proj", ".landing-queue.toml",
-                                      PLUGIN.format(refuse=self.refuse))
+                                      PLUGIN.format(refuse=self.refuse,
+                                                    search=self.search))
         self.scratch.origin("records")
         self.records = self.scratch.clone("records", self.root / "records")
         self.store = RecordStore(self.records, branch="main")
@@ -85,6 +89,21 @@ class HookFixture(unittest.TestCase):
             hook.write_text(f'#!/bin/sh\nexec "{python}" "{LAUNCHER}" "$@"\n')
         return subprocess.run(["git", "push", "origin", *refspecs], cwd=self.work,
                               capture_output=True, text=True, env=full, timeout=120)
+
+    def move_store_above(self, relative: str) -> None:
+        """Move the store's clone to ``relative`` under a directory that
+        also holds the work checkout, set queue mode, and commit once."""
+        nested = self.root / "ws"
+        nested.mkdir()
+        target = nested / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(self.records), str(target))
+        shutil.move(str(self.work), str(nested / "work"))
+        self.work = nested / "work"
+        self.records = target
+        self.store = RecordStore(target, branch="main")
+        set_mode(self.store, "proj", "queue")
+        self.commit("a.txt")
 
     def hold(self, instance: str, started: int, expires: int) -> None:
         base = git(self.work, "rev-parse", "origin/main")
@@ -264,18 +283,15 @@ class ModeTest(HookFixture):
         self.assertIn("no record store", done.stderr)
         self.assertIn("https://example.invalid/records.git", done.stderr)
 
-    def test_a_store_found_above_the_checkout(self) -> None:
-        # .repro/records in an ancestor of the checkout, with no variable.
-        nested = self.root / "ws"
-        (nested / ".repro").mkdir(parents=True)
-        shutil.move(str(self.records), str(nested / ".repro" / "records"))
-        shutil.move(str(self.work), str(nested / "work"))
-        self.work = nested / "work"
-        self.store = RecordStore(nested / ".repro" / "records", branch="main")
-        set_mode(self.store, "proj", "queue")
-        self.commit("a.txt")
+    def test_no_store_is_looked_for_without_a_search_path(self) -> None:
+        # The shared code names no store location of its own (T9): with
+        # neither LANDING_STORE nor the plug-in's store.search, a clone at
+        # reprobuild's .repro/records above the checkout is not used.
+        self.move_store_above(".repro/records")
         done = self.push("HEAD:main", env={"LANDING_STORE": ""})
-        self.assertIn("in queue mode", done.stderr)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("no record store", done.stderr)
+        self.assertNotIn("in queue mode", done.stderr)
 
     def test_a_store_without_a_recorded_default_branch(self) -> None:
         git(self.records, "remote", "set-head", "origin", "--delete")
@@ -678,6 +694,124 @@ class PrekChannelTest(HookFixture):
         done = self.push("+feat", env={"PREK_HOME": env["PREK_HOME"]})
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("merge, do not rebase", done.stdout + done.stderr)
+
+
+class StoreSearchTest(HookFixture):
+    """The plug-in's ``store.search``: where the hook looks for the store's
+    clone, in the checkout and above it, when ``LANDING_STORE`` is unset."""
+
+    search = 'search = "state/records"'
+
+    def test_a_store_found_above_the_checkout(self) -> None:
+        self.move_store_above("state/records")
+        done = self.push("HEAD:main", env={"LANDING_STORE": ""})
+        self.assertIn("in queue mode", done.stderr)
+
+    def test_a_store_in_the_checkout_itself(self) -> None:
+        set_mode(self.store, "proj", "queue")
+        (self.work / "state").mkdir()
+        shutil.move(str(self.records), str(self.work / "state" / "records"))
+        (self.work / ".git" / "info" / "exclude").write_text("state/\n")
+        self.commit("a.txt")
+        done = self.push("HEAD:main", env={"LANDING_STORE": ""})
+        self.assertIn("in queue mode", done.stderr)
+
+    def test_the_variable_comes_first(self) -> None:
+        self.move_store_above("state/records")
+        done = self.push("HEAD:main", env={"LANDING_STORE": str(self.root / "no-store")})
+        self.assertIn("no record store", done.stderr)
+        self.assertNotIn("in queue mode", done.stderr)
+
+    def test_a_pushed_commit_s_search_path_is_not_used(self) -> None:
+        # The landing branch's plug-in looks in state/records, where there
+        # is nothing. A candidate's own plug-in points at another clone in
+        # queue mode; T9: a plug-in from a candidate branch has no effect.
+        self.move_store_above("elsewhere/records")
+        git(self.work, "switch", "--quiet", "-c", "feat")
+        (self.work / ".landing-queue.toml").write_text(
+            PLUGIN.format(refuse="false", search='search = "elsewhere/records"'))
+        git(self.work, "commit", "--quiet", "-am", "move the store")
+        done = self.push("HEAD:main", env={"LANDING_STORE": ""})
+        self.assertIn("no record store", done.stderr)
+        self.assertNotIn("in queue mode", done.stderr)
+
+    def test_the_old_path_finds_the_store_through_the_search_path(self) -> None:
+        self.move_store_above("state/records")
+        self.register("feat")
+        git(self.records, "fetch", "--quiet", "origin")
+        git(self.work, "switch", "--quiet", "-c", "feat")
+        self.commit("f.txt")
+        done = self.push("feat", env={"LANDING_STORE": "", "LANDING_QUEUE_TEST_PYTHON": "3.10"})
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("run from the dev shell", done.stderr)
+
+    def test_the_old_path_ignores_a_pushed_commit_s_search_path(self) -> None:
+        # Registered in a clone only the candidate's own plug-in names: the
+        # old path must not find it there, so the push is not refused.
+        self.move_store_above("elsewhere/records")
+        self.register("feat")
+        git(self.records, "fetch", "--quiet", "origin")
+        git(self.work, "switch", "--quiet", "-c", "feat")
+        (self.work / ".landing-queue.toml").write_text(
+            PLUGIN.format(refuse="false", search='search = "elsewhere/records"'))
+        git(self.work, "commit", "--quiet", "-am", "move the store")
+        done = self.push("feat", env={"LANDING_STORE": "", "LANDING_QUEUE_TEST_PYTHON": "3.10"})
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+
+class StoreSearchTrustTest(HookFixture):
+    """Where the store's search path may come from, on both paths."""
+
+    def landing_plugin(self, text: str) -> None:
+        """Replace the landing branch's plug-in, and bring the work
+        checkout up to it."""
+        self.scratch.commit_on_origin("proj", ".landing-queue.toml", text)
+        git(self.work, "fetch", "--quiet", "origin")
+        git(self.work, "reset", "--quiet", "--hard", "origin/main")
+
+    def registered_push(self) -> subprocess.CompletedProcess:
+        """Register feat, push it under the old path, and return the push."""
+        self.register("feat")
+        git(self.records, "fetch", "--quiet", "origin")
+        git(self.work, "switch", "--quiet", "-c", "feat")
+        self.commit("f.txt")
+        return self.push("feat", env={"LANDING_STORE": "", "LANDING_QUEUE_TEST_PYTHON": "3.10"})
+
+    def test_a_pushed_plug_in_used_for_want_of_another_names_no_store(self) -> None:
+        # Nothing is tracked, so the full hook falls back to the pushed
+        # commit's own plug-in; its store.search is still not used.
+        self.move_store_above("state/records")
+        for ref in ("refs/remotes/origin/HEAD", "refs/remotes/origin/main"):
+            git(self.work, "update-ref", "-d", ref)
+        (self.work / ".landing-queue.toml").write_text(
+            PLUGIN.format(refuse="false", search='search = "state/records"'))
+        git(self.work, "commit", "--quiet", "-am", "a plug-in with a search path")
+        done = self.push("HEAD:refs/heads/other", env={"LANDING_STORE": ""})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("no record store", done.stderr)
+
+    def test_the_old_path_refuses_a_search_path_that_climbs(self) -> None:
+        # ../records from ws/work is ws/records: never looked in.
+        self.move_store_above("records")
+        self.landing_plugin(PLUGIN.format(refuse="false", search='search = "../records"'))
+        done = self.registered_push()
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_the_old_path_reads_search_only_from_the_store_table(self) -> None:
+        self.move_store_above("state/records")
+        self.landing_plugin(PLUGIN.format(refuse="false", search="")
+                            + '\n[elsewhere]\nsearch = "state/records"\n')
+        done = self.registered_push()
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_the_old_path_reads_a_literal_string(self) -> None:
+        # Positive control for the two tests above: the same layout with
+        # the key in [store] finds the store, and the push is refused.
+        self.move_store_above("state/records")
+        self.landing_plugin(PLUGIN.format(refuse="false", search="search = 'state/records'"))
+        done = self.registered_push()
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("run from the dev shell", done.stderr)
 
 
 class OldPythonTest(HookFixture):

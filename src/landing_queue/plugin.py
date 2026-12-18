@@ -58,7 +58,7 @@ PLUGIN_FILE = ".landing-queue.toml"
 _SCHEMA: dict[str, frozenset[str] | None] = {
     "landing_branch": None,
     "batch_max": None,
-    "store": frozenset({"hint"}),
+    "store": frozenset({"hint", "search"}),
     "siblings": frozenset({"pins"}),
     "submodules": frozenset({"hosts"}),
     "hold": frozenset({"cap", "gap", "ttl", "renew", "refuse"}),
@@ -110,6 +110,11 @@ class Plugin:
         store_hint: Where a contributor clones the record store from. The
             push hook names it when it finds no store. ``None`` when the
             project gives none.
+        store_search: A relative path where the push hook looks for the
+            store's clone, in the checkout and each directory above it,
+            when ``LANDING_STORE`` is unset. ``None``: only that variable
+            names a store. The project sets it; this code names no such
+            location of its own.
         sibling_pins: The argv of the command that prints the sibling
             checkouts the gate needs and the commits they are pinned at, or
             ``None`` when the project has no siblings. See
@@ -153,6 +158,7 @@ class Plugin:
     batch_max: int = 4
     submodule_hosts: tuple[str, ...] = ()
     gate: GateSettings = field(default_factory=GateSettings)
+    store_search: str | None = None
     diagnostics: tuple[str, ...] = ()
     notify: NotifySettings | None = None
     derived: DerivedSettings = field(default_factory=DerivedSettings)
@@ -283,6 +289,12 @@ def parse_plugin(text: str) -> Plugin:
     hint = store.get("hint")
     if hint is not None and (not isinstance(hint, str) or not hint):
         raise PluginError("store.hint must be a non-empty string")
+    search = store.get("search")
+    if search is not None and not is_search_path(search):
+        raise PluginError(
+            "store.search must be a relative path below the checkout's directories, "
+            "such as \"state/records\", in letters, digits, '.', '_', '-' and '/'"
+        )
 
     siblings = data.get("siblings", {})
     pins = siblings.get("pins")
@@ -320,10 +332,26 @@ def parse_plugin(text: str) -> Plugin:
         batch_max=batch_max,
         submodule_hosts=tuple(hosts),
         store_hint=hint,
+        store_search=search,
         sibling_pins=pins,
         hold=hold,
         gate=gate,
     )
+
+
+#: A ``store.search`` value: plain components joined by "/". The hook on old
+#: interpreters reads it without a TOML parser, so nothing needs escaping.
+_SEARCH_COMPONENT = re.compile(r"[A-Za-z0-9._-]+")
+
+
+def is_search_path(value: object) -> bool:
+    """Whether ``value`` is a ``store.search`` path: relative, and never
+    leaving the directory it is looked for in."""
+    if not isinstance(value, str) or not value:
+        return False
+    parts = value.split("/")
+    return all(_SEARCH_COMPONENT.fullmatch(part) and part not in (".", "..")
+               for part in parts)
 
 
 def _diagnostics(table: dict[str, Any]) -> tuple[str, ...]:

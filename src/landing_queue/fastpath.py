@@ -32,8 +32,7 @@ How one round tries it (:func:`try_fast_path`), before it builds a batch:
   the candidate's checkout (``{checkout}``), so the contract a verifier
   keeps is: treat the checkout as data, never run anything from it, and
   take the policy that decides coverage from ``{base}``, the landing tip,
-  never from the candidate's tree. reprobuild's ``repro ci plan`` reads
-  the policy of its ``--base``.
+  never from the candidate's tree.
 * Only records whose signatures verify against a key active in the
   queue's store count (:mod:`landing_queue.signatures`): they are the
   only ones the verifier is shown, and their keys are the landing's, the
@@ -44,7 +43,7 @@ How one round tries it (:func:`try_fast_path`), before it builds a batch:
   awaits its audit lands nothing more until it is audited.
 * The verifier prints JSON. The certificate target must be in its
   ``skip`` list: either a top-level ``skip``, or the ``skip`` of every
-  entry of a ``platforms`` list (``reprobuild.ci-plan.v2`` has the latter).
+  entry of a ``platforms`` list.
   Its exit status is not read: a plan is printed for any verdict.
 * When covered, the queue lands the merge in one step under the wrap and
   the hold (:meth:`gate.GateRunner.land_verified`): the derived paths must

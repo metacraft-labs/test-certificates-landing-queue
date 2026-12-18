@@ -1,7 +1,7 @@
 """Notices: telling a session that its snapshot landed or was bounced.
 
 The queue sends each notice through the project's own command, the
-plug-in's ``[notify] command`` (``fleet-campaign send`` for reprobuild).
+plug-in's ``[notify] command``.
 The queue knows nothing of how a message travels; it runs the command
 with the address and the message in its arguments, and reads only its
 exit status:
