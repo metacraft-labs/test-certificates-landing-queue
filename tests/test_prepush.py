@@ -539,13 +539,13 @@ class RecordPushTest(HookFixture):
                                    lambda old, message: b"held\n", "lease")
         self.assertIsNotNone(self.store.read("landing/proj/branches/feat.toml"))
 
-    def test_a_record_push_passes_silently(self) -> None:
+    def test_e1_a_record_push_passes(self) -> None:
         self.store_commit({"landing/proj/branches/b.toml": "x = 1\n"})
         done = self.store_push("HEAD:main")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertNotIn("landing-queue:", done.stderr)
 
-    def test_a_record_branch_push_touching_a_code_path_is_refused(self) -> None:
+    def test_e1_a_record_namespace_push_touching_a_code_path_is_refused(self) -> None:
         for files in ({"src/run.py": "print(1)\n"},
                       {".github/workflows/x.yml": "on: push\n"},
                       {"landing/proj/b.toml": "x\n", ".pre-commit-config.yaml": "repos: []\n"}):
@@ -562,7 +562,7 @@ class RecordPushTest(HookFixture):
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("only record paths", done.stderr)
 
-    def test_a_hold_at_a_commit_the_remote_lacks_is_refused(self) -> None:
+    def test_a_hold_must_point_at_a_commit_the_remote_already_has(self) -> None:
         new = self.commit("new.txt")
         done = self.push(f"{new}:refs/landing/hold/gate-1/100-280")
         self.assertNotEqual(done.returncode, 0)
@@ -572,7 +572,7 @@ class RecordPushTest(HookFixture):
         done = self.push(f"{self.base}:refs/landing/hold/gate-1/100-280")
         self.assertEqual(done.returncode, 0, done.stderr)
 
-    def test_a_record_looking_message_on_a_code_branch_gets_the_full_checks(self) -> None:
+    def test_e1_a_code_branch_push_with_a_record_looking_message_gets_the_full_checks(self) -> None:
         self.register("feat")
         git(self.work, "switch", "--quiet", "-c", "feat")
         first = self.commit("f.txt")
