@@ -8,16 +8,20 @@ project only runs it and acts on what it prints.
 
 from __future__ import annotations
 
+import hashlib
+
 import os
 import subprocess
 import sys
 import textwrap
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from gitfixture import Scratch, git, pin_git_environment
 from landing_queue.gitcmd import git_env
 
+from landing_queue import hookset, siblings
 from landing_queue.siblings import (
     PinsInconsistent,
     SiblingError,
@@ -235,7 +239,12 @@ class MoveSiblingsTest(unittest.TestCase):
         hang.write_text("#!/bin/sh\nsleep 60\n")
         hang.chmod(0o755)
         git(self.sibling, "config", "remote.origin.uploadpack", str(hang))
-        with self.assertRaises(SiblingError) as caught:
+        # The planted uploadpack is how the fetch is made to stall; the
+        # guard before a ref move would refuse it first, so it is switched
+        # off for this test alone (the one mock here), which is about the
+        # fetch's own time limit.
+        with mock.patch.object(siblings, "guard_ref_move", return_value=[]), \
+                self.assertRaises(SiblingError) as caught:
             move_siblings([SiblingPin("libs/lib", "e" * 40)], self.workspace, fetch_timeout=1.0)
         self.assertIn("longer than", str(caught.exception))
         self.assertEqual(self.head(), self.first)
@@ -303,12 +312,16 @@ class MoveSiblingsTest(unittest.TestCase):
         self.assertIn("skip-worktree", str(caught.exception))
         self.assertEqual((self.sibling / "README").read_text(), "hidden edit\n")
 
-    def test_a_sparse_checkout_is_accepted(self) -> None:
+    def test_a_sparse_checkout_is_refused(self) -> None:
+        # `git sparse-checkout set` turns on extensions.worktreeConfig, which
+        # the local-configuration allow-list refuses: with it git would read
+        # a config.worktree file the check does not.
         second = self.scratch.commit_on_origin("lib", "guide", "2\n")
         git(self.sibling, "sparse-checkout", "set", "--no-cone", "/README")
-        move_siblings([SiblingPin("libs/lib", second)], self.workspace)
-        self.assertEqual(self.head(), second)
-        self.assertFalse((self.sibling / "guide").exists())
+        with self.assertRaises(SiblingError) as caught:
+            move_siblings([SiblingPin("libs/lib", second)], self.workspace)
+        self.assertIn("extensions.worktreeconfig", str(caught.exception).lower())
+        self.assertEqual(self.head(), self.first)
 
     def test_an_inherited_git_dir_does_not_redirect_the_move(self) -> None:
         second = self.scratch.commit_on_origin("lib", "f", "2\n")
@@ -317,6 +330,49 @@ class MoveSiblingsTest(unittest.TestCase):
         os.environ["GIT_DIR"] = str(other / ".git")
         self.addCleanup(os.environ.pop, "GIT_DIR", None)
         move_siblings([SiblingPin("libs/lib", second)], self.workspace)
+        self.assertEqual(self.head(), second)
+
+
+class SiblingGuardTest(unittest.TestCase):
+    """A sibling's configuration is checked before git runs in it, and
+    with a manifest its hooks directory too."""
+
+    setUp = MoveSiblingsTest.setUp
+    head = MoveSiblingsTest.head
+
+    def test_a_planted_key_refuses_with_nothing_run_and_nothing_moved(self) -> None:
+        second = self.scratch.commit_on_origin("lib", "f", "2\n")
+        ran = self.scratch.root / "fsmonitor-ran"
+        with open(self.sibling / ".git" / "config", "a") as config:
+            config.write(f"[core]\n\tfsmonitor = touch {ran}\n")
+        with self.assertRaises(SiblingError) as caught:
+            move_siblings([SiblingPin("libs/lib", second)], self.workspace)
+        self.assertIn("core.fsmonitor", str(caught.exception))
+        self.assertFalse(ran.exists())
+        self.assertEqual(self.head(), self.first)
+
+    def test_an_extra_hook_refuses_with_a_manifest(self) -> None:
+        hooks = self.sibling / ".git" / "hooks"
+        for sample in hooks.glob("*.sample"):
+            sample.unlink()
+        managed = hooks / "pre-push"
+        managed.write_text("#!/bin/sh\n")
+        managed.chmod(0o755)
+        manifest_file = self.scratch.root / "managed-hooks"
+        manifest_file.write_text(
+            f"sibling pre-push {hashlib.sha256(managed.read_bytes()).hexdigest()}\n")
+        manifest = hookset.parse_manifest(manifest_file)
+        second = self.scratch.commit_on_origin("lib", "f", "2\n")
+        git(self.sibling, "fetch", "--quiet", "origin")
+        move_siblings([SiblingPin("libs/lib", second)], self.workspace, managed_hooks=manifest)
+        self.assertEqual(self.head(), second)
+        extra = hooks / "post-checkout"
+        extra.write_text("#!/bin/sh\n")
+        extra.chmod(0o755)
+        with self.assertRaises(SiblingError) as caught:
+            move_siblings([SiblingPin("libs/lib", self.first)], self.workspace,
+                          managed_hooks=manifest)
+        self.assertIn("post-checkout", str(caught.exception))
         self.assertEqual(self.head(), second)
 
 

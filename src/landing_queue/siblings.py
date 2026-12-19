@@ -34,7 +34,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from landing_queue import gitcmd
+from landing_queue import gitcmd, hookset, localconfig
+from landing_queue.refguard import guard_ref_move
 from landing_queue.refnames import is_commit_id
 
 #: The pins command's exit status for "this tree's pins are inconsistent".
@@ -135,6 +136,7 @@ def move_siblings(
     workspace_root: Path,
     protected: list[Path] | tuple[Path, ...] = (),
     fetch_timeout: float = gitcmd.DEFAULT_TIMEOUT,
+    managed_hooks: hookset.Manifest | None = None,
 ) -> None:
     """Check each sibling out, detached, at its pinned commit.
 
@@ -145,6 +147,8 @@ def move_siblings(
             the gate checkout and the record store.
         fetch_timeout: The limit, in seconds, for fetching one missing
             pinned commit.
+        managed_hooks: The managed-hooks manifest: each sibling's hooks
+            directory must hold exactly the ``sibling`` set. ``None``: off.
 
     Either every sibling ends at its pin, or every checkout is left where it
     was: all checks and fetches happen before any checkout moves, and a
@@ -154,11 +158,18 @@ def move_siblings(
         SiblingError: a pin names a protected or unsafe path, a checkout is
             missing or not the top of a git checkout, has tracked changes or
             untracked files that are not ignored, an operation in progress,
-            or cannot get the pinned commit in time.
+            or cannot get the pinned commit in time, or fails the check
+            before a ref move (its configuration, or its hooks).
     """
     root = workspace_root.resolve()
     guarded = [Path(path).resolve() for path in protected]
     checkouts = [(pin, _checkout(root, guarded, pin)) for pin in pins]
+    # Before git runs in any of them (refguard).
+    for pin, checkout in checkouts:
+        problems = guard_ref_move(checkout, managed_hooks, "sibling")
+        if problems:
+            raise SiblingError(f"{pin.path}: not as the queue expects, so it was not moved:\n"
+                               + "\n".join(problems))
     for pin, checkout in checkouts:
         _require_idle(pin, checkout)
     for pin, checkout in checkouts:
@@ -322,6 +333,11 @@ def _restore(moved: list[tuple[Path, _Position]]) -> list[str]:
 
 def _restore_one(checkout: Path, original: _Position) -> str | None:
     """Restore one checkout; return what is wrong afterwards, or None."""
+    # Only into a checkout whose configuration still passes: git is not run
+    # in one that something changed meanwhile, and the problem is reported.
+    problems = localconfig.check_checkout(checkout)
+    if problems:
+        return f"{checkout}: not restored, its configuration changed: " + "; ".join(problems)
     # A checkout whose own move failed before touching anything is already
     # where it was; restoring it would only meet the same fault. A status
     # that cannot be read is not "clean": fall through to the restore.

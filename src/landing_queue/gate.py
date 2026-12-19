@@ -144,6 +144,7 @@ from pathlib import Path
 
 import landing_queue
 from landing_queue import certificates, gitcmd, hookset, localconfig, processes
+from landing_queue.refguard import guard_ref_move
 from landing_queue.derived import DerivedSettings
 from landing_queue.hold import HoldKeeper
 from landing_queue.refnames import is_commit_id
@@ -598,6 +599,7 @@ def _run_step(
             siblings.move_siblings(
                 pins, request.workspace_root, protected=(checkout, *request.protected),
                 fetch_timeout=max(0.1, min(remaining(), gitcmd.DEFAULT_TIMEOUT)),
+                managed_hooks=request.managed_hooks,
             )
         except siblings.PinsInconsistent as error:
             return finish(GateOutcome(
@@ -1452,26 +1454,6 @@ def step_pythonpath(package_root: Path, checkout: Path, inherited: str) -> str:
 def _not_at(checkout: Path, tip: str, timeout: float) -> str | None:
     head = _git(checkout, timeout, "rev-parse", "HEAD")
     return None if head == tip else f"the gate checkout is at {head[:12]}, not {tip[:12]}"
-
-
-def guard_ref_move(checkout: Path, manifest: hookset.Manifest | None,
-                   kind: str = "product") -> list[str]:
-    """The reasons not to run a ref-moving git command in ``checkout``;
-    empty when it may run.
-
-    First its local configuration (and its submodules') must be on the
-    allow-list, read as data, before git runs there at all. Then, with a
-    managed-hooks manifest, its hooks directory must hold exactly ``kind``'s
-    managed set. Without a manifest that second check is off.
-    """
-    problems = localconfig.check_checkout(checkout)
-    if problems or manifest is None:
-        return problems
-    try:
-        hooks = Path(_hooks_dir(checkout, gitcmd.DEFAULT_TIMEOUT))
-    except gitcmd.GitError as error:
-        return [f"cannot find the hooks directory of {checkout}: {error}"]
-    return hookset.verify_hooks_dir(hooks, kind, manifest)
 
 
 def _hooks_dir(checkout: Path, timeout: float) -> str:
