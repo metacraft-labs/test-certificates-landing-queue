@@ -2048,6 +2048,13 @@ class GateRunner:
 
     def _run(self, tip: str, base: str, url: str, status_path: Path, ack_path: Path,
              log_path: Path) -> GateOutcome:
+        package_root = Path(landing_queue.__file__).resolve().parent.parent
+        tree = Path(self.checkout).resolve()
+        if package_root == tree or tree in package_root.parents:
+            # The queue's own code must never come from a tree it gates.
+            return GateOutcome(QUEUE_ERROR, "environment",
+                               f"the queue's package root {package_root} is inside the gate "
+                               "checkout; install the queue outside it")
         argv = [*self.settings.wrap, *self._step_argv(tip, base, url, status_path, log_path)]
         if self._regenerate_only:
             argv.append("--regenerate-only")
@@ -2063,9 +2070,10 @@ class GateRunner:
         # Inherited from a queue that itself runs under a lease, it would
         # make an unleased step look leased.
         env.pop(LEASE_VARIABLE, None)
-        package_root = Path(landing_queue.__file__).resolve().parent.parent
         env["PYTHONPATH"] = step_pythonpath(package_root, self.checkout,
                                             env.get("PYTHONPATH", ""))
+        # No user site directory or its .pth files (-s says the same).
+        env["PYTHONNOUSERSITE"] = "1"
         if self.keeper is not None:
             env.update(self.keeper.exemption_env())
         # This gate's mark on every process the step starts (_note_children).
@@ -2419,8 +2427,9 @@ class GateRunner:
 
     def _step_argv(self, tip: str, base: str, url: str, status: Path, log: Path) -> list[str]:
         argv = [
-            # -P: never take modules from the working directory.
-            sys.executable, "-P", "-m", "landing_queue.cli", "step",
+            # -P: never take modules from the working directory;
+            # -s: nor from the user site directory.
+            sys.executable, "-P", "-s", "-m", "landing_queue.cli", "step",
             "--checkout", str(self.checkout), "--tip", tip, "--base", base,
             "--branch", self.branch, "--url", url, "--state-dir", str(self.work_dir),
             "--status", str(status), "--log", str(log),

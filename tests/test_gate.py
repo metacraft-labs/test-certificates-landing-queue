@@ -1227,3 +1227,45 @@ class StepModulePathTest(GateFixture):
             os.pathsep.join(["", ".", "relative/dir", str(self.gate_dir / "sub"),
                              str(self.gate_dir), "/usr/lib/extra"]))
         self.assertEqual(runner_env.split(os.pathsep), ["/opt/queue/src", "/usr/lib/extra"])
+
+
+class StepInterpreterTest(GateFixture):
+    """The step's interpreter never takes modules from a user site or from
+    a package root inside the gate checkout."""
+
+    def runner_with_env_dump(self) -> tuple[GateRunner, Path]:
+        from landing_queue.plugin import load_plugin
+
+        dump = self.root / "step-env"
+        git(self.gate_dir, "fetch", "--quiet", "origin")
+        settings = load_plugin(self.gate_dir, "origin/main").gate
+        wrap = ("sh", "-c", f'env > "{dump}"; printf "%s\\n" "$@" > "{dump}.argv"; exec "$@"',
+                "wrap")
+        settings = gate.GateSettings(**{**settings.__dict__, "wrap": wrap})
+        keeper = HoldKeeper(self.gate_dir, "origin", "test-queue", HoldSettings(),
+                            lambda line: None, repository=self.root / "hold.git")
+        return GateRunner(self.gate_dir, "origin", "main", settings, keeper,
+                          self.root / "work", lambda line: None, poll=0.05), dump
+
+    def test_the_step_runs_without_a_user_site(self) -> None:
+        runner, dump = self.runner_with_env_dump()
+        tip, base = self.batch_tip()
+        self.assertEqual(runner.run(tip, base).kind, gate.LANDED)
+        argv = Path(f"{dump}.argv").read_text().splitlines()
+        self.assertIn("-s", argv[:argv.index("-m")])
+        self.assertIn("-P", argv[:argv.index("-m")])
+        env = dict(line.split("=", 1) for line in dump.read_text().splitlines() if "=" in line)
+        self.assertEqual(env.get("PYTHONNOUSERSITE"), "1")
+
+    def test_a_package_root_inside_the_gate_checkout_fails_closed(self) -> None:
+        # Stand-in: the queue's own package seen as if it were loaded from
+        # inside the gate checkout, which no real install is (the check
+        # guards against one that would be).
+        runner, dump = self.runner_with_env_dump()
+        tip, base = self.batch_tip()
+        fake = self.gate_dir / "src" / "landing_queue" / "__init__.py"
+        with mock.patch.object(gate.landing_queue, "__file__", str(fake)):
+            outcome = runner.run(tip, base)
+        self.assertEqual(outcome.kind, gate.QUEUE_ERROR, outcome)
+        self.assertIn("inside the gate checkout", outcome.message)
+        self.assertFalse(dump.exists(), "the step started anyway")
