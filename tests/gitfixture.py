@@ -92,7 +92,7 @@ class Scratch:
         (seed / "README").write_text(f"{name}\n")
         git(seed, "add", "README")
         git(seed, "commit", "--quiet", "-m", "first")
-        git(seed, "remote", "add", "origin", str(bare))
+        git(seed, "remote", "add", "origin", bare.resolve().as_uri())
         git(seed, "push", "--quiet", "origin", "main")
         return bare
 
@@ -111,5 +111,8 @@ class Scratch:
 
     def clone(self, name: str, dest: Path) -> Path:
         dest.parent.mkdir(parents=True, exist_ok=True)
-        git(self.root, "clone", "--quiet", str(self.root / "origins" / f"{name}.git"), str(dest))
+        # A file:// URL, as the queue's local-configuration allow-list
+        # requires of a remote (a deployment's is https://).
+        url = (self.root / "origins" / f"{name}.git").resolve().as_uri()
+        git(self.root, "clone", "--quiet", url, str(dest))
         return dest

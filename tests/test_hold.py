@@ -9,6 +9,7 @@ exist, which git itself fails to read.
 from __future__ import annotations
 
 import os
+import urllib.parse
 import unittest
 from unittest import mock
 
@@ -372,7 +373,10 @@ class OwnRepositoryTest(RemoteTest):
 
     def test_a_relative_remote_path_is_resolved_against_the_checkout(self) -> None:
         url = git(self.gate, "remote", "get-url", "origin")
-        relative = os.path.relpath(url, self.gate)
+        # The fixture's remotes are file:// URLs; the path is what is made
+        # relative here.
+        path = urllib.parse.unquote(urllib.parse.urlsplit(url).path) if "://" in url else url
+        relative = os.path.relpath(path, self.gate)
         git(self.gate, "remote", "set-url", "origin", relative)
         # One level deeper than the checkout, as state_dir/hold.git is in a
         # deployment: beside it, the relative path would resolve to the

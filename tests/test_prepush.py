@@ -707,7 +707,9 @@ class ProjectRemoteTest(HookFixture):
         git(self.work, "commit", "--quiet", "--amend", "-m", "rewritten")
 
     def test_a_push_by_the_project_s_url_is_judged(self) -> None:
-        done = subprocess.run(["git", "push", str(self.origin), "+feat"], cwd=self.work,
+        # The project's remote URL as the clone has it configured.
+        url = git(self.work, "remote", "get-url", "origin")
+        done = subprocess.run(["git", "push", url, "+feat"], cwd=self.work,
                               text=True, capture_output=True, env={**git_env(), **self.env})
         self.assertNotEqual(done.returncode, 0, done.stderr)
         self.assertIn("merge, do not rebase", done.stderr)
