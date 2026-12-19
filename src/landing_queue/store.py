@@ -44,7 +44,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, TypeVar
 
-from landing_queue import gitcmd
+from landing_queue import gitcmd, hookset
+from landing_queue.refguard import guard_ref_move
 from landing_queue.processes import ProcessIdentity, is_gone, local_identity
 from landing_queue.refnames import is_branch_name
 
@@ -132,7 +133,8 @@ class RecordStore:
     """
 
     def __init__(self, checkout: Path, branch: str, remote: str = "origin",
-                 timeout: float = gitcmd.DEFAULT_TIMEOUT) -> None:
+                 timeout: float = gitcmd.DEFAULT_TIMEOUT,
+                 managed_hooks: hookset.Manifest | None = None) -> None:
         if not is_branch_name(branch):
             raise StoreError(f"{branch!r} is not a branch name")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", remote):
@@ -141,6 +143,16 @@ class RecordStore:
         self.branch = branch
         self.remote = remote
         self.timeout = timeout
+        # With a manifest, the clone's hooks must be exactly the store set.
+        self.managed_hooks = managed_hooks
+
+    def _guard(self) -> None:
+        """Refuse to move a ref in a clone that fails the check before a
+        ref move (refguard): its configuration, or its hooks."""
+        problems = guard_ref_move(self.checkout, self.managed_hooks, "store")
+        if problems:
+            raise StoreError("the record store's clone is not as the queue left it:\n"
+                             + "\n".join(problems))
 
     @_store_errors
     def prune_private_refs(self) -> int:
@@ -156,6 +168,7 @@ class RecordStore:
         holds it. A ref named in any other form was not made by this code
         and is left alone. Returns how many were deleted.
         """
+        self._guard()
         listed = gitcmd.git(self.checkout, "for-each-ref", "--format=%(refname)", _PRIVATE_REFS)
         pruned = 0
         for ref in listed.splitlines():
@@ -209,6 +222,7 @@ class RecordStore:
         Raises:
             StoreError: as :meth:`update`.
         """
+        self._guard()
         if not ref.startswith("refs/") or not is_branch_name(ref.removeprefix("refs/")):
             raise StoreError(f"{ref!r} is not a ref name")
         _check_path(filename)
@@ -246,6 +260,7 @@ class RecordStore:
     @contextmanager
     def snapshot(self) -> Iterator[Snapshot]:
         """Fetch the store's branch once, and read from that tip."""
+        self._guard()
         ref = _private_ref()
         try:
             try:
@@ -329,6 +344,7 @@ class RecordStore:
                 fails, times out or cannot start included), or the race was
                 lost :data:`MAX_ATTEMPTS` times in a row.
         """
+        # The check runs in snapshot(), before each try's first git command.
         _check_path(path)
         for attempt in range(MAX_ATTEMPTS):
             with self.snapshot() as snap:

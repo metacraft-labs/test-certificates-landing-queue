@@ -136,7 +136,14 @@ class RecordStoreTest(unittest.TestCase):
                 self.addCleanup(os.environ.__setitem__, name, saved)
         os.environ["EMAIL"] = ""
         self.addCleanup(os.environ.pop, "EMAIL", None)
-        git(self.checkout, "config", "user.useConfigOnly", "true")
+        # In a global configuration of the test's own: the clone's local
+        # configuration may hold only the queue's allow-listed keys.
+        global_config = self.scratch.root / "global-gitconfig"
+        global_config.write_text("[user]\n\tuseConfigOnly = true\n")
+        saved_global = os.environ.get("GIT_CONFIG_GLOBAL")
+        os.environ["GIT_CONFIG_GLOBAL"] = str(global_config)
+        self.addCleanup(lambda: os.environ.__setitem__("GIT_CONFIG_GLOBAL", saved_global)
+                        if saved_global is not None else os.environ.pop("GIT_CONFIG_GLOBAL", None))
         self.store.update("f", lambda old: b"v", "v")
         self.assertEqual(self.store.read("f"), b"v")
 
@@ -226,3 +233,25 @@ class RecordStoreTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StoreGuardTest(unittest.TestCase):
+    """The store's clone is checked before each command that moves a ref."""
+
+    setUp = RecordStoreTest.setUp
+
+    def test_each_ref_moving_entry_refuses_a_planted_key(self) -> None:
+        ran = self.scratch.root / "fsmonitor-ran"
+        with open(self.checkout / ".git" / "config", "a") as config:
+            config.write(f"[core]\n\tfsmonitor = touch {ran}\n")
+        for name, call in (
+            ("snapshot", lambda: self.store.snapshot().__enter__()),
+            ("prune_private_refs", self.store.prune_private_refs),
+            ("update", lambda: self.store.update("f", lambda old: b"1", "one")),
+            ("update_ref_file", lambda: self.store.update_ref_file(
+                "refs/landing/x", "f", lambda old, tip: b"1", "one")),
+        ):
+            with self.subTest(entry=name), self.assertRaises(StoreError) as caught:
+                call()
+            self.assertIn("core.fsmonitor", str(caught.exception))
+        self.assertFalse(ran.exists())
