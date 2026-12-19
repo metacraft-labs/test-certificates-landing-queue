@@ -360,7 +360,9 @@ class CheckSideEffectTest(GateFixture):
         outcome = self.step(tip, base)
         self.assertEqual(outcome.kind, LANDED, outcome)
         self.assertEqual(self.origin_main(), tip)
-        self.assertEqual(git(self.gate_dir, "config", "remote.origin.url"), str(self.origin))
+        # The URL the fixture configured (a file:// URL), restored.
+        self.assertEqual(git(self.gate_dir, "config", "remote.origin.url"),
+                         self.origin.resolve().as_uri())
 
     def test_a_check_cannot_switch_the_pre_push_hooks_off(self) -> None:
         hook = self.gate_dir / ".git" / "hooks" / "pre-push"
