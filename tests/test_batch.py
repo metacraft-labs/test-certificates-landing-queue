@@ -770,7 +770,7 @@ class SubmoduleTest(BatchTest):
                 self.assertNotIn("pw", batch.left_out[0].detail)
                 self.assertEqual(batch.postponed, ())
 
-    def test_admission_refuses_a_relative_url_on_a_non_https_superproject(self) -> None:
+    def test_a_relative_url_on_a_non_https_superproject_is_the_queues_fault(self) -> None:
         # The landing tip names sub by an absolute url; the candidate makes
         # it relative.
         self.write_gitmodules(self.seed, self.sub_origin.resolve().as_uri())
@@ -783,8 +783,10 @@ class SubmoduleTest(BatchTest):
         # The superproject's remote, which ../sub.git resolves against.
         git(self.gate, "remote", "set-url", "origin", "ssh://h.example/org/proj.git")
         batch = self.build([candidate], submodule_hosts=["h.example"])
-        self.assertEqual([(o.reason, o.paths) for o in batch.left_out],
-                         [("submodule-url", ("sub",))])
+        # The superproject remote is the queue's own configuration: never
+        # a candidate bounce, but postponed as queue-config.
+        self.assertEqual(batch.left_out, ())
+        self.assertEqual([(p.branch, p.kind) for p in batch.postponed], [("rel", "queue-config")])
 
     def test_admission_refuses_a_file_url_to_a_gate_writable_path(self) -> None:
         writable = self.scratch.root / "gate-writable" / "sub.git"
@@ -794,6 +796,16 @@ class SubmoduleTest(BatchTest):
             str(self.scratch.root / "origins" / "sub.git"), str(writable))
         snap = self.pin_branch("fw", self.published, url=writable.as_uri())
         batch = self.build([self.candidate("fw", snap)], allow_file_urls=True)
+        self.assertEqual([(o.reason, o.paths) for o in batch.left_out],
+                         [("submodule-url", ("sub",))])
+
+    def test_a_relative_url_resolving_to_a_writable_place_is_bounced(self) -> None:
+        # The path is the candidate's choice: ../sub.git under the file://
+        # superproject remote resolves into a directory the gate user can
+        # write.
+        (self.scratch.root / "origins").chmod(0o777)
+        snap = self.pin_branch("relw", self.sub_commit(push=True))
+        batch = self.build([self.candidate("relw", snap)])
         self.assertEqual([(o.reason, o.paths) for o in batch.left_out],
                          [("submodule-url", ("sub",))])
 

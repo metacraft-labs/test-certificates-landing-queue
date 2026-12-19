@@ -1274,12 +1274,18 @@ class _Publication:
             url = entry.get("url")
             if url is None:
                 continue
-            if url.startswith(("./", "../")) and not self.allow_file \
-                    and urlsplit(self._superproject()).scheme.lower() in ("file", ""):
-                # A local superproject remote with file urls off is the
-                # queue's own configuration, not the candidate's: left to
-                # the publication check, which postpones it as queue-config.
-                continue
+            if url.startswith(("./", "../")):
+                # A relative url inherits the superproject remote's scheme
+                # and host, so a break of the scheme rule there is the
+                # queue's own remote, never the candidate's: the start check
+                # refuses such a remote, and one changed under a running
+                # queue is postponed as queue-config by the publication
+                # check. The candidate chose only the path, which matters
+                # for a file:// remote: it must not land somewhere the gate
+                # user can write.
+                base = urlsplit(self._superproject())
+                if base.scheme.lower() != "file" or not self.allow_file:
+                    continue
             try:
                 resolved = resolve_submodule_url(self._superproject(), url)
             except (ValueError, BatchError) as error:
