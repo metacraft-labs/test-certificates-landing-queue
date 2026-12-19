@@ -10,12 +10,12 @@ repository's hooks directory (as ``core.hooksPath`` resolves it) holds
   regular file (never a link), with that sha256;
 * nothing else in the directory is executable.
 
-**The manifest** is a root-owned file the operator makes from pinned-mode
-renders (``repro hooks render --pinned``), never by hashing a live hooks
-directory. One line per hook: ``<repository kind> <hook name> <sha256>``.
-The kinds are ``product`` (the gate checkout), ``sibling``, ``submodule``
-and ``store``; the names are those the managed installers write. Any
-other line refuses the whole manifest.
+**The manifest** is a root-owned file the operator makes from the hook
+installer's pinned renders, never by hashing a live hooks directory. One
+line per hook: ``<repository kind> <hook name> <sha256>``. The kinds are
+``product`` (the gate checkout), ``sibling``, ``submodule`` and ``store``;
+the names are git's hook names, each optionally with a chained
+``.<suffix>``. Any other line refuses the whole manifest.
 
 **Without a manifest the check is off**, and the queue says so at every
 start and in ``status``. It never hashes a live hooks directory to stand in
@@ -34,10 +34,25 @@ from pathlib import Path
 #: The repository kinds a manifest names.
 KINDS = frozenset({"product", "sibling", "submodule", "store"})
 
-#: The hook names the managed installers write.
-_BASE_NAMES = ("pre-commit", "pre-push", "post-commit", "post-checkout", "post-merge",
-               "post-rewrite", "reference-transaction")
-NAMES = frozenset(_BASE_NAMES) | frozenset(f"{name}.repro-managed" for name in _BASE_NAMES)
+#: The hook names git runs (githooks(5),
+#: https://git-scm.com/docs/githooks). A manifest names one of these, or one
+#: of these with a ``.<suffix>`` an installer chains from it.
+GIT_HOOKS = frozenset({
+    "applypatch-msg", "pre-applypatch", "post-applypatch", "pre-commit",
+    "pre-merge-commit", "prepare-commit-msg", "commit-msg", "post-commit",
+    "pre-rebase", "post-checkout", "post-merge", "pre-push", "pre-receive",
+    "update", "proc-receive", "post-receive", "post-update",
+    "reference-transaction", "push-to-checkout", "pre-auto-gc", "post-rewrite",
+    "sendemail-validate", "fsmonitor-watchman", "p4-changelist", "p4-prepare-changelist",
+    "p4-post-changelist", "p4-pre-submit", "post-index-change",
+})
+_SUFFIX = re.compile(r"[a-z0-9][a-z0-9-]*")
+
+
+def is_hook_name(name: str) -> bool:
+    """Whether ``name`` is a git hook, or one with a chained ``.<suffix>``."""
+    base, dot, suffix = name.partition(".")
+    return base in GIT_HOOKS and (not dot or _SUFFIX.fullmatch(suffix) is not None)
 
 #: The largest manifest, and the largest hook file, read.
 MAX_MANIFEST_BYTES = 64 * 1024
@@ -104,7 +119,7 @@ def parse_manifest(path: Path) -> Manifest:
         kind, name, digest = found.groups()
         if kind not in KINDS:
             raise HookSetError(f"{path}:{number}: unknown repository kind {kind!r}")
-        if name not in NAMES:
+        if not is_hook_name(name):
             raise HookSetError(f"{path}:{number}: {name!r} is not a managed hook name")
         if name in hooks.setdefault(kind, {}):
             raise HookSetError(f"{path}:{number}: {kind} {name} is listed twice")
@@ -159,5 +174,5 @@ def off_message() -> str:
             "(--managed-hooks); hooks directories are not verified before ref moves")
 
 
-__all__ = ["HookSetError", "KINDS", "Manifest", "NAMES", "off_message", "parse_manifest",
-           "verify_hooks_dir"]
+__all__ = ["GIT_HOOKS", "HookSetError", "KINDS", "Manifest", "is_hook_name", "off_message",
+           "parse_manifest", "verify_hooks_dir"]

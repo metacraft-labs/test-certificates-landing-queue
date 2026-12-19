@@ -83,6 +83,8 @@ class HookSetTest(unittest.TestCase):
 
     def test_manifest_lines_are_strict(self) -> None:
         for line in ("product evil-hook " + "a" * 64,
+                     "product pre-push.Bad/Name " + "a" * 64,
+                     "product pre-push..x " + "a" * 64,
                      "unknown pre-push " + "a" * 64,
                      "product pre-push nothex",
                      "product pre-push " + "a" * 64 + " extra",
