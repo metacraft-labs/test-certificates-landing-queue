@@ -1,0 +1,181 @@
+"""The local git configuration of the queue's checkouts: an allow-list.
+
+Git runs programs that a repository's own configuration names
+(``core.fsmonitor``, ``core.sshCommand``, ``filter.*``, a remote's
+``uploadpack``, a URL rewritten to ``ext::``, an included file that names
+any of them). The queue runs git in its gate checkout, its sibling
+checkouts and their submodules, and while candidate code runs as the
+queue's own user it could write their configuration. So each of those
+configuration files may hold **only** the keys the queue itself writes,
+with the values it writes, and anything else refuses (the landing-queue
+specification's allow-list, the same as agent-harbor's):
+
+* ``core.repositoryformatversion``, ``core.filemode``, ``core.bare``,
+  ``core.logallrefupdates``, ``core.ignorecase``, ``core.precomposeunicode``;
+* ``core.worktree``, in a submodule's own configuration only, pointing into
+  its own superproject;
+* ``extensions.objectformat``, and no other extension (so git never reads
+  a ``config.worktree`` file);
+* ``remote.<name>.url`` (``https://`` or ``file://``, with no user
+  information) and ``remote.<name>.fetch``; never ``pushurl``;
+* ``branch.<name>.remote`` and ``branch.<name>.merge``;
+* ``submodule.<name>.url``, ``submodule.<name>.active``, and
+  ``submodule.<name>.update`` with the value ``checkout`` only.
+
+**Reading a file as data.** The file is opened by this module with
+``O_NOFOLLOW | O_NONBLOCK``, checked with ``fstat`` on that descriptor (a
+regular file, within :data:`MAX_BYTES`), read with a cap, and its bytes
+are piped to ``git config --file - --no-includes --null --list`` run from
+``/``. git never opens the path itself, so a link or a FIFO swapped in for
+the file can neither redirect the read nor hang it, and an ``include`` is
+never followed.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import stat
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from landing_queue import gitcmd
+
+#: The largest configuration file read.
+MAX_BYTES = 256 * 1024
+
+_PLAIN_KEYS = frozenset({
+    "core.repositoryformatversion", "core.filemode", "core.bare",
+    "core.logallrefupdates", "core.ignorecase", "core.precomposeunicode",
+    "extensions.objectformat",
+})
+_SECTIONED = re.compile(r"(remote|branch|submodule)\.(.+)\.([A-Za-z0-9-]+)")
+_ALLOWED_SUBKEYS = {
+    "remote": {"url", "fetch"},
+    "branch": {"remote", "merge"},
+    "submodule": {"url", "active", "update"},
+}
+
+
+class LocalConfigError(Exception):
+    """A configuration file could not be read as data."""
+
+
+def read_config(path: Path) -> list[tuple[str, str]]:
+    """The ``(key, value)`` pairs of one configuration file, read as data.
+
+    Raises:
+        LocalConfigError: the path is a link, not a regular file, too
+            large, or not a configuration file git can parse.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as error:
+        raise LocalConfigError(f"cannot open {path}: {error}") from error
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise LocalConfigError(f"{path} is not a regular file")
+        if info.st_size > MAX_BYTES:
+            raise LocalConfigError(f"{path} is larger than {MAX_BYTES} bytes")
+        chunks, total = [], 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_BYTES:
+                raise LocalConfigError(f"{path} is larger than {MAX_BYTES} bytes")
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    done = gitcmd.run(Path("/"), "config", "--file", "-", "--no-includes", "--null",
+                      "--list", input_bytes=b"".join(chunks), timeout=30)
+    if done.returncode != 0:
+        raise LocalConfigError(f"{path} is not a configuration git can read: "
+                               f"{gitcmd.text(done.stderr)}")
+    pairs = []
+    for record in done.stdout.split(b"\0"):
+        if not record:
+            continue
+        key, _, value = record.partition(b"\n")
+        pairs.append((key.decode("utf-8", "replace"), value.decode("utf-8", "replace")))
+    return pairs
+
+
+def _url_problem(value: str) -> str | None:
+    parts = urlsplit(value)
+    if parts.scheme not in ("https", "file"):
+        return "is not an https:// or file:// URL"
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        return "carries user information"
+    return None
+
+
+def check_pairs(pairs: list[tuple[str, str]], *, submodule_git_dir: Path | None = None,
+                superproject: Path | None = None) -> list[str]:
+    """The problems with one file's pairs, each naming the key; empty when
+    every pair is allowed. ``submodule_git_dir`` and ``superproject`` are
+    given for a submodule's own configuration."""
+    problems = []
+    for key, value in pairs:
+        lowered = key.lower()
+        if lowered in _PLAIN_KEYS:
+            continue
+        if lowered == "core.worktree":
+            if submodule_git_dir is None or superproject is None:
+                problems.append(f"{key} is allowed only in a submodule's configuration")
+                continue
+            target = Path(os.path.normpath(submodule_git_dir / value))
+            root = Path(os.path.normpath(superproject))
+            if target != root and root not in target.parents:
+                problems.append(f"{key} = {value} points outside its superproject")
+            continue
+        found = _SECTIONED.fullmatch(key)
+        if found is None:
+            problems.append(f"{key} is not on the allow-list")
+            continue
+        section, _, sub = found.group(1).lower(), found.group(2), found.group(3).lower()
+        if sub not in _ALLOWED_SUBKEYS[section]:
+            problems.append(f"{key} is not on the allow-list")
+            continue
+        if section in ("remote", "submodule") and sub == "url":
+            problem = _url_problem(value)
+            if problem:
+                problems.append(f"{key} = {value} {problem}")
+        if section == "submodule" and sub == "update" and value != "checkout":
+            problems.append(f"{key} = {value} is not 'checkout'")
+    return problems
+
+
+def check_checkout(checkout: Path) -> list[str]:
+    """The problems with a checkout's own configuration and its
+    submodules' (``.git/modules/**/config``), each naming the file and the
+    key; empty when all are allowed.
+    """
+    git_dir = Path(gitcmd.git(checkout, "rev-parse", "--path-format=absolute",
+                              "--git-common-dir"))
+    problems = []
+    try:
+        problems += [f"{git_dir / 'config'}: {p}"
+                     for p in check_pairs(read_config(git_dir / "config"))]
+    except LocalConfigError as error:
+        problems.append(str(error))
+    modules = git_dir / "modules"
+    if modules.is_dir() and not modules.is_symlink():
+        for config in sorted(modules.rglob("config")):
+            if config.parent == modules or not config.parent.name:
+                continue
+            # A submodule's work tree is under the superproject's top level,
+            # whose git directory holds this one.
+            superproject = checkout
+            try:
+                problems += [f"{config}: {p}" for p in check_pairs(
+                    read_config(config), submodule_git_dir=config.parent,
+                    superproject=superproject)]
+            except LocalConfigError as error:
+                problems.append(str(error))
+    return problems
+
+
+__all__ = ["LocalConfigError", "MAX_BYTES", "check_checkout", "check_pairs", "read_config"]

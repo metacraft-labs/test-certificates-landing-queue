@@ -1,7 +1,7 @@
 """Running git safely from the queue.
 
 Every git process the queue starts goes through :func:`run`, which fixes
-three hazards:
+these hazards:
 
 * **An inherited repository.** Git hooks run with ``GIT_DIR`` and related
   variables set, and the queue's hook client runs inside one. A git command
@@ -12,6 +12,10 @@ three hazards:
   credentials (``GIT_TERMINAL_PROMPT=0``) or read standard input, and ssh,
   which opens the terminal itself to ask about a host key or a passphrase,
   runs in batch mode unless the caller chose an ssh command.
+* **The system configuration.** It is never read
+  (``GIT_CONFIG_NOSYSTEM=1``, set whatever the caller passed). A driver
+  configured there (``filter.*``, say) would otherwise run with a
+  candidate's ``.gitattributes`` as the queue's own user.
 * **An unbounded wait.** Every command has a timeout, and a command that
   exceeds it is killed with its whole process group (:func:`run_command`).
 * **Undecodable output.** Output is decoded as UTF-8 with replacement, so a
@@ -82,6 +86,10 @@ def git_env(cwd: Path | None = None) -> dict[str, str]:
         if not key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
     }
     env["GIT_TERMINAL_PROMPT"] = "0"
+    # Never the system configuration, whatever the caller set: a system
+    # filter or other driver would run with a candidate's attributes as the
+    # queue's own user.
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
     # GIT_TERMINAL_PROMPT does not stop askpass helpers (GIT_ASKPASS,
     # core.askPass, SSH_ASKPASS), which can open a dialog and wait. An
     # environment GIT_ASKPASS outranks core.askPass; one that always fails

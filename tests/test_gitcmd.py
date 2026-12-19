@@ -7,9 +7,14 @@ nothing is mocked.
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
+import tempfile
 import time
 import unittest
 import unittest.mock
+from pathlib import Path
+from unittest import mock
 
 from gitfixture import Scratch, git, pin_git_environment
 
@@ -117,3 +122,34 @@ class LocaleTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NoSystemConfigTest(unittest.TestCase):
+    """The queue's git never reads the system configuration, switch on or
+    off: a system `filter.*` driver with a candidate's `.gitattributes`
+    would otherwise run a program as the queue's user."""
+
+    def setUp(self) -> None:
+        self.dir = Path(tempfile.mkdtemp(prefix="landing-queue-nosystem-"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.system = self.dir / "system-gitconfig"
+        self.system.write_text("[landingqueue]\n\tmarker = from-system\n")
+        subprocess.run(["git", "init", "--quiet", str(self.dir / "repo")], check=True)
+
+    def test_git_env_always_sets_nosystem(self) -> None:
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_NOSYSTEM": "0"}):
+            self.assertEqual(gitcmd.git_env()["GIT_CONFIG_NOSYSTEM"], "1")
+
+    def test_a_system_config_is_never_read(self) -> None:
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_SYSTEM": str(self.system),
+                                          "GIT_CONFIG_NOSYSTEM": "0"}):
+            done = gitcmd.run(self.dir / "repo", "config", "--get", "landingqueue.marker")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(gitcmd.text(done.stdout), "")
+
+
+class HookEnvNoSystemTest(unittest.TestCase):
+    def test_the_hook_client_never_reads_the_system_config(self) -> None:
+        from landing_queue import hookenv
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_NOSYSTEM": "0"}):
+            self.assertEqual(hookenv.git_env()["GIT_CONFIG_NOSYSTEM"], "1")
