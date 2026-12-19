@@ -534,6 +534,27 @@ class HookedPushTest(RemoteTest):
         self.assertEqual(self.hook_runs(), [])
         self.assertTrue(any("links into the work tree" in line for line in self.log), self.log)
 
+    def test_a_hook_cannot_rewrite_the_user_s_global_configuration(self) -> None:
+        # The hooks are the repository's code; like the landing push's,
+        # they get a throwaway global configuration, so a hook that writes
+        # `git config --global` (a url.insteadOf, say) changes nothing the
+        # queue's own git reads afterwards.
+        global_config = self.scratch.root / "user-gitconfig"
+        global_config.write_text("[user]\n\tname = Queue\n")
+        before = global_config.read_bytes()
+        hooks = self.gate / ".git" / "hooks"
+        hooks.mkdir(parents=True, exist_ok=True)
+        hook = hooks / "pre-push"
+        hook.write_text("#!/bin/sh\ngit config --global url./nowhere.insteadOf /x\nexit 0\n")
+        hook.chmod(0o755)
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(global_config)}):
+            keeper = self.keeper()
+            self.assertIsNotNone(keeper.take(self.base, now=1000), self.log)
+            keeper.release(now=1100)
+        self.assertEqual(global_config.read_bytes(), before)
+        leftovers = [p for p in self.scratch.root.rglob("gitconfig-*")]
+        self.assertEqual(leftovers, [])
+
     def test_the_keeper_pushes_nothing_but_hold_refs(self) -> None:
         keeper = self.keeper()
         self.assertFalse(keeper._push("push a branch", [f"{self.base}:refs/heads/main"], {}))

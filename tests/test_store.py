@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from gitfixture import Scratch, git, pin_git_environment
@@ -178,6 +179,19 @@ class RecordStoreTest(unittest.TestCase):
             self.store.update_ref_file("refs/landing/r/lease", "lease.toml",
                                        lambda old, message: b"held\n", "lease")
         self.assertIsNone(self.store.read_ref_file("refs/landing/r/lease", "lease.toml"))
+
+    def test_a_store_hook_cannot_rewrite_the_user_s_global_configuration(self) -> None:
+        global_config = self.scratch.root / "user-gitconfig"
+        global_config.write_text("[user]\n\tname = Queue\n")
+        before = global_config.read_bytes()
+        hook = self.checkout / ".git" / "hooks" / "pre-push"
+        hook.write_text("#!/bin/sh\ngit config --global url./nowhere.insteadOf /x\nexit 0\n")
+        hook.chmod(0o755)
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(global_config)}):
+            self.store.update("f", lambda old: b"v", "v")
+            self.store.update_ref_file("refs/landing/r/lease", "lease.toml",
+                                       lambda old, message: b"held\n", "lease")
+        self.assertEqual(global_config.read_bytes(), before)
 
     def test_a_bad_branch_name_is_refused(self) -> None:
         with self.assertRaises(StoreError):

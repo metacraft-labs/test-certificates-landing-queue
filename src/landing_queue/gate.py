@@ -122,6 +122,7 @@ See git-push(1), ``--porcelain`` and ``--force-with-lease``.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import fcntl
 import itertools
@@ -1287,6 +1288,26 @@ def global_config_files(env: Mapping[str, str]) -> list[Path]:
     if home:
         files.append(Path(home, ".gitconfig"))
     return files
+
+
+@contextlib.contextmanager
+def throwaway_global_env(env: Mapping[str, str] | None = None):
+    """The environment, for one command whose hooks are code the queue does
+    not trust, that points ``GIT_CONFIG_GLOBAL`` at a throwaway copy of the
+    user's global configuration (:func:`throwaway_global_config`), removed
+    afterwards. The queue's own hold and record-store pushes run the
+    repository's hooks with it, as the landing push does, so a hook's
+    ``git config --global`` never reaches what the queue's git reads.
+
+    Raises:
+        OSError: the copy could not be made.
+    """
+    directory = Path(tempfile.mkdtemp(prefix="landing-queue-gitconfig-"))
+    try:
+        path = throwaway_global_config(directory, env if env is not None else os.environ)
+        yield {"GIT_CONFIG_GLOBAL": str(path)}
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
 
 
 def throwaway_global_config(directory: Path, env: Mapping[str, str]) -> Path:

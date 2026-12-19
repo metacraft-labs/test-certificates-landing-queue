@@ -862,20 +862,13 @@ class HoldKeeper:
                 self._log(f"cannot {what}: {destination!r} is not a hold ref")
                 return False
         leases = [f"--force-with-lease={ref}:{oid}" for ref, oid in expect.items()]
+        from landing_queue.gate import throwaway_global_env  # gate imports this module
         try:
-            done = gitcmd.run(
-                self.repository,
-                "-c",
-                f"core.hooksPath={self.hooks_dir}",
-                "push",
-                "--quiet",
-                "--atomic",
-                *leases,
-                "--end-of-options",
-                self._remote_here,
-                *refspecs,
-                timeout=PUSH_TIMEOUT,
-            )
+            with throwaway_global_env() as hook_env:
+                done = self._push_with(hook_env, leases, refspecs)
+        except OSError as error:
+            self._log(f"cannot {what}: {error}")
+            return False
         except gitcmd.GitError as error:
             self._log(f"cannot {what}: {error}")
             return False
@@ -884,3 +877,25 @@ class HoldKeeper:
                 self._log(f"cannot {what}: {gitcmd.text(done.stderr)}")
             return False
         return True
+
+    def _push_with(self, hook_env: dict[str, str], leases: list[str], refspecs: list[str]):
+        """Run the atomic hold push with ``hook_env`` (see :meth:`_push`).
+
+        Raises:
+            gitcmd.GitError: git could not run or timed out.
+        """
+        assert self.repository is not None
+        return gitcmd.run(
+            self.repository,
+            "-c",
+            f"core.hooksPath={self.hooks_dir}",
+            "push",
+            "--quiet",
+            "--atomic",
+            *leases,
+            "--end-of-options",
+            self._remote_here,
+            *refspecs,
+            timeout=PUSH_TIMEOUT,
+            extra_env=hook_env,
+        )

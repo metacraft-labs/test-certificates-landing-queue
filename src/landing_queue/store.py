@@ -231,7 +231,7 @@ class RecordStore:
                 spec = f":{ref}"
             else:
                 spec = f"{self._single_file_commit(filename, new, message)}:{ref}"
-            pushed = gitcmd.run(
+            pushed = _hooked_push(
                 self.checkout, "push", "--porcelain",
                 f"--force-with-lease={ref}:{old_commit or ''}", self.remote, spec,
                 timeout=self.timeout,
@@ -338,7 +338,7 @@ class RecordStore:
                     return
                 parent = snap.tip
                 commit = self._commit(parent, path, new, message)
-            pushed = gitcmd.run(
+            pushed = _hooked_push(
                 self.checkout, "push", "--porcelain",
                 self.remote, f"{commit}:refs/heads/{self.branch}", timeout=self.timeout,
             )
@@ -390,6 +390,22 @@ class RecordStore:
         if parent is not None:
             args[2:2] = ["-p", parent]
         return gitcmd.git(self.checkout, *args, extra_env=identity)
+
+
+def _hooked_push(checkout: Path, *args: str, timeout: float):
+    """``git push`` with the store clone's own hooks, which get a throwaway
+    global configuration (as the landing push's hooks do), so a hook's
+    ``git config --global`` never reaches what the queue's git reads.
+
+    Raises:
+        gitcmd.GitError: git could not run, or the copy could not be made.
+    """
+    from landing_queue.gate import throwaway_global_env  # gate imports this module
+    try:
+        with throwaway_global_env() as hook_env:
+            return gitcmd.run(checkout, *args, timeout=timeout, extra_env=hook_env)
+    except OSError as error:
+        raise gitcmd.GitError(f"cannot prepare the push: {error}") from error
 
 
 def _remote_moved(store: "RecordStore", parent: str | None) -> bool:
