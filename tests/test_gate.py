@@ -1192,3 +1192,38 @@ class RunnerTest(GateFixture):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StepModulePathTest(GateFixture):
+    """The queue's own step code is never imported from a
+    candidate's tree, whatever the tree holds."""
+
+    def test_a_candidate_s_landing_queue_package_is_never_imported(self) -> None:
+        from landing_queue.plugin import load_plugin
+
+        marker = self.root / "imported-from-the-candidate"
+        package = self.seed / "landing_queue"
+        package.mkdir()
+        (package / "__init__.py").write_text(f"open({str(marker)!r}, 'w').write('x')\n")
+        (package / "cli.py").write_text("")
+        git(self.seed, "add", "landing_queue")
+        git(self.seed, "commit", "--quiet", "-m", "a package named like the queue's")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        git(self.gate_dir, "fetch", "--quiet", "origin")
+        git(self.gate_dir, "checkout", "--quiet", "--detach", "origin/main")
+        settings = load_plugin(self.gate_dir, "origin/main").gate
+        keeper = HoldKeeper(self.gate_dir, "origin", "test-queue", HoldSettings(),
+                            lambda line: None, repository=self.root / "hold.git")
+        runner = GateRunner(self.gate_dir, "origin", "main", settings, keeper,
+                            self.root / "work", lambda line: None, poll=0.05)
+        tip, base = self.batch_tip()
+        outcome = runner.run(tip, base)
+        self.assertFalse(marker.exists(), "the step imported the candidate's landing_queue")
+        self.assertEqual(outcome.kind, gate.LANDED, outcome)
+
+    def test_a_relative_or_checkout_entry_in_pythonpath_is_dropped(self) -> None:
+        runner_env = gate.step_pythonpath(
+            Path("/opt/queue/src"), self.gate_dir,
+            os.pathsep.join(["", ".", "relative/dir", str(self.gate_dir / "sub"),
+                             str(self.gate_dir), "/usr/lib/extra"]))
+        self.assertEqual(runner_env.split(os.pathsep), ["/opt/queue/src", "/usr/lib/extra"])

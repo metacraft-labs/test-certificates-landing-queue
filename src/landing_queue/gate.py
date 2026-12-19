@@ -1415,6 +1415,23 @@ def _dirt(checkout: Path, timeout: float) -> tuple[str, ...]:
     return tuple(out.splitlines()[:TAIL_LINES])
 
 
+def step_pythonpath(package_root: Path, checkout: Path, inherited: str) -> str:
+    """The step's ``PYTHONPATH``: the queue's own package root first, then
+    each inherited entry that is absolute and outside the gate checkout.
+    Relative and empty entries are dropped."""
+    tree = checkout.resolve()
+    kept = [str(package_root)]
+    for entry in inherited.split(os.pathsep):
+        if not entry or not os.path.isabs(entry):
+            continue
+        resolved = Path(entry).resolve()
+        if resolved == tree or tree in resolved.parents:
+            continue
+        if str(resolved) not in kept and entry not in kept:
+            kept.append(entry)
+    return os.pathsep.join(kept)
+
+
 def _not_at(checkout: Path, tip: str, timeout: float) -> str | None:
     head = _git(checkout, timeout, "rev-parse", "HEAD")
     return None if head == tip else f"the gate checkout is at {head[:12]}, not {tip[:12]}"
@@ -2046,10 +2063,9 @@ class GateRunner:
         # Inherited from a queue that itself runs under a lease, it would
         # make an unleased step look leased.
         env.pop(LEASE_VARIABLE, None)
-        package_root = str(Path(landing_queue.__file__).resolve().parent.parent)
-        env["PYTHONPATH"] = os.pathsep.join(
-            part for part in (package_root, env.get("PYTHONPATH", "")) if part
-        )
+        package_root = Path(landing_queue.__file__).resolve().parent.parent
+        env["PYTHONPATH"] = step_pythonpath(package_root, self.checkout,
+                                            env.get("PYTHONPATH", ""))
         if self.keeper is not None:
             env.update(self.keeper.exemption_env())
         # This gate's mark on every process the step starts (_note_children).
@@ -2403,7 +2419,8 @@ class GateRunner:
 
     def _step_argv(self, tip: str, base: str, url: str, status: Path, log: Path) -> list[str]:
         argv = [
-            sys.executable, "-m", "landing_queue.cli", "step",
+            # -P: never take modules from the working directory.
+            sys.executable, "-P", "-m", "landing_queue.cli", "step",
             "--checkout", str(self.checkout), "--tip", tip, "--base", base,
             "--branch", self.branch, "--url", url, "--state-dir", str(self.work_dir),
             "--status", str(status), "--log", str(log),
