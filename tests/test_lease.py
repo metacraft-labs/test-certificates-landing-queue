@@ -136,7 +136,7 @@ class LeaseTest(unittest.TestCase):
         self.write_foreign(1000)
         with self.assertRaises(LeaseHeld) as caught:
             self.take("new-queue", self.me, now=1100)
-        self.assertIn("bare-004", str(caught.exception))
+        self.assertIn("ci-4", str(caught.exception))
         lease = self.take("new-queue", self.me, now=1901)
         self.assertEqual(lease.reclaimed, "expired")
 
@@ -210,7 +210,7 @@ class LeaseTest(unittest.TestCase):
         """A lease commit in agent-harbor's form: holder and heartbeat lines in the message."""
         message = (
             "landing queue lease\n\n"
-            + ("holder=bare-004:31337\n" f"heartbeat={heartbeat}\n" if heartbeat is not None else "")
+            + ("holder=ci-4:31337\n" f"heartbeat={heartbeat}\n" if heartbeat is not None else "")
             + "started=900\ndepth=0\n"
         )
         tree = git(self.checkout, "mktree", "--missing")

@@ -599,7 +599,7 @@ class LandingTipVerifierTest(FastPathFixture):
 class RedFastLandingTest(FastPathFixture):
     """A red fast-path landing makes every later candidate red: nobody is
     bounced red on it, the tip is checked alone, and the keys behind it are
-    revoked, sampled or not (land-queue3's review, repro J)."""
+    revoked, sampled or not (an external review, repro J)."""
 
     def land_bad_then_innocents(self, queue) -> tuple[str, str, str]:
         bad = self.fast_branch("a", {"BAD": "x"})
@@ -636,7 +636,7 @@ class RedFastLandingTest(FastPathFixture):
                           sorted(saved.fast_waiting)), (merge, merge, [("c", c), ("d", d)]))
         steps = self.steps_run()
         # Neither the tip nor c and d are checked again on the same tip
-        # (land-queue3's review, repro M).
+        # (an external review, repro M).
         for _ in range(2):
             self.assertEqual(queue.round().bounced, [])
         self.assertEqual(self.steps_run() - steps, 0)
@@ -897,7 +897,7 @@ class AuditUnderItsOwnPlugInTest(FastPathFixture):
 
 class FastReleaseTest(FastPathFixture):
     """A parked landing's keys are held until the operator releases it,
-    through the running queue (land-queue3's review, L)."""
+    through the running queue (an external review, L)."""
 
     def park(self, queue) -> str:
         merge = "ab" * 20

@@ -163,7 +163,7 @@ class LandTest(LandingFixture):
         self.assertEqual(again.bounces, [], "no landing in between: still the host's word")
         self.strikes.landed(["someone-else"])
         third = self.land(Scripted(env), [a])
-        # Its own reason: no check failed (rq-reform-mgr, 2026-12-08).
+        # Its own reason: no check failed (the owner, 2026-12-08).
         self.assertEqual([(b.candidate.branch, b.reason) for b in third.bounces],
                          [("a", "no-verdict")])
         self.assertIs(third.bounces[0].outcome, third.outcome)

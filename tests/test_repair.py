@@ -341,7 +341,7 @@ class StoppedRepairRunsNoTreeConfigInRunnerTest(RepairFixture):
     """A step the runner stops leaves the check's .git as the check left it;
     the runner puts .git back before it runs git itself (the reset, the
     remote's check), so a filter the check configured never runs outside
-    the wrap (land-queue3's review)."""
+    the wrap (an external review)."""
 
     timeout = 4
 
@@ -390,7 +390,7 @@ class RefusalCausedByACandidateTest(RepairFixture):
     """A candidate whose own tree makes the push be refused with a rule's
     words cannot hold the others back: once the repair has had its chance
     on the landing tip, the refusal is no verdict, handled as any
-    (land-queue3's review)."""
+    (an external review)."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -440,7 +440,7 @@ class RefusalCausedByACandidateTest(RepairFixture):
 class HoldUsesNoCheckConfigurationTest(RepairFixture):
     """The hold thread renews and releases while the check runs; it never
     runs a program the check put in the checkout's configuration
-    (land-queue3's review of Q12, H1)."""
+    (an external review of Q12, H1)."""
 
     timeout = 4
 
@@ -514,7 +514,7 @@ class RedPatternBeatsRepairTest(RepairFixture):
 
 class ForgedRefusalTest(RepairFixture):
     """Only a push can be refused: a refusal in a result the check wrote
-    before any push runs no repair (land-queue3's review, N2)."""
+    before any push runs no repair (an external review, N2)."""
 
     def test_a_refusal_claimed_before_the_push_is_not_one(self) -> None:
         import dataclasses

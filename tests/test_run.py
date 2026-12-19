@@ -899,7 +899,7 @@ class StatusWritesTest(LoopFixture):
 
 
 class LandQueue3ReproTest(LoopFixture):
-    """land-queue3's repros of its review of B8 at 7a43d4f, each failing
+    """an external reviewer's repros of its review of B8 at 7a43d4f, each failing
     there. Stand-ins as in NeverStuckTest: one function replaced for the
     calls a real outage would fail."""
 
@@ -1008,7 +1008,7 @@ class LandQueue3ReproTest(LoopFixture):
 
 
 class LandQueue3ProbeTest(LoopFixture):
-    """Tests for the probes land-queue3's review found uncaught."""
+    """Tests for the probes an external review found uncaught."""
 
     def test_a_settle_whose_record_fails_twice_keeps_the_batch(self) -> None:
         a = self.branch("a")

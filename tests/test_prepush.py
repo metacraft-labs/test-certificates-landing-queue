@@ -598,7 +598,7 @@ class RecordPushTest(HookFixture):
 class DefaultBranchWithoutPluginTest(HookFixture):
     """A remote whose default branch is not the landing branch and has no
     plug-in (a product repository defaults to stable and lands on dev):
-    land-queue3's repro."""
+    an external reviewer's repro."""
 
     def setUp(self) -> None:
         super().setUp()

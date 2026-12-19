@@ -417,7 +417,7 @@ def check_push(
         found = view.entries.get(branch) if view is not None else None
         # A registered branch is a session's, never the landing branch,
         # whatever a plug-in says: a candidate whose own pushed plug-in
-        # names its branch must not be spared R1 (land-queue3's review).
+        # names its branch must not be spared R1 (an external review).
         if branch == plugin.landing_branch and (found is None or found.state != "active"):
             if view is not None and view.mode == "queue" and not hookenv.is_zero(local):
                 say(f"{repo} lands through the queue (in queue mode): this direct push to "

@@ -438,8 +438,8 @@ def exempt_instances(environ: Mapping[str, str]) -> frozenset[str]:
     """The instances whose holds a pusher with this environment skips.
 
     Each value is mapped through :func:`instance_component`, so naming the
-    instance as configured (``gate@bare:004``) exempts its holds just as
-    the component (``gate-bare-004``) does.
+    instance as configured (``gate@ci:4``) exempts its holds just as
+    the component (``gate-ci-4``) does.
     """
     return frozenset(
         instance_component(environ[name]) for name in INSTANCE_VARIABLES if environ.get(name)

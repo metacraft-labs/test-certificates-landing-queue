@@ -790,7 +790,7 @@ class Queue:
                         config.checkout, item.last_landed[0], snapshot):
                     # Not recorded yet. One the entry's landing already
                     # contains is recorded, or superseded by a newer landing
-                    # that must not be overwritten (land-queue3's review).
+                    # that must not be overwritten (an external review).
                     pending.append((branch, snapshot))
             failed: set[tuple[str, str]] = set()
             fast = {}
@@ -1303,7 +1303,7 @@ class Queue:
     def _audit_at(self, runner: GateRunner, commit: str) -> GateOutcome:
         """The check alone on ``commit``, under the plug-in ``commit``
         carries: a landing is judged by the plug-in it landed under, never
-        by one a later batch changed (land-queue3's review). What confines
+        by one a later batch changed (an external review). What confines
         it, the wrap, is the current plug-in's: the tree is untrusted, and
         an operator who tightened the wrap since meant every step. A
         plug-in that cannot be read there is the queue's error, never the
@@ -1375,7 +1375,7 @@ class Queue:
             problems = ""
             if base == item["merge"] and item.get("lane") == "docs":
                 # A docs landing on a tip a gate had passed: held, not
-                # revoked, as its audit would (land-queue3's review).
+                # revoked, as its audit would (an external review).
                 self._hold_docs_keys(base, item.get("branch", ""), item.get("key_ids", []),
                                      "a gate on it was red, and so was its check alone")
                 self._audited(base)
@@ -1457,7 +1457,7 @@ class Queue:
     def _not_waiting(self, candidates: list[Candidate], tip: str) -> list[Candidate]:
         """The candidates not already gated, with no verdict, on ``tip``
         found red or timing out alone: gating them again there tells
-        nothing new, and a fix is gated sooner (land-queue3's review). They
+        nothing new, and a fix is gated sooner (an external review). They
         are gated again once the tip changes."""
         bad = self.state.fast_bad_tip
         if bad is None or bad["tip"] != tip:

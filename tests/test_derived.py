@@ -579,7 +579,7 @@ class LandingFailureTest(LandingTest):
 
 
 class LandQueue3ReproTest(LandingTest):
-    """land-queue3's repros of its review of Q2 at 16200c0, each failing
+    """an external reviewer's repros of its review of Q2 at 16200c0, each failing
     there: a candidate wrongly held back."""
 
     def test_A_a_rename_elsewhere_does_not_turn_a_derived_conflict_into_a_bounce(self) -> None:
@@ -654,7 +654,7 @@ class LandQueue3ReproTest(LandingTest):
 
 
 class LandQueue3ProbeTest(LandingTest):
-    """Tests for the probes land-queue3's review of Q2 found uncaught."""
+    """Tests for the probes an external review of Q2 found uncaught."""
 
     def test_an_amendment_with_other_parents_is_not_believed(self) -> None:
         a = self.candidate("a", {"tests/a_test": "a\n"})
@@ -783,7 +783,7 @@ CHURN = 1100
 
 
 class RenameGuardBeyondTheDiffLimitTest(DerivedFixture):
-    """land-queue3's repro for Q2 at d4ec67c: the rename guard sees the
+    """an external reviewer's repro for Q2 at d4ec67c: the rename guard sees the
     renames git's merge sees, also when a side adds and deletes more files
     than diff.renameLimit (1000; merge.renameLimit is 7000)."""
 

@@ -344,7 +344,7 @@ def build_batch(
         # The deadline never cuts the checks of a build's first candidate
         # to be judged: a candidate whose checks together outlast the
         # merge phase would otherwise be cut, and everyone after it left,
-        # every round, and nothing would ever land (land-queue3's review).
+        # every round, and nothing would ever land (an external review).
         # Each round therefore judges at least one candidate.
         judged = merged or left_out or postponed or already_landed or carried
         check_deadline = deadline if judged else None

@@ -78,7 +78,7 @@ class CliTest(unittest.TestCase):
         self.assertIsNone(entry(self.store(), "proj", "feat"))
         code, out = self.run_cli(
             "register", "--store", str(self.records), "--repo", "proj", "--branch", "feat",
-            "--session", "bare-1:lq3@agent-upgrades", "--manager", "m4:mgr")
+            "--session", "host-1:lane-3@upgrades", "--manager", "hq:mgr")
         self.assertEqual(code, 0, out)
 
     def test_mode_shows_and_sets(self) -> None:

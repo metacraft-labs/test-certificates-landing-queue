@@ -203,7 +203,7 @@ class LandingResult:
         checks, a git failure, a check that gives no answer, or no landing
         at all defers it, not bounced. Deciding by whether the
         batch's own merge commit landed would depend on whether git rebuilt
-        it identically (only within the same second, land-queue3's
+        it identically (only within the same second, an external reviewer's
         review)."""
 
         def contained(snapshot: str) -> bool:
@@ -606,7 +606,7 @@ def _land(
         if outcome.kind == NO_VERDICT:
             single = merged[0]
             if strikes.strike(single.snapshot):
-                # Its own reason, not red: no check failed (rq-reform-mgr's
+                # Its own reason, not red: no check failed (the owner's
                 # decision of 2026-12-08, a deviation from policy §4).
                 result.bounces.append(Bounce(single, NO_VERDICT_REASON, outcome, tip=batch.tip,
                                              base=base))

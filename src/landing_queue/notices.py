@@ -28,7 +28,7 @@ followed by ``@<host>:<window>`` for its manager when it has one. A
 session's address is ``<host>:<window>`` or any other handle (an
 agent-harbor session id, say); a manager's is always ``<host>:<window>``
 (the ``register`` command refuses any other). A window name may itself
-hold ``@`` (``land-queue3@agent-upgrades``), so the manager is the part
+hold ``@`` (``lane-3@upgrades``), so the manager is the part
 after the last ``@`` that is a whole ``<host>:<window>`` address, never
 just the part after the last ``@``. A host is a host name (letters,
 digits, ``.`` and ``-``, not starting with ``-``), and a window does not

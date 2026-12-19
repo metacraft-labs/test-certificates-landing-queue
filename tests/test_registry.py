@@ -57,12 +57,12 @@ class RegistryTest(unittest.TestCase):
                         "h:\u202ew"):
             with self.subTest(session=session), self.assertRaises(RegistryError):
                 register(self.store, "proj", "b", session=session, registered_by="m", now=NOW)
-        register(self.store, "proj", "b", session="bare-1:lq3@agent-upgrades@m4:mgr",
+        register(self.store, "proj", "b", session="host-1:lane-3@upgrades@hq:mgr",
                  registered_by="m", now=NOW)
 
     def test_a_session_field_must_read_back_as_its_parts(self) -> None:
-        self.assertEqual(session_field("bare-1:lq3@agent-upgrades", "m4:mgr"),
-                         "bare-1:lq3@agent-upgrades@m4:mgr")
+        self.assertEqual(session_field("host-1:lane-3@upgrades", "hq:mgr"),
+                         "host-1:lane-3@upgrades@hq:mgr")
         self.assertEqual(session_field("h:a@b:c", "m:x"), "h:a@b:c@m:x")
         self.assertEqual(session_field("ah-7f3a", None), "ah-7f3a")
         for session, manager, fragment in (

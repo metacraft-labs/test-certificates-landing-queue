@@ -494,7 +494,7 @@ class DerivedChecksTest(ChecksFixture):
 
 class TimeTest(ChecksFixture):
     """Checks are bounded by the merge phase's deadline, and tick the
-    watchdog before each (land-queue3's review of Q14, S3)."""
+    watchdog before each (an external review of Q14, S3)."""
 
     def test_no_check_starts_after_the_deadline(self) -> None:
         import time
@@ -552,7 +552,7 @@ class TimeTest(ChecksFixture):
 
     def test_the_first_candidate_s_checks_are_never_cut(self) -> None:
         # Its checks together outlast the merge phase; every round would
-        # otherwise cut them, and nothing would land (land-queue3's repro H).
+        # otherwise cut them, and nothing would land (an external reviewer's repro H).
         slow = self.root / "slow.py"
         slow.write_text("import time\ntime.sleep(1.5)\n")
         checks = [CandidateCheck(name, (sys.executable, str(slow)))
@@ -601,7 +601,7 @@ class CheckErrorAlertTest(unittest.TestCase):
 class RedSubmoduleBumpTest(ChecksFixture):
     """A red batch that bumps a submodule leaves the gate checkout's
     submodule moved; the next round's checks are not wedged by it
-    (land-queue3's review of Q14, repro F)."""
+    (an external review of Q14, repro F)."""
 
     def test_a_red_submodule_bump_does_not_postpone_everyone_after(self) -> None:
         self.step.write_text("import os, sys\nsys.exit(1 if os.path.exists('RED') else 0)\n")
@@ -650,7 +650,7 @@ class RedSubmoduleBumpTest(ChecksFixture):
 
 
 class ACrashingCheckIsNotARefusalTest(ChecksFixture):
-    """land-queue3's repro G."""
+    """an external reviewer's repro G."""
 
     def test_a_check_that_raises_bounces_no_one(self) -> None:
         # The landed check has a bug: it raises (python exits 1).

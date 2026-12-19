@@ -236,14 +236,14 @@ class RecordTest(StoreFixture):
 
 class SessionTest(unittest.TestCase):
     def test_session_and_manager(self) -> None:
-        session, manager = parse_session("bare-1:land-queue3@agent-upgrades@m4:rq-reform-mgr")
+        session, manager = parse_session("host-1:lane-3@upgrades@hq:owner-mgr")
         self.assertEqual((session.to, session.host, session.window),
-                         ("bare-1:land-queue3@agent-upgrades", "bare-1",
-                          "land-queue3@agent-upgrades"))
-        self.assertEqual((manager.host, manager.window), ("m4", "rq-reform-mgr"))
-        alone, none = parse_session("bare-1:land-queue3@agent-upgrades")
+                         ("host-1:lane-3@upgrades", "host-1",
+                          "lane-3@upgrades"))
+        self.assertEqual((manager.host, manager.window), ("hq", "owner-mgr"))
+        alone, none = parse_session("host-1:lane-3@upgrades")
         self.assertEqual((alone.host, alone.window, none),
-                         ("bare-1", "land-queue3@agent-upgrades", None))
+                         ("host-1", "lane-3@upgrades", None))
         plain, manager = parse_session("h:w@m:x@y")
         self.assertEqual((plain.to, manager.to), ("h:w", "m:x@y"))
         handle, manager = parse_session("ah-7f3a@mgr:w")

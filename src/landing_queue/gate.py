@@ -1962,7 +1962,7 @@ class GateRunner:
         plug-in ``tip`` itself carries, read from ``tip``: a landing is
         judged by the plug-in it landed under, never by one a later batch
         changed, under which an old tree may have no answer at all
-        (land-queue3's review). The runner's own settings are restored
+        (an external review). The runner's own settings are restored
         afterwards.
         """
         if settings is None:

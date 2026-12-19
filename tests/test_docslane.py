@@ -658,7 +658,7 @@ class SpecialEntriesTest(DocsFixture):
 class CrissCrossTest(DocsFixture):
     """With two merge bases, a diff against one of them can look docs-only
     while the merge (over git's virtual base) reverts a landed file
-    (land-queue3's review, repro D2)."""
+    (an external review, repro D2)."""
 
     def test_a_merge_that_reverts_a_landed_file_is_not_on_the_lane(self) -> None:
         queue = self.queue()
@@ -734,7 +734,7 @@ class RefusedPruningTest(DocsFixture):
 
 class DocsRestartTest(DocsFixture):
     """What a docs landing is (its lane) survives a restart, so the queue
-    still holds its keys, never revokes them (land-queue3's review)."""
+    still holds its keys, never revokes them (an external review)."""
 
     def test_a_red_audit_after_a_restart_holds_the_docs_key(self) -> None:
         queue = self.queue()

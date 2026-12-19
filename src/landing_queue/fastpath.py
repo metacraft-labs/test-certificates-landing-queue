@@ -253,7 +253,7 @@ def try_fast_path(
         held: Keys behind a fast-path landing that awaits its audit. They
             land nothing more on the fast path until it is audited, so a
             key whose claims are false cannot keep landing while the queue
-            is too busy to audit (land-queue3's review).
+            is too busy to audit (an external review).
     """
     result = FastResult()
     if settings.verify is None or settings.certificate is None or not candidates:
@@ -615,7 +615,7 @@ def audit_one(pending: list[dict], audit: Callable[[str], GateOutcome], keys_pat
         # A docs certificate claims only the docs check set, on a parent a
         # gate had passed; the whole check failing may be a check outside
         # that set that also reads the docs. The keys are held for the
-        # operator, never revoked on that alone (land-queue3's review).
+        # operator, never revoked on that alone (an external review).
         pending.pop(0)
         return AuditResult(item["merge"], outcome, parked=True,
                            key_ids=tuple(item.get("key_ids", [])),

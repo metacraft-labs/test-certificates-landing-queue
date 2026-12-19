@@ -46,7 +46,7 @@ class SettingsTest(unittest.TestCase):
 class NamesTest(unittest.TestCase):
     def test_instance_component_keeps_the_safe_characters(self) -> None:
         self.assertEqual(instance_component("gate-1.example_x"), "gate-1.example_x")
-        self.assertEqual(instance_component("gate@bare:004/x y"), "gate-bare-004-x-y")
+        self.assertEqual(instance_component("gate@ci:4/x y"), "gate-ci-4-x-y")
 
     def test_instance_component_is_always_a_valid_ref_component(self) -> None:
         scratch = Scratch()
@@ -86,8 +86,8 @@ class NamesTest(unittest.TestCase):
         self.assertEqual(exempt_instances({new: ""}), frozenset())
 
     def test_exempt_instances_accepts_the_configured_name(self) -> None:
-        self.assertEqual(exempt_instances({INSTANCE_VARIABLES[0]: "gate@bare:004"}),
-                         frozenset({"gate-bare-004"}))
+        self.assertEqual(exempt_instances({INSTANCE_VARIABLES[0]: "gate@ci:4"}),
+                         frozenset({"gate-ci-4"}))
 
 
 class RemoteTest(unittest.TestCase):
@@ -268,9 +268,9 @@ class KeeperTest(RemoteTest):
         self.assertEqual(self.keeper().exemption_env()[INSTANCE_VARIABLES[0]], "gate-1")
 
     def test_exemption_environment(self) -> None:
-        keeper = self.keeper("gate@bare:004")
-        self.assertEqual(keeper.instance, "gate-bare-004")
-        self.assertEqual(keeper.exemption_env(), {name: "gate-bare-004" for name in INSTANCE_VARIABLES})
+        keeper = self.keeper("gate@ci:4")
+        self.assertEqual(keeper.instance, "gate-ci-4")
+        self.assertEqual(keeper.exemption_env(), {name: "gate-ci-4" for name in INSTANCE_VARIABLES})
 
     def test_fractional_times_are_whole_seconds(self) -> None:
         keeper = self.keeper()
@@ -342,7 +342,7 @@ class KeeperTest(RemoteTest):
 class OwnRepositoryTest(RemoteTest):
     """The keeper pushes from a repository of its own, so configuration
     written into the gate checkout while a gate runs (candidate code can)
-    never reaches its git (land-queue3's review of Q12, H1)."""
+    never reaches its git (an external review of Q12, H1)."""
 
     def test_configuration_written_into_the_checkout_later_is_not_used(self) -> None:
         keeper = self.keeper()
@@ -376,7 +376,7 @@ class OwnRepositoryTest(RemoteTest):
         git(self.gate, "remote", "set-url", "origin", relative)
         # One level deeper than the checkout, as state_dir/hold.git is in a
         # deployment: beside it, the relative path would resolve to the
-        # same place from either (land-queue3's confirmation).
+        # same place from either (an external reviewer's confirmation).
         keeper = HoldKeeper(self.gate, "origin", "gate-1", SETTINGS, log=self.log.append,
                             repository=self.scratch.root / "state" / "hold.git")
         held = keeper.take(self.base, now=1000)
