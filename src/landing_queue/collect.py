@@ -31,7 +31,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from landing_queue import gitcmd
+from landing_queue import gitcmd, hookset
+from landing_queue.refguard import guard_ref_move
 from landing_queue.refnames import is_branch_name, is_commit_id
 from landing_queue.registry import BranchEntry
 
@@ -83,15 +84,27 @@ class Collected:
     arrivals: dict[tuple[str, str], datetime] = field(default_factory=dict)
 
 
-def fetch_tips(checkout: Path, branches: list[str], remote: str = "origin") -> dict[str, str]:
+def _guard(checkout: Path, managed_hooks: hookset.Manifest | None) -> None:
+    """Refuse to fetch into a gate checkout that fails the check before a
+    ref move (refguard): its configuration, or with a manifest its hooks."""
+    problems = guard_ref_move(checkout, managed_hooks)
+    if problems:
+        raise CollectError("the gate checkout is not as the queue left it:\n"
+                           + "\n".join(problems))
+
+
+def fetch_tips(checkout: Path, branches: list[str], remote: str = "origin",
+               managed_hooks: hookset.Manifest | None = None) -> dict[str, str]:
     """Fetch the named branches' tips from the remote; return them by branch.
 
     A branch the remote does not have is left out. Branches that are not
     named are never fetched.
 
     Raises:
-        CollectError: the remote cannot be read.
+        CollectError: the remote cannot be read, or the checkout fails the
+            check before a ref move.
     """
+    _guard(checkout, managed_hooks)
     for branch in branches:
         if not is_branch_name(branch):
             raise CollectError(f"{branch!r} is not a branch name")
@@ -118,13 +131,15 @@ def fetch_tips(checkout: Path, branches: list[str], remote: str = "origin") -> d
     return {b: gitcmd.git(checkout, "rev-parse", f"{TIPS_NAMESPACE}{b}") for b in wanted}
 
 
-def fetch_commits(checkout: Path, commits: list[str], remote: str = "origin") -> list[str]:
+def fetch_commits(checkout: Path, commits: list[str], remote: str = "origin",
+                  managed_hooks: hookset.Manifest | None = None) -> list[str]:
     """Fetch commits by id; return those the clone still lacks afterwards.
 
     Used for snapshots no branch names any more, such as the closing tip of
     a branch deleted after it was closed. A remote that does not serve
     unnamed commits simply leaves them missing.
     """
+    _guard(checkout, managed_hooks)
     lacking = [c for c in commits if is_commit_id(c) and not _has_commit(checkout, c)]
     if lacking:
         gitcmd.run(checkout, "fetch", "--quiet", "--no-tags", "--refmap=", remote, *lacking)

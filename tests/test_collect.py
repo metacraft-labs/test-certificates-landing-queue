@@ -230,3 +230,29 @@ class CollectTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CollectGuardTest(unittest.TestCase):
+    """The gate checkout is checked before the queue fetches into it."""
+
+    setUp = CollectTest.setUp
+
+    def plant(self) -> Path:
+        ran = self.scratch.root / "fsmonitor-ran"
+        with open(self.gate / ".git" / "config", "a") as config:
+            config.write(f"[core]\n\tfsmonitor = touch {ran}\n")
+        return ran
+
+    def test_fetch_tips_refuses_a_planted_key(self) -> None:
+        ran = self.plant()
+        with self.assertRaises(CollectError) as caught:
+            fetch_tips(self.gate, ["main"])
+        self.assertIn("core.fsmonitor", str(caught.exception))
+        self.assertFalse(ran.exists())
+
+    def test_fetch_commits_refuses_a_planted_key(self) -> None:
+        ran = self.plant()
+        with self.assertRaises(CollectError) as caught:
+            fetch_commits(self.gate, ["e" * 40])
+        self.assertIn("core.fsmonitor", str(caught.exception))
+        self.assertFalse(ran.exists())
