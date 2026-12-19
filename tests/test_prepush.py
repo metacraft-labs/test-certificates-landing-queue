@@ -501,8 +501,8 @@ class RecordPushTest(HookFixture):
     """A push to the queue's namespaces is recognised by its destination
     ref alone, never by a commit message or other property the pusher
     controls, and every commit it brings must change only record paths,
-    or it is refused (audit-mgr's ruling on the landing policy's "no
-    write skips a hook"): holds point at a commit the remote has; the
+    or it is refused (the landing policy's "no write skips a hook", and
+    its rule for recognising them): holds point at a commit the remote has; the
     lease's commits change only ``lease.toml``; the record store's branch,
     seen from the store itself, gets only ``landing/`` paths. Every other
     push gets the full checks."""

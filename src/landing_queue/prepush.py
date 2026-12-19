@@ -26,7 +26,7 @@ seconds, before any slow hook starts. For each pushed branch:
 * **Any other branch** is never refused.
 
 **The queue's own writes** (the landing policy's "no write skips a
-hook", with audit-mgr's ruling on how they are recognised). The queue
+hook", and its rule for how they are recognised). The queue
 pushes its holds, its lease and its records with this hook on. They are
 recognised by the push's destination ref alone, never by a commit message
 or any other property the pusher controls, and every commit a push brings

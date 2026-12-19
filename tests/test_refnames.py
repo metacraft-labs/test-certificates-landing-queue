@@ -17,7 +17,7 @@ from landing_queue.refnames import is_hold_ref, is_lease_ref, is_queue_ref
 
 class QueueRefTest(unittest.TestCase):
     def test_holds_the_keeper_writes_are_hold_refs(self) -> None:
-        for name in ("gate-1", "nixos-ci-bare-004", "a.b_c-d", "x"):
+        for name in ("gate-1", "ci-host-4", "a.b_c-d", "x"):
             ref = Hold(instance_component(name), 1766000000, 1766000180).ref
             self.assertTrue(is_hold_ref(ref), ref)
             self.assertTrue(is_queue_ref(ref), ref)
