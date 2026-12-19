@@ -744,6 +744,45 @@ class SubmoduleTest(BatchTest):
                 self.assertEqual([o.reason for o in batch.left_out], ["unpublished-submodule"])
                 self.assertIn("does not fetch", batch.left_out[0].detail)
 
+    # Admission refuses a submodule url that is not https:// or file:// (a
+    # path the gate cannot write), or that carries user information, with
+    # its own reason naming the submodule. RED until batch admission
+    # implements the ruling; the reason name follows the spec text.
+    @unittest.expectedFailure
+    def test_admission_refuses_ssh_git_and_userinfo_urls(self) -> None:
+        for url in ("ssh://h.example/sub.git", "git@h.example:org/sub.git",
+                    "git://h.example/sub.git", "https://user:pw@h.example/sub.git",
+                    "https://user@h.example/sub.git"):
+            with self.subTest(url=url):
+                snap = self.pin_branch("t", self.published, url=url)
+                batch = self.build([self.candidate("t", snap)], submodule_hosts=["h.example"])
+                self.assertEqual([(o.reason, o.paths) for o in batch.left_out],
+                                 [("submodule-url-refused", ("sub",))])
+                self.assertIn("sub", batch.left_out[0].detail)
+                self.assertEqual(batch.postponed, ())
+
+    @unittest.expectedFailure
+    def test_admission_refuses_a_relative_url_on_a_non_https_superproject(self) -> None:
+        # The fixture's .gitmodules already says ../sub.git; a new pin.
+        snap = self.pin_branch("rel", self.sub_commit(push=True))
+        candidate = self.candidate("rel", snap)
+        # The superproject's remote, which ../sub.git resolves against.
+        git(self.gate, "remote", "set-url", "origin", "ssh://h.example/org/proj.git")
+        batch = self.build([candidate], submodule_hosts=["h.example"])
+        self.assertEqual([(o.reason, o.paths) for o in batch.left_out],
+                         [("submodule-url-refused", ("sub",))])
+
+    @unittest.expectedFailure
+    def test_admission_refuses_a_file_url_to_a_gate_writable_path(self) -> None:
+        writable = self.scratch.root / "gate-writable" / "sub.git"
+        writable.parent.mkdir()
+        git(self.scratch.root, "clone", "--quiet", "--bare",
+            str(self.scratch.root / "origins" / "sub.git"), str(writable))
+        snap = self.pin_branch("fw", self.published, url=writable.as_uri())
+        batch = self.build([self.candidate("fw", snap)], allow_file_urls=True)
+        self.assertEqual([(o.reason, o.paths) for o in batch.left_out],
+                         [("submodule-url-refused", ("sub",))])
+
     def test_a_host_nobody_allowed_is_refused_without_a_fetch(self) -> None:
         snap = self.pin_branch("evil", self.published, url="https://intranet.invalid/sub.git")
         batch = self.build([self.candidate("evil", snap)])
