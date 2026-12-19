@@ -60,11 +60,13 @@ import fcntl
 import hashlib
 import os
 import re
+import stat
 import tempfile
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 from landing_queue import gitcmd
 from landing_queue.checks import CandidateChecks, CheckError, OutOfTime
@@ -81,7 +83,7 @@ STEP_TIMEOUT = 120.0
 CANDIDATE_FETCH_BUDGET = 240.0
 
 #: The transports a submodule url may use.
-_TRANSPORTS = ("https", "ssh", "git")
+_TRANSPORTS = ("https",)
 
 _GITLINK = "160000"
 _OBJECT_ID = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
@@ -268,6 +270,7 @@ def build_batch(
     remote: str = "origin",
     submodule_hosts: Iterable[str] = (),
     allow_file_urls: bool = False,
+    gate_identity: tuple[int, tuple[int, ...]] | None = None,
     deadline: float | None = None,
     derived: DerivedSettings | None = None,
     checks: CandidateChecks | None = None,
@@ -323,7 +326,8 @@ def build_batch(
     if batch_max < 1:
         raise BatchError(f"batch_max must be at least 1, not {batch_max}")
     _require_commit(checkout, base, "the landing tip")
-    publication = _Publication(checkout, remote, base, cache_dir, submodule_hosts, allow_file_urls)
+    publication = _Publication(checkout, remote, base, cache_dir, submodule_hosts, allow_file_urls,
+                               gate_identity)
     # A misconfigured gate remote is reported up front when the landing tip
     # already relies on it; a candidate adding the first relative url
     # still meets the same check while it is judged.
@@ -353,7 +357,8 @@ def build_batch(
                                  derived, checks, check_deadline)
             if outcome is None:
                 outcome = _classify_contained(checkout, base, merged, candidate)
-            elif isinstance(outcome, LeftOut) and outcome.reason != "unpublished-submodule" \
+            elif isinstance(outcome, LeftOut) \
+                    and outcome.reason not in ("unpublished-submodule", "submodule-url") \
                     and tip != base:
                 outcome = _conflict_with(checkout, base, outcome, merged, derived, checks,
                                          check_deadline)
@@ -540,6 +545,9 @@ def _merge_one(
         kind, paths, detail = verdict
         if kind == "unpublished":
             return LeftOut(branch, snapshot, "unpublished-submodule", paths, detail, tip=tip,
+                           merge_base=base)
+        if kind == "submodule-url":
+            return LeftOut(branch, snapshot, "submodule-url", paths, detail, tip=tip,
                            merge_base=base)
         return Postponed(branch, snapshot, detail, kind)
     if checks:
@@ -1002,6 +1010,67 @@ def cap_lines(lines: Sequence[str], max_lines: int, max_bytes: int) -> tuple[str
 _CAP_NOTE_BYTES = 48
 
 
+def _redact(url: str) -> str:
+    """``url`` with any user information replaced by ``***``."""
+    scheme, sep, rest = url.partition("://")
+    if sep and "@" in rest.split("/", 1)[0]:
+        host_part, slash, tail = rest.partition("/")
+        return f"{scheme}://***@{host_part.rsplit('@', 1)[1]}{slash}{tail}"
+    return url
+
+
+def writable_by(info: os.stat_result, uid: int, gids: tuple[int, ...]) -> bool:
+    """Whether a file with ``info`` is writable by ``uid`` in ``gids``."""
+    if uid == 0:
+        return True
+    if info.st_uid == uid:
+        return bool(info.st_mode & stat.S_IWUSR)
+    if info.st_gid in gids:
+        return bool(info.st_mode & stat.S_IWGRP)
+    return bool(info.st_mode & stat.S_IWOTH)
+
+
+def submodule_url_problem(url: str, allow_file: bool,
+                          gate_identity: tuple[int, tuple[int, ...]]) -> str | None:
+    """Why ``url`` (already resolved) breaks the submodule-url rule, or ``None``.
+
+    ``https://`` without user information passes. ``file://`` passes only
+    when allowed and when the gate user can write neither the path nor any
+    directory above it, judged on the path with every link resolved; a
+    sticky directory the gate user can write is safe for an entry the gate
+    user does not own, since it cannot be renamed or removed there.
+    """
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower() if "://" in url else ""
+    if scheme == "https":
+        if parts.username is not None or "@" in parts.netloc:
+            return "carries user information"
+        return None
+    if scheme != "file" or not allow_file:
+        return "is not an https:// url" + (" or a file:// url" if allow_file else "")
+    if parts.netloc not in ("", "localhost"):
+        return "names a host"
+    uid, gids = gate_identity
+    path = Path(os.path.realpath(unquote(parts.path)))
+    child_owner = None
+    for current in (path, *path.parents):
+        try:
+            info = os.stat(current)
+        except FileNotFoundError:
+            # Not there (the fetch then fails and postpones): what matters
+            # is that the gate user cannot create it, judged above.
+            child_owner = None
+            continue
+        except OSError as error:
+            return f"cannot be checked: {error}"
+        if writable_by(info, uid, gids):
+            sticky = stat.S_ISDIR(info.st_mode) and info.st_mode & stat.S_ISVTX
+            if current == path or not sticky or child_owner == uid:
+                return f"is writable by the gate user at {current}"
+        child_owner = info.st_uid
+    return None
+
+
 def resolve_submodule_url(superproject_url: str, url: str) -> str:
     """A submodule url as git resolves it.
 
@@ -1087,8 +1156,12 @@ class _Publication:
         cache_dir: Path,
         extra_hosts: Iterable[str],
         allow_file: bool,
+        gate_identity: tuple[int, tuple[int, ...]] | None = None,
     ) -> None:
         self.checkout = checkout
+        # Who must not be able to write a file:// submodule's path: the gate
+        # user (uid, group ids); by default the queue's own process.
+        self.gate_identity = gate_identity or (os.geteuid(), tuple(os.getgroups()))
         self.remote = remote
         self.base = base
         self.cache_dir = cache_dir
@@ -1108,6 +1181,11 @@ class _Publication:
             # A .gitmodules the merge breaks hides every url from the
             # checks below, so it is refused whatever gitlinks it touches.
             return "unpublished", (".gitmodules",), f".gitmodules does not parse: {broken}"
+        # The submodule-url rule, on every entry the gate would init from,
+        # before any of them reaches git's configuration.
+        breaks = self._url_rule_breaks(tree)
+        if breaks:
+            return "submodule-url", tuple(p for p, _ in breaks), "; ".join(d for _, d in breaks)
         # A pin published at the old url need not exist at a new one, so a
         # gitlink whose url the merge changes is checked too.
         old_urls, _ = self._submodule_urls(f"{before}^{{tree}}")
@@ -1168,6 +1246,49 @@ class _Publication:
         if not published:
             return "unpublished", f"{path} pins {commit}, which no branch or tag of {resolved} contains"
         return None
+
+    def _url_rule_breaks(self, tree: str) -> list[tuple[str, str]]:
+        """``(path, detail)`` for each ``.gitmodules`` entry of ``tree`` that
+        breaks the submodule-url rule: its url, resolved against the
+        superproject's remote when relative, is not ``https://`` or a
+        ``file://`` path the gate user cannot write, or carries user
+        information; or its ``update`` is not ``checkout``."""
+        if gitcmd.run(self.checkout, "cat-file", "-e", f"{tree}:.gitmodules",
+                      timeout=STEP_TIMEOUT).returncode != 0:
+            return []
+        done = gitcmd.run(self.checkout, "config", "-z", "--blob", f"{tree}:.gitmodules",
+                          "--get-regexp", r"^submodule\..*\.(path|url|update)$",
+                          timeout=STEP_TIMEOUT)
+        entries: dict[str, dict[str, str]] = {}
+        for record in done.stdout.split(b"\0"):
+            key, _, value = _display(record).partition("\n")
+            name, dot, field = key[len("submodule."):].rpartition(".")
+            if dot:
+                entries.setdefault(name, {})[field] = value
+        breaks = []
+        for name, entry in sorted(entries.items()):
+            path = entry.get("path", name)
+            update = entry.get("update")
+            if update is not None and update != "checkout":
+                breaks.append((path, f"submodule {path}: update = {update!r}, not 'checkout'"))
+            url = entry.get("url")
+            if url is None:
+                continue
+            if url.startswith(("./", "../")) and not self.allow_file \
+                    and urlsplit(self._superproject()).scheme.lower() in ("file", ""):
+                # A local superproject remote with file urls off is the
+                # queue's own configuration, not the candidate's: left to
+                # the publication check, which postpones it as queue-config.
+                continue
+            try:
+                resolved = resolve_submodule_url(self._superproject(), url)
+            except (ValueError, BatchError) as error:
+                breaks.append((path, f"submodule {path}: {_redact(url)}: {error}"))
+                continue
+            problem = submodule_url_problem(resolved, self.allow_file, self.gate_identity)
+            if problem is not None:
+                breaks.append((path, f"submodule {path}: {_redact(resolved)} {problem}"))
+        return breaks
 
     def require_usable_remote_for(self, tree: str) -> None:
         """Raise :class:`BatchError` if ``tree``'s ``.gitmodules`` has a

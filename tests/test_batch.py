@@ -542,6 +542,11 @@ class SubmoduleTest(BatchTest):
 
     def build(self, candidates, batch_max: int = 4, **kwargs):
         kwargs.setdefault("allow_file_urls", True)
+        # The gate user is judged by uid and groups. The scratch repos are
+        # the test user's, so a user who owns none of them, in no group,
+        # stands for a separate gate user: it can write only what is open
+        # to everyone.
+        kwargs.setdefault("gate_identity", (65534, ()))
         return super().build(candidates, batch_max, **kwargs)
 
     def test_a_published_pin_is_merged(self) -> None:
@@ -592,7 +597,7 @@ class SubmoduleTest(BatchTest):
         git(self.seed, "switch", "--quiet", "-C", "new", self.base)
         (self.seed / ".gitmodules").write_text(
             '[submodule "sub"]\n\tpath = sub\n\turl = ../sub.git\n'
-            f'[submodule "lib/other"]\n\tpath = lib/other\n\turl = {other}\n'
+            f'[submodule "lib/other"]\n\tpath = lib/other\n\turl = {other.resolve().as_uri()}\n'
         )
         git(self.seed, "add", ".gitmodules")
         self.set_gitlink(self.seed, "lib/other", commit)
@@ -613,8 +618,7 @@ class SubmoduleTest(BatchTest):
     def test_an_option_shaped_url_is_left_out(self) -> None:
         snap = self.pin_branch("evil", self.sub_commit(push=True), url="--upload-pack=touch /tmp/x")
         batch = self.build([self.candidate("evil", snap)])
-        self.assertEqual([o.reason for o in batch.left_out], ["unpublished-submodule"])
-        self.assertIn("would refuse", batch.left_out[0].detail)
+        self.assertEqual([o.reason for o in batch.left_out], ["submodule-url"])
 
     def test_file_urls_are_refused_unless_allowed(self) -> None:
         # The landing tip names the submodule by an absolute url, so the
@@ -631,8 +635,8 @@ class SubmoduleTest(BatchTest):
         # bounced, not postponed round after round.
         self.assertEqual(batch.merged, ())
         self.assertEqual([(o.reason, o.paths) for o in batch.left_out],
-                         [("unpublished-submodule", ("sub",))])
-        self.assertIn("local url", batch.left_out[0].detail)
+                         [("submodule-url", ("sub",))])
+        self.assertIn("is not an https:// url", batch.left_out[0].detail)
 
     def test_a_local_gate_remote_with_relative_urls_is_a_queue_error(self) -> None:
         snap = self.pin_branch("ok", self.sub_commit(push=True))
@@ -692,8 +696,13 @@ class SubmoduleTest(BatchTest):
             with self.subTest(url=url):
                 snap = self.pin_branch("t", self.published, url=url)
                 batch = self.build([self.candidate("t", snap)], submodule_hosts=["forge.invalid"])
-                self.assertEqual([o.reason for o in batch.left_out], ["unpublished-submodule"])
-                self.assertIn("disagree", batch.left_out[0].detail)
+                # Refused either as ambiguous or, where the "@" reads as
+                # user information, by the submodule-url rule.
+                self.assertEqual(len(batch.left_out), 1)
+                refused = batch.left_out[0]
+                self.assertTrue("disagree" in refused.detail
+                                or refused.reason == "submodule-url", refused)
+                self.assertEqual(batch.merged, ())
 
     def test_a_host_named_in_the_landed_gitmodules_is_not_allowed(self) -> None:
         # An entry without a gitlink is never checked, so it could have
@@ -741,14 +750,13 @@ class SubmoduleTest(BatchTest):
             with self.subTest(url=url):
                 snap = self.pin_branch("t", self.published, url=url)
                 batch = self.build([self.candidate("t", snap)])
-                self.assertEqual([o.reason for o in batch.left_out], ["unpublished-submodule"])
-                self.assertIn("does not fetch", batch.left_out[0].detail)
+                self.assertEqual([o.reason for o in batch.left_out], ["submodule-url"])
+                self.assertIn("not an https:// url", batch.left_out[0].detail)
 
-    # Admission refuses a submodule url that is not https:// or file:// (a
-    # path the gate cannot write), or that carries user information, with
-    # its own reason naming the submodule. RED until batch admission
-    # implements the ruling; the reason name follows the spec text.
-    @unittest.expectedFailure
+    # t_submodule_url_is_checked_before_git_copies_it: admission refuses a
+    # submodule url that is not https:// or a file:// path the gate user
+    # cannot write, or carries user information, or an update other than
+    # checkout, as its own bounce naming the submodule.
     def test_admission_refuses_ssh_git_and_userinfo_urls(self) -> None:
         for url in ("ssh://h.example/sub.git", "git@h.example:org/sub.git",
                     "git://h.example/sub.git", "https://user:pw@h.example/sub.git",
@@ -757,31 +765,74 @@ class SubmoduleTest(BatchTest):
                 snap = self.pin_branch("t", self.published, url=url)
                 batch = self.build([self.candidate("t", snap)], submodule_hosts=["h.example"])
                 self.assertEqual([(o.reason, o.paths) for o in batch.left_out],
-                                 [("submodule-url-refused", ("sub",))])
-                self.assertIn("sub", batch.left_out[0].detail)
+                                 [("submodule-url", ("sub",))])
+                self.assertIn("submodule sub", batch.left_out[0].detail)
+                self.assertNotIn("pw", batch.left_out[0].detail)
                 self.assertEqual(batch.postponed, ())
 
-    @unittest.expectedFailure
     def test_admission_refuses_a_relative_url_on_a_non_https_superproject(self) -> None:
-        # The fixture's .gitmodules already says ../sub.git; a new pin.
-        snap = self.pin_branch("rel", self.sub_commit(push=True))
+        # The landing tip names sub by an absolute url; the candidate makes
+        # it relative.
+        self.write_gitmodules(self.seed, self.sub_origin.resolve().as_uri())
+        git(self.seed, "commit", "--quiet", "-m", "absolute")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        git(self.gate, "fetch", "--quiet", "origin")
+        self.base = git(self.seed, "rev-parse", "main")
+        snap = self.pin_branch("rel", self.published, url="../sub.git")
         candidate = self.candidate("rel", snap)
         # The superproject's remote, which ../sub.git resolves against.
         git(self.gate, "remote", "set-url", "origin", "ssh://h.example/org/proj.git")
         batch = self.build([candidate], submodule_hosts=["h.example"])
         self.assertEqual([(o.reason, o.paths) for o in batch.left_out],
-                         [("submodule-url-refused", ("sub",))])
+                         [("submodule-url", ("sub",))])
 
-    @unittest.expectedFailure
     def test_admission_refuses_a_file_url_to_a_gate_writable_path(self) -> None:
         writable = self.scratch.root / "gate-writable" / "sub.git"
         writable.parent.mkdir()
+        writable.parent.chmod(0o777)
         git(self.scratch.root, "clone", "--quiet", "--bare",
             str(self.scratch.root / "origins" / "sub.git"), str(writable))
         snap = self.pin_branch("fw", self.published, url=writable.as_uri())
         batch = self.build([self.candidate("fw", snap)], allow_file_urls=True)
         self.assertEqual([(o.reason, o.paths) for o in batch.left_out],
-                         [("submodule-url-refused", ("sub",))])
+                         [("submodule-url", ("sub",))])
+
+    def test_admission_refuses_a_file_url_through_a_link_to_a_writable_place(self) -> None:
+        # The path is judged with its links resolved: a link in a safe
+        # directory to a gate-writable one is refused.
+        # The writable directory is above the link's target, so only the
+        # resolved path's parents include it.
+        writable = self.scratch.root / "gate-writable"
+        inner = writable / "inner"
+        inner.mkdir(parents=True)
+        writable.chmod(0o777)
+        git(self.scratch.root, "clone", "--quiet", "--bare",
+            str(self.scratch.root / "origins" / "sub.git"), str(inner / "sub.git"))
+        link = self.scratch.root / "safe-link"
+        link.symlink_to(inner)
+        snap = self.pin_branch("ln", self.published, url=(link / "sub.git").as_uri())
+        batch = self.build([self.candidate("ln", snap)])
+        self.assertEqual([(o.reason, o.paths) for o in batch.left_out],
+                         [("submodule-url", ("sub",))])
+
+    def test_admission_refuses_an_update_other_than_checkout(self) -> None:
+        snap = self.pin_branch("up", self.sub_commit(push=True))
+        git(self.seed, "config", "-f", ".gitmodules", "submodule.sub.update", "!sh -c id")
+        git(self.seed, "commit", "--quiet", "-am", "update")
+        git(self.seed, "push", "--quiet", "--force", "origin", "up")
+        git(self.gate, "fetch", "--quiet", "origin", "+refs/heads/up:refs/remotes/origin/up")
+        snap = git(self.seed, "rev-parse", "HEAD")
+        batch = self.build([self.candidate("up", snap)])
+        self.assertEqual([(o.reason, o.paths) for o in batch.left_out],
+                         [("submodule-url", ("sub",))])
+
+    def test_the_same_gitmodules_over_https_is_admitted(self) -> None:
+        # Vacuity guard: an https url passes the rule (and, its host
+        # unresolvable, is postponed by the fetch, not bounced).
+        snap = self.pin_branch("ok", self.published, url="https://h.example/sub.git")
+        batch = self.build([self.candidate("ok", snap)], submodule_hosts=["h.example"])
+        self.assertEqual(batch.left_out, ())
+        self.assertEqual([p.branch for p in batch.postponed], ["ok"])
 
     def test_a_host_nobody_allowed_is_refused_without_a_fetch(self) -> None:
         snap = self.pin_branch("evil", self.published, url="https://intranet.invalid/sub.git")
@@ -791,15 +842,22 @@ class SubmoduleTest(BatchTest):
         self.assertEqual(list(self.cache.glob("*.git")) if self.cache.exists() else [], [])
 
     def test_a_host_the_plugin_allows_is_fetched(self) -> None:
-        snap = self.pin_branch("ok", self.published, url="git@forge.invalid:org/sub.git")
+        snap = self.pin_branch("ok", self.published, url="https://forge.invalid/org/sub.git")
         batch = self.build([self.candidate("ok", snap)], submodule_hosts=["FORGE.invalid"])
         # Allowed, so fetched; the host does not resolve, so: postponed.
         self.assertEqual(batch.left_out, ())
         self.assertEqual([p.branch for p in batch.postponed], ["ok"])
 
+    def test_an_allowed_host_over_ssh_is_still_refused(self) -> None:
+        # Allowing a host does not allow a transport: scp-style ssh breaks
+        # the submodule-url rule whatever the host.
+        snap = self.pin_branch("ssh", self.published, url="git@forge.invalid:org/sub.git")
+        batch = self.build([self.candidate("ssh", snap)], submodule_hosts=["FORGE.invalid"])
+        self.assertEqual([o.reason for o in batch.left_out], ["submodule-url"])
+
     def test_a_url_changed_to_a_remote_without_the_pin_is_left_out(self) -> None:
         other = self.scratch.origin("other")
-        snap = self.pin_branch("moved", self.published, url=str(other))
+        snap = self.pin_branch("moved", self.published, url=other.resolve().as_uri())
         batch = self.build([self.candidate("moved", snap)])
         self.assertEqual([(o.reason, o.paths) for o in batch.left_out],
                          [("unpublished-submodule", ("sub",))])
@@ -808,7 +866,7 @@ class SubmoduleTest(BatchTest):
         git(self.seed, "switch", "--quiet", "-C", "both", self.base)
         (self.seed / ".gitmodules").write_text(
             '[submodule "sub"]\n\tpath = sub\n\turl = ../sub.git\n'
-            f'[submodule "far"]\n\tpath = far\n\turl = {self.scratch.root / "nowhere.git"}\n'
+            f'[submodule "far"]\n\tpath = far\n\turl = {(self.scratch.root / "nowhere.git").as_uri()}\n'
         )
         git(self.seed, "add", ".gitmodules")
         self.set_gitlink(self.seed, "far", self.published)
@@ -863,7 +921,7 @@ class SubmoduleTest(BatchTest):
         self.assertEqual([m.branch for m in batch.merged], ["ok"])
 
     def test_an_unreachable_submodule_remote_postpones(self) -> None:
-        snap = self.pin_branch("gone", self.published, url=str(self.scratch.root / "nowhere.git"))
+        snap = self.pin_branch("gone", self.published, url=(self.scratch.root / "nowhere.git").as_uri())
         other = self.branch("other", {"o.txt": "o\n"})
         batch = self.build([self.candidate("gone", snap), self.candidate("other", other, 1)])
         self.assertEqual([m.branch for m in batch.merged], ["other"])
