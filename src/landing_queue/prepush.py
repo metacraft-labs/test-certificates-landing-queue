@@ -25,6 +25,14 @@ seconds, before any slow hook starts. For each pushed branch:
   checked, and the hook says so.
 * **Any other branch** is never refused.
 
+**The queue's own refs.** A push whose every update is a hold ref or a
+queue lease ref, matched by exact name
+(:func:`landing_queue.refnames.is_queue_ref`), passes at once and says
+nothing: the queue pushes those with this hook on (the landing policy's
+"no write skips a hook"), and they carry no code. A push that mixes
+anything else in is judged in full, and a near miss (a branch named like
+a hold, say) is an ordinary ref.
+
 **Which pushes.** Only a push to the project's own remote is judged: the
 remote ``LANDING_REMOTE`` names (``origin`` by default), by name or by one
 of its urls. A push to a fork or any other remote is left alone, since
@@ -60,7 +68,7 @@ from landing_queue import gitcmd, hookenv
 from landing_queue.hold import check_holds, exempt_instances, hold_message
 from landing_queue.plugin import Plugin, PluginError, load_plugin
 from landing_queue.queueconfig import QueueConfigError, config_path, parse_mode
-from landing_queue.refnames import is_branch_name
+from landing_queue.refnames import is_branch_name, is_queue_ref
 from landing_queue.registry import BranchEntry, RegistryError, entry_path, parse_entry
 from landing_queue.store import RecordStore, StoreError
 
@@ -204,6 +212,11 @@ def _read_store(store_dir: str, branch: str, repo: str, branches: Sequence[str],
     return _StoreView(mode, entries)
 
 
+def queue_refs_only(refs: Sequence[Ref]) -> bool:
+    """Whether a push updates the queue's own refs and nothing else."""
+    return bool(refs) and all(is_queue_ref(remote_ref) for _, _, remote_ref, _ in refs)
+
+
 def check_push(
     checkout: Path,
     remote: str,
@@ -215,6 +228,8 @@ def check_push(
 ) -> int:
     """Judge one push, passing each message to ``say`` as soon as it is
     known; return the exit status."""
+    if queue_refs_only(refs):
+        return 0
     project = hookenv.project_remote(str(checkout), remote, url, environ)
     if project is None:
         return 0
@@ -339,4 +354,4 @@ def main(argv: Sequence[str], stdin: IO[str] | None, environ: Mapping[str, str],
         return 0
 
 
-__all__ = ["STORE_TIMEOUT", "check_push", "main"]
+__all__ = ["STORE_TIMEOUT", "check_push", "main", "queue_refs_only"]

@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import threading
 import unittest
+from pathlib import Path
 
 from gitfixture import Scratch, git, pin_git_environment
 
@@ -138,12 +139,45 @@ class RecordStoreTest(unittest.TestCase):
         self.store.update("f", lambda old: b"v", "v")
         self.assertEqual(self.store.read("f"), b"v")
 
-    def test_a_store_push_runs_no_hook(self) -> None:
+    def _hook(self, status: int) -> Path:
+        """A real pre-push hook in the store clone that logs each push's
+        refs (standard input) and exits with ``status``."""
+        log = self.scratch.root / "hook.log"
         hook = self.checkout / ".git" / "hooks" / "pre-push"
-        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.write_text(f"#!/bin/sh\n{{ cat; echo end; }} >> '{log}'\nexit {status}\n")
         hook.chmod(0o755)
+        return log
+
+    def test_a_record_write_runs_the_store_s_pre_push_hook(self) -> None:
+        log = self._hook(0)
         self.store.update("f", lambda old: b"v", "v")
         self.assertEqual(self.store.read("f"), b"v")
+        runs = [block for block in log.read_text().split("end\n") if block]
+        self.assertEqual(len(runs), 1, runs)
+        self.assertIn(" refs/heads/main ", runs[0])
+
+    def test_a_ref_file_write_runs_the_store_s_pre_push_hook(self) -> None:
+        log = self._hook(0)
+        self.store.update_ref_file("refs/landing/r/lease", "lease.toml",
+                                   lambda old, message: b"held\n", "lease")
+        runs = [block for block in log.read_text().split("end\n") if block]
+        self.assertEqual(len(runs), 1, runs)
+        self.assertIn(" refs/landing/r/lease ", runs[0])
+
+    def test_a_refused_record_write_is_not_written_and_not_retried_unhooked(self) -> None:
+        log = self._hook(1)
+        with self.assertRaises(StoreError):
+            self.store.update("f", lambda old: b"v", "v")
+        self.assertIsNone(self.store.read("f"))
+        runs = [block for block in log.read_text().split("end\n") if block]
+        self.assertEqual(len(runs), 1, runs)
+
+    def test_a_refused_ref_file_write_is_not_written(self) -> None:
+        self._hook(1)
+        with self.assertRaises(StoreError):
+            self.store.update_ref_file("refs/landing/r/lease", "lease.toml",
+                                       lambda old, message: b"held\n", "lease")
+        self.assertIsNone(self.store.read_ref_file("refs/landing/r/lease", "lease.toml"))
 
     def test_a_bad_branch_name_is_refused(self) -> None:
         with self.assertRaises(StoreError):

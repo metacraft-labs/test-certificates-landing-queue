@@ -55,6 +55,17 @@ The queue's side (:class:`HoldKeeper`)
   checkout once, when the keeper is made between gates, and it reads the
   checkout's objects through ``objects/info/alternates`` (objects carry no
   configuration).
+* **With hooks.** Every hold push runs the repository's pre-push hooks
+  (the landing policy's "no write skips a hook"): never ``--no-verify``,
+  never a ``core.hooksPath`` that switches them off. The hooks that run
+  are a copy of the checkout's hooks directory (``core.hooksPath`` when
+  set), taken with the remote settings, before any candidate code ran,
+  and named with ``-c core.hooksPath``; so a hook a check rewrote in the
+  checkout never runs in the queue's process. The hooks recognise a push
+  of hold refs only by the exact name
+  (:func:`landing_queue.refnames.is_hold_ref`) and pass it. A refusal is
+  obeyed: that hold is not published, and the queue gates without it.
+  The keeper pushes nothing but hold refs.
 
 The hook's side (:func:`check_holds`)
 -------------------------------------
@@ -86,7 +97,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from landing_queue import gitcmd
-from landing_queue.refnames import is_commit_id
+from landing_queue.refnames import is_commit_id, is_hold_ref
 
 #: Where hold refs live on the target's remote.
 HOLD_PREFIX = "refs/landing/hold/"
@@ -287,6 +298,11 @@ def prepare_hold_repository(checkout: Path, remote: str, repository: Path) -> st
     """Make ``repository`` a fresh bare repository for hold pushes to
     ``remote``; return the remote as the keeper names it there.
 
+    Its ``hooks`` directory is a copy of the checkout's hooks directory,
+    as git resolves it (``core.hooksPath`` when set), with links followed,
+    so hold pushes run the repository's own pre-push hooks as they were
+    now (:func:`hooks_dir`).
+
     The repository holds a copy of the checkout's remote settings (the
     remote's ``remote.<name>.*``, ``url.*``, ``credential.*``, ``http.*``,
     ``protocol.*`` and ``core.sshCommand``), read once, now, and reads the
@@ -302,6 +318,8 @@ def prepare_hold_repository(checkout: Path, remote: str, repository: Path) -> st
         OSError: the same, from the file system.
     """
     common = gitcmd.git(checkout, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    source = Path(gitcmd.git(checkout, "rev-parse", "--path-format=absolute",
+                             "--git-path", "hooks"))
     listed = gitcmd.run(checkout, "config", "--local", "--includes", "--list", "-z")
     if listed.returncode != 0:
         raise gitcmd.GitError(f"cannot read the configuration of {checkout}: "
@@ -334,7 +352,20 @@ def prepare_hold_repository(checkout: Path, remote: str, repository: Path) -> st
     alternates = repository / "objects" / "info" / "alternates"
     alternates.parent.mkdir(parents=True, exist_ok=True)
     alternates.write_text(str(Path(common) / "objects") + "\n")
+    hooks = hooks_dir(repository)
+    # git init's sample hooks are replaced by the checkout's own.
+    shutil.rmtree(hooks, ignore_errors=True)
+    if source.is_dir():
+        shutil.copytree(source, hooks, symlinks=False, ignore_dangling_symlinks=True)
+    else:
+        hooks.mkdir()
     return remote if named else _absolute(remote, checkout)
+
+
+def hooks_dir(repository: Path) -> Path:
+    """Where :func:`prepare_hold_repository` puts the copy of the
+    checkout's hooks in ``repository``."""
+    return repository / "hooks"
 
 
 # --- The hook's side ---------------------------------------------------------
@@ -520,6 +551,7 @@ class HoldKeeper:
         self.checkout = checkout
         self.remote = remote
         self.repository: Path | None = repository
+        self.hooks_dir = hooks_dir(repository)
         self._remote_here = remote
         try:
             self._remote_here = prepare_hold_repository(checkout, remote, repository)
@@ -757,10 +789,14 @@ class HoldKeeper:
     def _push(
         self, what: str, refspecs: list[str], expect: dict[str, str], quiet: bool = False
     ) -> bool:
-        """Push ``refspecs`` atomically, without hooks; ``True`` on success.
+        """Push ``refspecs`` atomically, with the copied pre-push hooks;
+        ``True`` on success.
 
-        Hold refs carry no code, and the repository's pre-push hook is the
-        very hook that reads holds, so it is skipped (``--no-verify``).
+        ``core.hooksPath`` is pinned to the copy (:func:`hooks_dir`), so
+        neither the checkout as a check left it nor a global setting
+        decides which hooks run. Every destination must be a hold ref
+        (:func:`landing_queue.refnames.is_hold_ref`); anything else is
+        refused here, unpushed.
 
         ``expect`` maps each ref the push deletes to the object it must
         still point at. git reports deleting a ref the remote lacks as a
@@ -773,14 +809,20 @@ class HoldKeeper:
         """
         if self.repository is None:
             return False
+        for spec in refspecs:
+            destination = spec.rpartition(":")[2]
+            if not is_hold_ref(destination):
+                self._log(f"cannot {what}: {destination!r} is not a hold ref")
+                return False
         leases = [f"--force-with-lease={ref}:{oid}" for ref, oid in expect.items()]
         try:
             done = gitcmd.run(
                 self.repository,
+                "-c",
+                f"core.hooksPath={self.hooks_dir}",
                 "push",
                 "--quiet",
                 "--atomic",
-                "--no-verify",
                 *leases,
                 "--end-of-options",
                 self._remote_here,

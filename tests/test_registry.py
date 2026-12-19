@@ -92,6 +92,20 @@ class RegistryTest(unittest.TestCase):
         self.assertEqual(got.session, "s2")
         self.assertEqual(got.last_landed, (A, B))
 
+    def test_a_landing_records_its_commit_check(self) -> None:
+        # The landing policy's "no write skips a hook": the check of the
+        # landing commit the queue made is kept
+        # with the landing.
+        register(self.store, "proj", "b", session="s", registered_by="m", now=NOW)
+        check = ["ok", f"parent {A}", f"snapshot {C}", f"merge-tree {B}", f"tree {B}",
+                 "completed gen/index.txt"]
+        record_landing(self.store, "proj", "b", snapshot=A, merge=B, now=NOW, check=check)
+        got = entry(self.store, "proj", "b")
+        self.assertEqual(got.last_landed_check, tuple(check))
+        self.assertIn("check = [", self.store.read("landing/proj/branches/b.toml").decode())
+        record_landing(self.store, "proj", "b", snapshot=A, merge=B, now=NOW)
+        self.assertIsNone(entry(self.store, "proj", "b").last_landed_check)
+
     def test_reregistering_a_closed_branch_reopens_it(self) -> None:
         register(self.store, "proj", "b", session="s", registered_by="m", now=NOW)
         close(self.store, "proj", "b", tip=C)
@@ -157,6 +171,16 @@ class EntryFormatTest(unittest.TestCase):
             closed_tip=C, last_landed=(A, B),
         )
         self.assertEqual(parse_entry(serialize_entry(original)), original)
+
+    def test_a_check_must_be_a_list_of_strings(self) -> None:
+        base = serialize_entry(BranchEntry(
+            repo="proj", branch="b", target="agents", session="s",
+            registered_at="t", registered_by="m", state="active", last_landed=(A, B),
+        ))
+        for bad in ('check = "ok"\n', "check = [1]\n"):
+            with self.assertRaises(RegistryError, msg=bad):
+                parse_entry(base + bad)
+        self.assertEqual(parse_entry(base + 'check = ["ok"]\n').last_landed_check, ("ok",))
 
     def test_unknown_keys_survive_a_rewrite(self) -> None:
         text = serialize_entry(BranchEntry(

@@ -329,6 +329,29 @@ class QueueTest(DerivedFixture):
         self.assertEqual(sorted(x for x, _ in report.landed), ["a", "b"])
         self.assertEqual(self.show("origin/main", "index.txt"), "a_test\nb_test\nbase_test")
 
+    def test_each_landing_records_the_check_of_its_commit(self) -> None:
+        # The landing policy's "no write skips a hook": merge and
+        # regeneration commits are made without hooks, so each landing
+        # record keeps the check of the commit that landed.
+        from landing_queue.registry import entry
+        self.candidate("a", {"tests/a_test": "a\n"})
+        self.candidate("b", {"tests/b_test": "b\n"})
+        self.register("a")
+        self.register("b")
+        report = self.queue().round()
+        self.assertEqual(sorted(x for x, _ in report.landed), ["a", "b"])
+        tip = git(self.gate, "ls-remote", "origin", "refs/heads/main").split()[0]
+        checks = {name: entry(self.store, "proj", name).last_landed_check for name in "ab"}
+        for name, check in checks.items():
+            self.assertIsNotNone(check, name)
+            self.assertEqual(check[0], "ok", check)
+            merge = entry(self.store, "proj", name).last_landed[1]
+            parent = git(self.gate, "rev-parse", f"{merge}^1")
+            self.assertIn(f"parent {parent}", check)
+            self.assertIn(f"tree {git(self.gate, 'rev-parse', merge + '^{tree}')}", check)
+        top = next(name for name in "ab" if entry(self.store, "proj", name).last_landed[1] == tip)
+        self.assertIn("regenerated index.txt", checks[top])
+
     def test_a_candidate_that_breaks_the_generator_is_bounced_with_its_output(self) -> None:
         from landing_queue.bounces import read_records
         self.candidate("a", {"tests/a_test": "a\n"})

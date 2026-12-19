@@ -17,9 +17,12 @@ branch, and no two calls share a ref:
 * a write builds its commit with git's plumbing (a private index file,
   ``write-tree``, ``commit-tree``) and pushes the commit by id.
 
-Writes push without running the checkout's own hooks: the store holds data
-records, not code, and a code repository's push gate has nothing to judge
-there. (The landing policy pushes its hold refs the same way.)
+Writes push with the store checkout's own pre-push hooks (the landing
+policy's "no write skips a hook"): nothing here passes ``--no-verify`` or
+sets ``core.hooksPath``. The hooks recognise the queue's lease ref by its
+exact name (:func:`landing_queue.refnames.is_lease_ref`) and pass it. A
+refusal is obeyed: the write fails with :class:`StoreError`, as any push
+that cannot land does, and is never retried without hooks.
 
 Paths are relative to the store's root and use ``/``. One limit follows
 from storing one file per name: a file ``a.toml`` and a directory
@@ -229,7 +232,7 @@ class RecordStore:
             else:
                 spec = f"{self._single_file_commit(filename, new, message)}:{ref}"
             pushed = gitcmd.run(
-                self.checkout, "-c", "core.hooksPath=/dev/null", "push", "--porcelain",
+                self.checkout, "push", "--porcelain",
                 f"--force-with-lease={ref}:{old_commit or ''}", self.remote, spec,
                 timeout=self.timeout,
             )
@@ -336,7 +339,7 @@ class RecordStore:
                 parent = snap.tip
                 commit = self._commit(parent, path, new, message)
             pushed = gitcmd.run(
-                self.checkout, "-c", "core.hooksPath=/dev/null", "push", "--porcelain",
+                self.checkout, "push", "--porcelain",
                 self.remote, f"{commit}:refs/heads/{self.branch}", timeout=self.timeout,
             )
             if pushed.returncode == 0:

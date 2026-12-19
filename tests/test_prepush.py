@@ -437,6 +437,66 @@ def default_branch_without_plugin(fixture: HookFixture) -> None:
     git(fixture.work, "remote", "set-head", "origin", "stable")
 
 
+class QueueRefsTest(HookFixture):
+    """A push of the queue's own refs only (holds, the lease) passes,
+    recognised by exact name, and says nothing; a push that mixes anything
+    else in, or a near miss, is judged in full (the landing policy's "no
+    write skips a hook")."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.base = git(self.work, "rev-parse", "origin/main")
+
+    def test_a_hold_only_push_passes_silently(self) -> None:
+        for spec in (f"{self.base}:refs/landing/hold/gate-1/100-280",
+                     ":refs/landing/hold/gate-1/100-280"):
+            done = self.push(spec)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertNotIn("landing-queue:", done.stderr)
+
+    def test_a_lease_only_push_passes_silently(self) -> None:
+        done = self.push(f"{self.base}:refs/landing/proj/lease")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn("landing-queue:", done.stderr)
+
+    def _registered_and_rewritten(self, branch: str) -> str:
+        self.register(branch)
+        git(self.work, "switch", "--quiet", "-c", branch)
+        first = self.commit("f.txt")
+        done = self.push(f"HEAD:refs/heads/{branch}")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        git(self.work, "commit", "--quiet", "--amend", "-m", "rewritten")
+        return first
+
+    def test_a_hold_pushed_with_a_branch_is_judged_in_full(self) -> None:
+        first = self._registered_and_rewritten("feat")
+        done = self.push(f"{self.base}:refs/landing/hold/gate-1/100-280", "+feat")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("refused: feat is registered", done.stderr)
+        self.assertEqual(self.remote_tip("feat"), first)
+
+    def test_a_branch_named_like_a_hold_is_judged_as_a_branch(self) -> None:
+        branch = "landing/hold/a/1-2"
+        first = self._registered_and_rewritten(branch)
+        done = self.push(f"+HEAD:refs/heads/{branch}")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn(f"refused: {branch} is registered", done.stderr)
+        self.assertEqual(self.remote_tip(branch), first)
+
+    def test_the_client_recognises_only_exact_queue_refs(self) -> None:
+        from landing_queue.prepush import queue_refs_only
+        zero, oid = "0" * 40, "1" * 40
+        self.assertTrue(queue_refs_only([("x", oid, "refs/landing/hold/g/1-2", zero)]))
+        self.assertTrue(queue_refs_only([("(delete)", zero, "refs/landing/hold/g/1-2", oid),
+                                         ("x", oid, "refs/landing/proj/lease", zero)]))
+        for near in ("refs/landing/hold/x", "refs/landing/holdx/a/1-2",
+                     "refs/landing/hold/a/1-2/extra", "refs/heads/landing/hold/a/1-2"):
+            self.assertFalse(queue_refs_only([("x", oid, near, zero)]), near)
+        self.assertFalse(queue_refs_only([("x", oid, "refs/landing/hold/g/1-2", zero),
+                                          ("x", oid, "refs/heads/main", zero)]))
+        self.assertFalse(queue_refs_only([]))
+
+
 class DefaultBranchWithoutPluginTest(HookFixture):
     """A remote whose default branch is not the landing branch and has no
     plug-in (a product repository defaults to stable and lands on dev):

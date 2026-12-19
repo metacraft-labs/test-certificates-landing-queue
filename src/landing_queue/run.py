@@ -989,6 +989,7 @@ class Queue:
             landing_tip, list(ineligible), result, plugin.notify if plugin else None,
             plugin.diagnostics if plugin else (), now_dt, gate_host=self.host,
             extra_records=extra, failed=failed, fast=fast,
+            derived=plugin.derived if plugin else None,
         )
         by_branch = {item.branch: item for item in entries}
         landed = [(b, s) for b, s in result.landed if (b, s) not in failed]

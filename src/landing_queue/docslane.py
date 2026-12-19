@@ -77,7 +77,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from landing_queue import certnotes, gitcmd, keystore, signatures
-from landing_queue.batch import _merge_tree, merge_commit
+from landing_queue.batch import BatchError, _merge_tree, merge_commit
 from landing_queue.certificates import scoped_tree
 from landing_queue.checks import CandidateChecks
 from landing_queue.collect import Candidate
@@ -175,7 +175,7 @@ def try_docs_lane(
         try:
             merge = merge_commit(checkout, base, candidate.snapshot, tree, candidate.branch,
                                  landing_branch, sessions.get(candidate.branch))
-        except gitcmd.GitError as error:
+        except (gitcmd.GitError, BatchError) as error:
             result.alerts.append(f"the docs lane cannot merge {candidate.branch}: {error}")
             return result
         records = tuple(record for record, _ in signed)

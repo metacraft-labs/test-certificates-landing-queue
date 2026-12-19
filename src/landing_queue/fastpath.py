@@ -86,7 +86,7 @@ from datetime import datetime
 from pathlib import Path
 
 from landing_queue import certnotes, gitcmd, keystore, signatures
-from landing_queue.batch import merge_commit
+from landing_queue.batch import BatchError, merge_commit
 from landing_queue.checks import CandidateChecks, CheckError
 from landing_queue.collect import Candidate
 from landing_queue.gate import (
@@ -310,7 +310,7 @@ def try_fast_path(
         try:
             merge = merge_commit(checkout, base, candidate.snapshot, tree, candidate.branch,
                                  landing_branch, sessions.get(candidate.branch))
-        except gitcmd.GitError as error:
+        except (gitcmd.GitError, BatchError) as error:
             result.alerts.append(f"the fast path cannot merge {candidate.branch}: {error}")
             return result
         key_class = "session" if any(active[k].key_class == "session" for k in keys) \

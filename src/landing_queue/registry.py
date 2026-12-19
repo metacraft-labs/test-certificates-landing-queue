@@ -41,6 +41,7 @@ version does not know are kept as they are.
 from __future__ import annotations
 
 import tomllib
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
@@ -84,6 +85,7 @@ class BranchEntry:
     last_landed_at: Any = None
     last_landed_path: str | None = None
     last_landed_key_class: str | None = None
+    last_landed_check: tuple[str, ...] | None = None
     schema: str = SCHEMA
     extra: tuple[tuple[str, Any], ...] = field(default=(), compare=False)
 
@@ -213,10 +215,13 @@ LANDING_PATHS = ("fast", "docs")
 def record_landing(
     store: RecordStore, repo: str, branch: str, snapshot: str, merge: str, now: datetime,
     path: str | None = None, key_class: str | None = None,
+    check: Sequence[str] | None = None,
 ) -> None:
     """The queue's write: the snapshot it landed, the merge that landed it,
-    and when; and for a fast-path or docs-lane landing, its path and key
-    class."""
+    and when; for a fast-path or docs-lane landing, its path and key
+    class; and ``check``, the check of the landing commit the queue made
+    (the landing policy's "no write skips a hook";
+    :meth:`landing_queue.batch.CommitCheck.lines`)."""
     for value in (snapshot, merge):
         if not is_commit_id(value):
             raise RegistryError(f"{value!r} is not a full commit id")
@@ -228,6 +233,7 @@ def record_landing(
             _existing(old, repo, branch), last_landed=(snapshot, merge),
             last_landed_at=utc_timestamp(now), last_landed_path=path,
             last_landed_key_class=key_class,
+            last_landed_check=None if check is None else tuple(check),
         ),
         f"landing: {repo} {branch} landed {snapshot[:12]}" + (f" ({path})" if path else ""),
     )
@@ -289,23 +295,30 @@ def parse_entry(text: str) -> BranchEntry:
         } or None
     else:
         landed = data.pop("last_landed", None)
-    last_landed, last_landed_at, landed_path, landed_key_class = _parse_landed(landed)
+    last_landed, last_landed_at, landed_path, landed_key_class, landed_check = \
+        _parse_landed(landed)
     extra = list(data.items())
     return BranchEntry(
         **values, closed_tip=closed_tip, key_id=key_id, public_key=public_key,
         last_landed=last_landed, last_landed_at=last_landed_at,
         last_landed_path=landed_path, last_landed_key_class=landed_key_class,
-        schema=schema, extra=tuple(extra),
+        last_landed_check=landed_check, schema=schema, extra=tuple(extra),
     )
 
 
-def _parse_landed(landed: Any) -> tuple[tuple[str, str] | None, Any, str | None, str | None]:
+def _parse_landed(
+    landed: Any,
+) -> tuple[tuple[str, str] | None, Any, str | None, str | None, tuple[str, ...] | None]:
     if landed is None:
-        return None, None, None, None
+        return None, None, None, None, None
     if not isinstance(landed, dict) or \
-            not set(landed) <= {"snapshot", "merge", "at", "path", "key_class"}:
-        raise RegistryError("last_landed may hold only a snapshot, a merge, a time, a path "
-                            "and a key class")
+            not set(landed) <= {"snapshot", "merge", "at", "path", "key_class", "check"}:
+        raise RegistryError("last_landed may hold only a snapshot, a merge, a time, a path, "
+                            "a key class and a check")
+    check = landed.get("check")
+    if check is not None and not (isinstance(check, list)
+                                  and all(isinstance(line, str) for line in check)):
+        raise RegistryError("last_landed.check must be a list of strings")
     path, key_class = landed.get("path"), landed.get("key_class")
     if path is not None and path not in LANDING_PATHS:
         raise RegistryError(f"last_landed.path {path!r} is not a landing path")
@@ -316,7 +329,7 @@ def _parse_landed(landed: Any) -> tuple[tuple[str, str] | None, Any, str | None,
         raise RegistryError("last_landed must hold a snapshot and a merge commit id")
     # A string here, or a TOML date-time in agent-harbor's files: kept as
     # read, so a rewrite does not change its type.
-    return (snapshot, merge), at, path, key_class
+    return (snapshot, merge), at, path, key_class, None if check is None else tuple(check)
 
 
 def serialize_entry(item: BranchEntry) -> str:
@@ -336,7 +349,9 @@ def serialize_entry(item: BranchEntry) -> str:
         if item.schema == SCHEMA:
             # agent-harbor's flat format has no place for these.
             for key, value in (("path", item.last_landed_path),
-                               ("key_class", item.last_landed_key_class)):
+                               ("key_class", item.last_landed_key_class),
+                               ("check", None if item.last_landed_check is None
+                                else list(item.last_landed_check))):
                 if value is not None:
                     landed.append((key, value))
     if item.schema == AGENT_HARBOR_SCHEMA:

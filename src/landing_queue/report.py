@@ -36,11 +36,13 @@ from datetime import datetime
 from pathlib import Path
 
 from landing_queue import gitcmd
+from landing_queue.batch import CommitCheckError, check_merge_commit
 from landing_queue.bounces import (
     BounceError, BounceRecord, from_gate, from_ineligible, from_left_out, record_path,
     write_record,
 )
 from landing_queue.collect import Ineligible
+from landing_queue.derived import DerivedSettings
 from landing_queue.landing import LandingResult
 from landing_queue.notices import NotifySettings, send
 from landing_queue.registry import RegistryError, record_landing
@@ -95,6 +97,25 @@ def merge_base(checkout: Path, one: str | None, other: str) -> str | None:
     return base if done.returncode == 0 and base else None
 
 
+def _landing_check(checkout: Path, merge: str, derived: DerivedSettings | None,
+                   tip: bool) -> list[str]:
+    """The check of a landing commit the queue made (the landing policy's
+    "no write skips a hook"),
+    for its landing record: :meth:`batch.CommitCheck.lines`, or one line
+    saying why it is not one or failed. The queue checked the commit
+    before it pushed it; this records the same check against what landed.
+    """
+    try:
+        parents = gitcmd.git(checkout, "rev-parse", f"{merge}^@").split()
+        if len(parents) != 2:
+            return ["not a merge the queue made"]
+        return ["ok"] + check_merge_commit(checkout, merge, derived, tip=tip).lines()
+    except CommitCheckError as error:
+        return [f"FAILED: {error}"]
+    except gitcmd.GitError as error:
+        return [f"not checked: {error}"]
+
+
 def report_round(
     store: RecordStore,
     repo: str,
@@ -112,6 +133,7 @@ def report_round(
     extra_records: Sequence[BounceRecord] = (),
     failed: set[tuple[str, str]] | None = None,
     fast: Mapping[tuple[str, str], tuple[str, str]] | None = None,
+    derived: DerivedSettings | None = None,
 ) -> list[str]:
     """Record the round's landings and bounces, and send their notices.
 
@@ -135,6 +157,9 @@ def report_round(
             lane, each ``(branch, snapshot)`` with its path (``fast`` or
             ``docs``) and the key class it rested on; their records and
             notices say so.
+        derived: The plug-in's derived paths, for the check of each
+            landing commit that its record keeps (the landing policy's
+            "no write skips a hook").
         notice_budget: Seconds all the notices together may take. Each
             may take the plug-in's timeout twice (the session, then its
             manager), so a notifier that hangs would otherwise hold the
@@ -174,9 +199,13 @@ def report_round(
                 failed.add((branch, snapshot))
             continue
         path, key_class = (fast or {}).get((branch, snapshot), (None, None))
+        check = _landing_check(checkout, merge, derived, merge == result.landed_tip)
+        if check[0].startswith("FAILED"):
+            alerts.append(f"the landing commit {merge[:12]} of {branch} at {snapshot[:12]} "
+                          f"fails its check: {check[0]}")
         try:
             record_landing(store, repo, branch, snapshot, merge, now,
-                           path=path, key_class=key_class)
+                           path=path, key_class=key_class, check=check)
         except (RegistryError, StoreError, ValueError) as error:
             alerts.append(f"cannot record the landing of {branch} at {snapshot[:12]}: {error}")
             if failed is not None:

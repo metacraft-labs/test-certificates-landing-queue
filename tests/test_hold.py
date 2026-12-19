@@ -264,15 +264,8 @@ class KeeperTest(RemoteTest):
         self.assertIsNone(keeper.take("0" * 40, now=1000))
         self.assertEqual(self.remote_holds(), [])
 
-    def test_hold_pushes_run_no_hooks(self) -> None:
-        hook = self.gate / ".git" / "hooks" / "pre-push"
-        hook.write_text("#!/bin/sh\nexit 1\n")
-        hook.chmod(0o755)
-        keeper = self.keeper()
-        self.assertIsNotNone(keeper.take(self.base, now=1000))
-        self.assertIsNotNone(keeper.renew(now=1060))
-        keeper.release(now=1100)
-        self.assertEqual(self.remote_holds(), [])
+    def test_the_exemption_environment_is_unchanged(self) -> None:
+        self.assertEqual(self.keeper().exemption_env()[INSTANCE_VARIABLES[0]], "gate-1")
 
     def test_exemption_environment(self) -> None:
         keeper = self.keeper("gate@bare:004")
@@ -401,6 +394,131 @@ class OwnRepositoryTest(RemoteTest):
         self.assertEqual(keeper.release_leftovers(), 0)
         self.assertTrue(any("cannot prepare the hold repository" in line for line in self.log))
         self.assertEqual(self.remote_holds(), [])
+
+
+def _logging_hook(directory, log, status: int = 0, name: str = "pre-push") -> None:
+    """A real pre-push hook that appends its arguments and standard input
+    to ``log``, then exits with ``status``."""
+    directory.mkdir(parents=True, exist_ok=True)
+    hook = directory / name
+    hook.write_text(
+        "#!/bin/sh\n"
+        f"{{ echo \"argv $*\"; cat; echo end; }} >> '{log}'\n"
+        f"exit {status}\n"
+    )
+    hook.chmod(0o755)
+
+
+class HookedPushTest(RemoteTest):
+    """Hold pushes run the repository's pre-push hooks (the landing
+    policy's "no write skips a hook"): from a
+    copy of the gate checkout's hooks taken when the keeper is made, never
+    with ``--no-verify`` and never with the hooks switched off."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.hook_log = self.scratch.root / "hook.log"
+
+    def hook_runs(self) -> list[str]:
+        if not self.hook_log.exists():
+            return []
+        return [block for block in self.hook_log.read_text().split("end\n") if block]
+
+    def test_take_renew_and_release_each_run_the_hook_once(self) -> None:
+        _logging_hook(self.gate / ".git" / "hooks", self.hook_log)
+        keeper = self.keeper()
+        hold = keeper.take(self.base, now=1000)
+        self.assertIsNotNone(hold, self.log)
+        renewed = keeper.renew(now=1060)
+        self.assertIsNotNone(renewed, self.log)
+        keeper.release(now=1100)
+        runs = self.hook_runs()
+        self.assertEqual(len(runs), 3, runs)
+        self.assertIn(hold.ref, runs[0])
+        self.assertIn(renewed.ref, runs[1])
+        self.assertIn(hold.ref, runs[1])  # the renewal deletes the old ref atomically
+        self.assertIn(renewed.ref, runs[2])
+        for run in runs:
+            self.assertTrue(run.startswith("argv origin ") or run.startswith("argv "), run)
+            for line in run.splitlines()[1:]:
+                self.assertRegex(line.split()[2], r"^refs/landing/hold/gate-1/[0-9]+-[0-9]+$")
+        self.assertEqual(self.remote_holds(), [])
+
+    def test_a_refused_take_publishes_nothing_and_is_not_retried_without_hooks(self) -> None:
+        _logging_hook(self.gate / ".git" / "hooks", self.hook_log, status=1)
+        keeper = self.keeper()
+        self.assertIsNone(keeper.take(self.base, now=1000))
+        self.assertFalse(keeper.active)
+        self.assertEqual(self.remote_holds(), [])
+        self.assertEqual(len(self.hook_runs()), 1)
+        self.assertTrue(any("cannot take" in line for line in self.log), self.log)
+
+    def test_a_refused_renewal_leaves_the_old_hold_to_lapse(self) -> None:
+        hooks = self.gate / ".git" / "hooks"
+        _logging_hook(hooks, self.hook_log)
+        keeper = self.keeper()
+        hold = keeper.take(self.base, now=1000)
+        self.assertIsNotNone(hold)
+        # The copy is what runs, so the refusal is set up in the copy.
+        _logging_hook(keeper.hooks_dir, self.hook_log, status=1)
+        # The renewal is refused: nothing new is published, and the keeper
+        # keeps the old hold, which lapses at its expires.
+        self.assertEqual(keeper.renew(now=1060), hold)
+        self.assertEqual(self.remote_holds(), [hold])
+        self.assertGreaterEqual(len(self.hook_runs()), 2)
+
+    def test_a_hook_rewritten_in_the_checkout_after_the_keeper_was_made_never_runs(self) -> None:
+        _logging_hook(self.gate / ".git" / "hooks", self.hook_log)
+        keeper = self.keeper()
+        ran = self.scratch.root / "ran"
+        rewritten = self.gate / ".git" / "hooks" / "pre-push"
+        rewritten.write_text(f"#!/bin/sh\ntouch '{ran}'\nexit 0\n")
+        self.assertIsNotNone(keeper.take(self.base, now=1000), self.log)
+        keeper.release(now=1100)
+        self.assertFalse(ran.exists(), "a hook written into the checkout during a gate ran")
+        self.assertEqual(len(self.hook_runs()), 2)
+
+    def test_the_checkout_s_core_hooks_path_is_the_one_copied(self) -> None:
+        managed = self.scratch.root / "managed-hooks"
+        _logging_hook(managed, self.hook_log)
+        git(self.gate, "config", "core.hooksPath", str(managed))
+        keeper = self.keeper()
+        self.assertIsNotNone(keeper.take(self.base, now=1000), self.log)
+        self.assertEqual(len(self.hook_runs()), 1)
+        self.assertNotEqual(keeper.hooks_dir, managed)
+
+    def test_hooks_a_hook_calls_beside_itself_are_copied_too(self) -> None:
+        hooks = self.gate / ".git" / "hooks"
+        _logging_hook(hooks, self.hook_log, name="pre-push.chained")
+        hook = hooks / "pre-push"
+        hook.write_text('#!/bin/sh\nexec "$(dirname "$0")/pre-push.chained" "$@"\n')
+        hook.chmod(0o755)
+        keeper = self.keeper()
+        self.assertIsNotNone(keeper.take(self.base, now=1000), self.log)
+        self.assertEqual(len(self.hook_runs()), 1)
+
+    def test_a_global_hooks_path_does_not_replace_the_copy(self) -> None:
+        _logging_hook(self.gate / ".git" / "hooks", self.hook_log)
+        elsewhere = self.scratch.root / "global-hooks"
+        _logging_hook(elsewhere, self.scratch.root / "global.log", status=1)
+        keeper = self.keeper()
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_COUNT": "1",
+                                          "GIT_CONFIG_KEY_0": "core.hooksPath",
+                                          "GIT_CONFIG_VALUE_0": str(elsewhere)}):
+            self.assertIsNotNone(keeper.take(self.base, now=1000), self.log)
+        self.assertEqual(len(self.hook_runs()), 1)
+
+    def test_a_checkout_with_no_hooks_pushes_with_none(self) -> None:
+        keeper = self.keeper()
+        self.assertIsNotNone(keeper.take(self.base, now=1000), self.log)
+        self.assertTrue(keeper.hooks_dir.is_dir())
+
+    def test_the_keeper_pushes_nothing_but_hold_refs(self) -> None:
+        keeper = self.keeper()
+        self.assertFalse(keeper._push("push a branch", [f"{self.base}:refs/heads/main"], {}))
+        self.assertFalse(keeper._push("push a near miss",
+                                      [f"{self.base}:refs/landing/hold/gate-1/1-2/x"], {}))
+        self.assertTrue(any("not a hold ref" in line for line in self.log), self.log)
 
 
 class CheckTest(RemoteTest):

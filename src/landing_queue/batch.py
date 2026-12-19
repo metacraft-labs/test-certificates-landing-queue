@@ -101,6 +101,47 @@ class BatchError(Exception):
     """The batch cannot be built: a queue error, never a candidate's fault."""
 
 
+class CommitCheckError(BatchError):
+    """A commit the queue made fails its check (:func:`check_merge_commit`):
+    a defect in the queue. The commit is never pushed, and no one is
+    bounced for it."""
+
+
+@dataclass(frozen=True)
+class CommitCheck:
+    """The check of one merge or completion commit the queue made (the
+    landing policy's "no write skips a hook"): no hook can run where it is
+    made, so its tree is checked against ``git merge-tree`` of its parents, which are the
+    previous merge and the snapshot its owner pushed with hooks.
+
+    Attributes:
+        commit: ``M``, the commit checked.
+        parent: ``P``, its first parent.
+        snapshot: ``S``, its second parent.
+        merge_tree: The tree ``git merge-tree --write-tree P S`` gives.
+        tree: ``M``'s tree.
+        completed: Conflicted derived paths ``M`` holds ``P``'s content
+            for (a completion commit).
+        regenerated: Derived paths ``M`` holds new content for, which only
+            the batch tip may have (the regeneration amended in).
+    """
+
+    commit: str
+    parent: str
+    snapshot: str
+    merge_tree: str
+    tree: str
+    completed: tuple[str, ...] = ()
+    regenerated: tuple[str, ...] = ()
+
+    def lines(self) -> list[str]:
+        """The check as the landing record keeps it, one fact per string."""
+        return ([f"parent {self.parent}", f"snapshot {self.snapshot}",
+                 f"merge-tree {self.merge_tree}", f"tree {self.tree}"]
+                + [f"completed {path}" for path in self.completed]
+                + [f"regenerated {path}" for path in self.regenerated])
+
+
 @dataclass(frozen=True)
 class Merged:
     """A candidate merged into the batch, and the merge commit it got."""
@@ -507,16 +548,22 @@ def _merge_one(
             return refused
     return Merged(branch, snapshot,
                   merge_commit(checkout, tip, snapshot, tree, branch, landing_branch,
-                               sessions.get(branch)))
+                               sessions.get(branch), derived))
 
 
 def merge_commit(checkout: Path, tip: str, snapshot: str, tree: str, branch: str,
-                 landing_branch: str, session: str | None) -> str:
+                 landing_branch: str, session: str | None,
+                 derived: DerivedSettings | None = None) -> str:
     """Make the merge commit of ``snapshot`` onto ``tip`` with ``tree``, in
-    the object store; its id.
+    the object store, and check it (:func:`check_merge_commit`); its id.
+
+    ``commit-tree`` runs no hook, and there is no work tree for one to
+    check; nothing is skipped (no ``--no-verify``). So every merge commit
+    is checked as soon as it is made, before anything can push it.
 
     Raises:
         gitcmd.GitError: git failed.
+        CommitCheckError: the commit fails its check.
     """
     message = (
         f"Merge branch '{branch}' into {landing_branch}\n\n"
@@ -531,7 +578,92 @@ def merge_commit(checkout: Path, tip: str, snapshot: str, tree: str, branch: str
     merge = gitcmd.text(done.stdout)
     if done.returncode != 0 or not _OBJECT_ID.fullmatch(merge):
         raise gitcmd.GitError(f"git commit-tree failed: {gitcmd.text(done.stderr)}")
+    check_merge_commit(checkout, merge, derived)
     return merge
+
+
+def check_merge_commit(checkout: Path, merge: str, derived: DerivedSettings | None,
+                       tip: bool = False) -> CommitCheck:
+    """Check a merge or completion commit the queue made (the landing
+    policy's "no write skips a hook").
+
+    ``M`` must have two parents, ``P`` and ``S``, and its tree must be
+    ``git merge-tree --write-tree P S``'s, except in paths that merge
+    conflicted, that the plug-in declares derived, and that hold ``P``'s
+    content (or are absent, as in ``P``): a completion commit. With
+    ``tip``, ``M`` is the batch tip, and a derived path may also hold new
+    content: the regeneration amended into it (the gate checks that
+    commit against the tip it amended, :func:`check_regeneration`).
+
+    Raises:
+        CommitCheckError: the commit fails the check.
+        gitcmd.GitError: git failed.
+    """
+    parents = gitcmd.git(checkout, "rev-parse", f"{merge}^@").split()
+    if len(parents) != 2:
+        raise CommitCheckError(f"{merge[:12]} has {len(parents)} parents, not a merge's two")
+    parent, snapshot = parents
+    merged = _merge_tree(checkout, parent, snapshot)
+    tree = gitcmd.git(checkout, "rev-parse", f"{merge}^{{tree}}")
+    completed: list[str] = []
+    regenerated: list[str] = []
+    for path in _tree_changes(checkout, merged.tree, tree):
+        if derived is None or not derived.covers(path):
+            raise CommitCheckError(
+                f"{merge[:12]}'s tree differs from git merge-tree {parent[:12]} "
+                f"{snapshot[:12]} in {path}, which is not a derived path")
+        if path in merged.names and _blob_at(checkout, merge, path) == _blob_at(
+                checkout, parent, path):
+            completed.append(path)
+        elif tip:
+            regenerated.append(path)
+        else:
+            raise CommitCheckError(
+                f"{merge[:12]} holds {path} other than as git merge-tree {parent[:12]} "
+                f"{snapshot[:12]} merged it or as {parent[:12]} has it")
+    return CommitCheck(merge, parent, snapshot, merged.tree, tree, tuple(completed),
+                       tuple(regenerated))
+
+
+def check_regeneration(checkout: Path, tip: str, amended: str,
+                       derived: DerivedSettings) -> tuple[str, ...]:
+    """Check the commit that amends regenerated derived paths into the
+    batch tip (the landing policy's "no write skips a hook"); return the paths it changed.
+
+    ``amended`` must have ``tip``'s parents and message, and its tree may
+    differ from ``tip``'s only in derived paths.
+
+    Raises:
+        CommitCheckError: it does not.
+        gitcmd.GitError: git failed.
+    """
+    if gitcmd.git(checkout, "rev-parse", f"{amended}^@").split() != \
+            gitcmd.git(checkout, "rev-parse", f"{tip}^@").split():
+        raise CommitCheckError(f"the regeneration {amended[:12]} does not keep {tip[:12]}'s "
+                               "parents")
+    message = gitcmd.run(checkout, "cat-file", "commit", amended, timeout=STEP_TIMEOUT)
+    original = gitcmd.run(checkout, "cat-file", "commit", tip, timeout=STEP_TIMEOUT)
+    if message.returncode or original.returncode or \
+            message.stdout.partition(b"\n\n")[2] != original.stdout.partition(b"\n\n")[2]:
+        raise CommitCheckError(f"the regeneration {amended[:12]} does not keep {tip[:12]}'s "
+                               "message")
+    changed = _tree_changes(checkout, f"{tip}^{{tree}}", f"{amended}^{{tree}}")
+    stray = [path for path in changed if not derived.covers(path)]
+    if stray:
+        raise CommitCheckError(f"the regeneration {amended[:12]} changed paths that are not "
+                               f"derived: {', '.join(stray[:10])}")
+    return tuple(changed)
+
+
+def _tree_changes(checkout: Path, one: str, other: str) -> list[str]:
+    """The paths whose entries differ between two trees, renames not
+    followed (a rename is a deletion and an addition)."""
+    done = gitcmd.run(checkout, "diff-tree", "-r", "-z", "--no-renames", "--name-only",
+                      "--end-of-options", one, other, timeout=STEP_TIMEOUT)
+    if done.returncode != 0:
+        raise gitcmd.GitError(f"cannot compare {one[:12]} with {other[:12]}: "
+                              f"{gitcmd.text(done.stderr)}")
+    return [os.fsdecode(name) for name in done.stdout.split(b"\0") if name]
 
 
 def _require_commit(checkout: Path, commit: str, what: str) -> None:

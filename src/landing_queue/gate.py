@@ -962,6 +962,18 @@ def _regenerate(
         amended = gitcmd.text(done.stdout)
         if done.returncode != 0 or not is_commit_id(amended):
             raise gitcmd.GitError(f"git commit-tree failed: {gitcmd.text(done.stderr)}")
+        # commit-tree runs no hook (the landing policy: this commit stays
+        # plumbing), so the commit itself is checked before anything else
+        # uses it: the tip's parents and message, and a tree that differs
+        # from the tip's only in derived paths. A failure is the queue's
+        # own defect: nothing is pushed and no one is bounced.
+        from landing_queue.batch import CommitCheckError, check_regeneration
+        try:
+            check_regeneration(checkout, tip, amended, derived)
+        except CommitCheckError as error:
+            _reset(checkout, tip)
+            return GateOutcome(QUEUE_ERROR, "regenerate",
+                               f"the regeneration commit fails its check: {error}")
         _reset(checkout, amended)
         problem = _not_at(checkout, amended, timeout) or _dirt(checkout, timeout)
         if problem:
