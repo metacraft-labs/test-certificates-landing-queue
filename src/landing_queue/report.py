@@ -199,7 +199,11 @@ def report_round(
                 failed.add((branch, snapshot))
             continue
         path, key_class = (fast or {}).get((branch, snapshot), (None, None))
-        check = _landing_check(checkout, merge, derived, merge == result.landed_tip)
+        # Regenerated derived paths are allowed on any landing commit here:
+        # a round that lands groups in order has several regenerated tips,
+        # and only the last is result.landed_tip. The strict checks ran
+        # before the push (merge_commit, and check_regeneration in the gate).
+        check = _landing_check(checkout, merge, derived, True)
         if check[0].startswith("FAILED"):
             alerts.append(f"the landing commit {merge[:12]} of {branch} at {snapshot[:12]} "
                           f"fails its check: {check[0]}")

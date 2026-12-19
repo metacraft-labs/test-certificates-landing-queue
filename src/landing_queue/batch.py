@@ -578,7 +578,9 @@ def merge_commit(checkout: Path, tip: str, snapshot: str, tree: str, branch: str
     merge = gitcmd.text(done.stdout)
     if done.returncode != 0 or not _OBJECT_ID.fullmatch(merge):
         raise gitcmd.GitError(f"git commit-tree failed: {gitcmd.text(done.stderr)}")
-    check_merge_commit(checkout, merge, derived)
+    check = check_merge_commit(checkout, merge, derived)
+    if (check.parent, check.snapshot) != (tip, snapshot):
+        raise CommitCheckError(f"{merge[:12]}'s parents are not {tip[:12]} and {snapshot[:12]}")
     return merge
 
 
@@ -612,7 +614,7 @@ def check_merge_commit(checkout: Path, merge: str, derived: DerivedSettings | No
             raise CommitCheckError(
                 f"{merge[:12]}'s tree differs from git merge-tree {parent[:12]} "
                 f"{snapshot[:12]} in {path}, which is not a derived path")
-        if path in merged.names and _blob_at(checkout, merge, path) == _blob_at(
+        if path in merged.names and _entry_at(checkout, merge, path) == _entry_at(
                 checkout, parent, path):
             completed.append(path)
         elif tip:
@@ -841,6 +843,20 @@ def _blob_at(checkout: Path, commit: str, path: str) -> str | None:
         info, _, name = record.partition(b"\t")
         if record and os.fsdecode(name) == path:
             return info.split()[2].decode("ascii")
+    return None
+
+
+def _entry_at(checkout: Path, commit: str, path: str) -> tuple[str, str] | None:
+    """The mode and object at ``path`` in ``commit``'s tree, or ``None``."""
+    done = gitcmd.run(checkout, "ls-tree", "-z", "--full-tree", commit, "--", path,
+                      timeout=STEP_TIMEOUT)
+    if done.returncode != 0:
+        raise gitcmd.GitError(f"cannot read {path} at {commit[:12]}")
+    for record in done.stdout.split(b"\0"):
+        info, _, name = record.partition(b"\t")
+        if record and os.fsdecode(name) == path:
+            mode, _, oid = info.decode("ascii").split()
+            return mode, oid
     return None
 
 

@@ -21,7 +21,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-FORBIDDEN = re.compile(r"--no-verify|hooksPath=/dev/null|REPRO_SKIP_|\bSKIP=")
+FORBIDDEN = re.compile(r"--no-verify|hooksPath=/dev/null|REPRO_SKIP_|\bSKIP=|"
+                       r"^core\.hooksPath$")
 PINNED = re.compile(r"core\.hooksPath=")
 
 
@@ -101,6 +102,7 @@ class NoHookBypassTest(unittest.TestCase):
                 'Y = ["git", "-c", "core.hooksPath=/dev/null", "push"]\n'
                 'Z = {"REPRO_SKIP_LOCK_REFRESH": "1"}\n'
                 'W = f"SKIP={name}"\n'
+                'V = ["git", "-c", "core.hooksPath", "x"]\n'
                 'def f():\n    """REPRO_SKIP_ in a docstring is prose."""\n'
                 '# --no-verify in a comment is prose\n'
             )
@@ -109,7 +111,8 @@ class NoHookBypassTest(unittest.TestCase):
             forbidden, _ = scan(root)
             self.assertEqual(sorted(entry.split(":", 2)[0] + ":" + entry.split(":")[1]
                                     for entry in forbidden),
-                             ["hooks/h:3", "src/a.py:2", "src/a.py:3", "src/a.py:4", "src/a.py:5"],
+                             ["hooks/h:3", "src/a.py:2", "src/a.py:3", "src/a.py:4", "src/a.py:5",
+                              "src/a.py:6"],
                              forbidden)
 
 

@@ -513,6 +513,27 @@ class HookedPushTest(RemoteTest):
         self.assertIsNotNone(keeper.take(self.base, now=1000), self.log)
         self.assertTrue(keeper.hooks_dir.is_dir())
 
+    def test_hooks_in_the_work_tree_are_refused_and_no_hold_is_taken(self) -> None:
+        # Between gates the checkout is at the last gated tip, whose files a
+        # candidate wrote: a worktree-relative hooks path would run them.
+        _logging_hook(self.gate / ".githooks", self.hook_log)
+        git(self.gate, "config", "core.hooksPath", ".githooks")
+        keeper = self.keeper()
+        self.assertIsNone(keeper.take(self.base, now=1000))
+        self.assertEqual(self.hook_runs(), [])
+        self.assertEqual(self.remote_holds(), [])
+        self.assertTrue(any("in the work tree" in line for line in self.log), self.log)
+
+    def test_a_hook_linking_into_the_work_tree_is_refused(self) -> None:
+        _logging_hook(self.gate / "tools", self.hook_log)
+        hook = self.gate / ".git" / "hooks" / "pre-push"
+        hook.unlink(missing_ok=True)
+        hook.symlink_to(self.gate / "tools" / "pre-push")
+        keeper = self.keeper()
+        self.assertIsNone(keeper.take(self.base, now=1000))
+        self.assertEqual(self.hook_runs(), [])
+        self.assertTrue(any("links into the work tree" in line for line in self.log), self.log)
+
     def test_the_keeper_pushes_nothing_but_hold_refs(self) -> None:
         keeper = self.keeper()
         self.assertFalse(keeper._push("push a branch", [f"{self.base}:refs/heads/main"], {}))

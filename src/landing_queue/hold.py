@@ -88,6 +88,7 @@ so hooks written for either implementation read the other's holds.
 from __future__ import annotations
 
 import math
+import os
 import re
 import shutil
 import threading
@@ -320,6 +321,7 @@ def prepare_hold_repository(checkout: Path, remote: str, repository: Path) -> st
     common = gitcmd.git(checkout, "rev-parse", "--path-format=absolute", "--git-common-dir")
     source = Path(gitcmd.git(checkout, "rev-parse", "--path-format=absolute",
                              "--git-path", "hooks"))
+    _refuse_hooks_in_work_tree(checkout, source)
     listed = gitcmd.run(checkout, "config", "--local", "--includes", "--list", "-z")
     if listed.returncode != 0:
         raise gitcmd.GitError(f"cannot read the configuration of {checkout}: "
@@ -360,6 +362,51 @@ def prepare_hold_repository(checkout: Path, remote: str, repository: Path) -> st
     else:
         hooks.mkdir()
     return remote if named else _absolute(remote, checkout)
+
+
+def _refuse_hooks_in_work_tree(checkout: Path, source: Path) -> None:
+    """Refuse hooks that live in the checkout's work tree.
+
+    Between gates the checkout stays at the last tip it gated, whose files
+    a candidate wrote. A hooks directory in the work tree (a worktree-
+    relative ``core.hooksPath`` such as ``.githooks``), or a hook that is a
+    link into it, would put a candidate's file among the hooks the queue
+    runs on every hold push. Such hooks are refused, and the keeper then
+    holds no hold.
+
+    Raises:
+        gitcmd.GitError: a hook would come from the work tree.
+    """
+    top = gitcmd.try_git(checkout, "rev-parse", "--show-toplevel")
+    if not top:
+        return  # a bare checkout has no work tree
+    tree = Path(top).resolve()
+    git_dirs = [Path(found).resolve() for found in (
+        gitcmd.try_git(checkout, "rev-parse", "--absolute-git-dir"),
+        gitcmd.try_git(checkout, "rev-parse", "--path-format=absolute", "--git-common-dir"),
+    ) if found]
+
+    def under(path: Path, root: Path) -> bool:
+        return path == root or root in path.parents
+
+    def inside(path: Path) -> bool:
+        """In the work tree: under its top, and not in the repository's
+        own git directory (which candidate code does not write through a
+        checkout)."""
+        resolved = path.resolve()
+        return under(resolved, tree) and not any(under(resolved, d) for d in git_dirs)
+
+    if inside(source):
+        raise gitcmd.GitError(f"refusing the hooks at {source}: they are in the work tree, "
+                              "which candidate code wrote")
+    if not source.is_dir():
+        return
+    for directory, subdirs, files in os.walk(source):
+        for name in subdirs + files:
+            entry = Path(directory) / name
+            if entry.is_symlink() and inside(entry):
+                raise gitcmd.GitError(f"refusing the hook {entry}: it links into the work "
+                                      "tree, which candidate code wrote")
 
 
 def hooks_dir(repository: Path) -> Path:
