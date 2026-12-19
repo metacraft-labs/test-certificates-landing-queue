@@ -148,13 +148,73 @@ def check_pairs(pairs: list[tuple[str, str]], *, submodule_git_dir: Path | None 
     return problems
 
 
+def find_git_dir(checkout: Path) -> Path:
+    """The checkout's git directory, found without running git.
+
+    Git is never run inside the checkout for this: it would read the very
+    configuration being checked (an ``include``, say) before it is checked.
+    ``.git`` is read as data instead:
+
+    * a real directory is the git directory;
+    * a regular file is a gitfile, ``gitdir: <path>``, resolved against the
+      checkout;
+    * anything else (a link, say) refuses.
+
+    The git directory must be inside the checkout, reached through no
+    link: one outside it could be shared with, or written by, something
+    the queue does not control.
+
+    Raises:
+        LocalConfigError: none of these holds.
+    """
+    dot_git = checkout / ".git"
+    try:
+        info = os.lstat(dot_git)
+    except OSError as error:
+        raise LocalConfigError(f"cannot read {dot_git}: {error}") from error
+    if stat.S_ISDIR(info.st_mode):
+        return dot_git
+    if stat.S_ISLNK(info.st_mode):
+        raise LocalConfigError(f"{dot_git} is a link")
+    if not stat.S_ISREG(info.st_mode):
+        raise LocalConfigError(f"{dot_git} is neither a directory nor a gitfile")
+    try:
+        fd = os.open(dot_git, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            text = os.read(fd, 4097).decode("utf-8")
+        finally:
+            os.close(fd)
+    except (OSError, UnicodeDecodeError) as error:
+        raise LocalConfigError(f"cannot read the gitfile {dot_git}: {error}") from error
+    lines = text.splitlines()
+    if len(text) > 4096 or len(lines) != 1 or not lines[0].startswith("gitdir: "):
+        raise LocalConfigError(f"{dot_git} is not a 'gitdir: <path>' gitfile")
+    root = Path(os.path.normpath(os.path.abspath(checkout)))
+    target = Path(os.path.normpath(root / lines[0][len("gitdir: "):]))
+    if root not in target.parents:
+        raise LocalConfigError(f"{dot_git} points outside the checkout, at {target}")
+    # Every component from the checkout down must be a real directory.
+    walk = root
+    for part in target.relative_to(root).parts:
+        walk = walk / part
+        try:
+            if not stat.S_ISDIR(os.lstat(walk).st_mode):
+                raise LocalConfigError(f"{dot_git} reaches its git directory through "
+                                       f"{walk}, which is a link or not a directory")
+        except OSError as error:
+            raise LocalConfigError(f"cannot read {walk}: {error}") from error
+    return target
+
+
 def check_checkout(checkout: Path) -> list[str]:
     """The problems with a checkout's own configuration and its
     submodules' (``.git/modules/**/config``), each naming the file and the
     key; empty when all are allowed.
     """
-    git_dir = Path(gitcmd.git(checkout, "rev-parse", "--path-format=absolute",
-                              "--git-common-dir"))
+    try:
+        git_dir = find_git_dir(checkout)
+    except LocalConfigError as error:
+        return [str(error)]
     problems = []
     try:
         problems += [f"{git_dir / 'config'}: {p}"
@@ -178,4 +238,5 @@ def check_checkout(checkout: Path) -> list[str]:
     return problems
 
 
-__all__ = ["LocalConfigError", "MAX_BYTES", "check_checkout", "check_pairs", "read_config"]
+__all__ = ["LocalConfigError", "MAX_BYTES", "check_checkout", "check_pairs", "find_git_dir",
+           "read_config"]

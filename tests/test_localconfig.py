@@ -83,7 +83,7 @@ class AllowListTest(unittest.TestCase):
             ("core.sshCommand", "ssh -i x"),
             ("core.hooksPath", "/tmp/h"),
             ("filter.lfs.clean", "git-lfs clean"),
-            ("include.path", "/tmp/x"),
+            ("include.path", "no-such-included-file"),
             ("credential.helper", "store"),
             ("url.https://evil.invalid/.insteadOf", "https://github.com/"),
             ("extensions.worktreeConfig", "true"),
@@ -91,9 +91,62 @@ class AllowListTest(unittest.TestCase):
             ("remote.origin.uploadpack", "/bin/sh"),
         ):
             with self.subTest(key=key):
-                problems = self.refused(key, value)
+                try:
+                    problems = self.refused(key, value)
+                finally:
+                    git(self.checkout, "config", "--unset-all", key)
                 self.assertTrue(any(key.lower() in p.lower() for p in problems), problems)
-                git(self.checkout, "config", "--unset-all", key)
+
+    def test_planted_keys_are_never_acted_on_while_checking(self) -> None:
+        # Regression: the check once ran git inside the checkout to find its
+        # git directory, so a planted include was followed (and an
+        # unparseable one broke the check). The configuration is read only
+        # as data: each planted key is named, and none of them runs.
+        broken = self.scratch.root / "broken-include"
+        broken.write_bytes(b"[this is not\x00 a config")
+        ran = self.scratch.root / "ran"
+        program = f"touch {ran}"
+        # Written into the file directly: after the broken include, git
+        # itself can no longer run in this checkout.
+        with open(self.checkout / ".git" / "config", "a") as config:
+            config.write(f"[core]\n\tfsmonitor = {program}\n"
+                         f"\thooksPath = {self.scratch.root / 'planted-hooks'}\n"
+                         f"[include]\n\tpath = {broken}\n")
+        problems = check_checkout(self.checkout)
+        for key in ("include.path", "core.fsmonitor", "core.hooksPath"):
+            self.assertTrue(any(key.lower() in p.lower() for p in problems), (key, problems))
+        self.assertFalse(ran.exists())
+
+    def _gitfile(self, target: Path) -> None:
+        real = self.checkout / ".git"
+        real.rename(target)
+        (self.checkout / ".git").write_text(f"gitdir: {target}\n")
+
+    def test_a_gitfile_inside_the_checkout_is_followed(self) -> None:
+        self._gitfile(self.checkout / ".gitdir-real")
+        self.assertEqual(check_checkout(self.checkout), [])
+        git(self.checkout, "config", "core.fsmonitor", "/bin/true")
+        self.assertTrue(any("core.fsmonitor" in p for p in check_checkout(self.checkout)))
+
+    def test_an_out_of_tree_gitdir_is_refused(self) -> None:
+        self._gitfile(self.scratch.root / "elsewhere-git")
+        problems = check_checkout(self.checkout)
+        self.assertTrue(any("outside" in p for p in problems), problems)
+
+    def test_a_linked_git_directory_is_refused(self) -> None:
+        moved = self.checkout / "moved-git"
+        (self.checkout / ".git").rename(moved)
+        (self.checkout / ".git").symlink_to(moved)
+        problems = check_checkout(self.checkout)
+        self.assertTrue(any("link" in p for p in problems), problems)
+
+    def test_a_gitfile_through_a_linked_directory_is_refused(self) -> None:
+        real = self.scratch.root / "real-git-parent"
+        real.mkdir()
+        (self.checkout / ".git").rename(real / "git")
+        (self.checkout / "via").symlink_to(real)
+        (self.checkout / ".git").write_text("gitdir: via/git\n")
+        self.assertTrue(check_checkout(self.checkout))
 
     def test_urls_must_be_https_or_file_without_user_information(self) -> None:
         for url in ("ssh://git@github.com/x/y", "https://user:pw@github.com/x/y",
