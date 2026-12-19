@@ -143,7 +143,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import landing_queue
-from landing_queue import certificates, gitcmd, processes
+from landing_queue import certificates, gitcmd, hookset, localconfig, processes
 from landing_queue.derived import DerivedSettings
 from landing_queue.hold import HoldKeeper
 from landing_queue.refnames import is_commit_id
@@ -416,6 +416,10 @@ class StepRequest:
             :data:`NOT_FAST`), and it is pushed without the check and
             without a local certificate; ``audit`` runs the check alone
             (:data:`CHECKED` or ``red``), no certificate, no push.
+        managed_hooks: The managed-hooks manifest. With it, the gate
+            checkout's hooks directory must hold exactly the ``product``
+            hook set before each ref move; ``None``: that check is off (and
+            the queue says so at start and in ``status``).
     """
 
     checkout: Path
@@ -434,6 +438,7 @@ class StepRequest:
     regenerate_only: bool = False
     repair_index: int | None = None
     mode: str | None = None
+    managed_hooks: hookset.Manifest | None = None
 
 
 #: The values of :attr:`StepRequest.mode`.
@@ -522,6 +527,12 @@ def _run_step(
         return outcome
 
     checkout = request.checkout
+    # Before any git command in the checkout: a planted key (core.fsmonitor,
+    # say) would run on the first one.
+    problems = guard_ref_move(checkout, request.managed_hooks)
+    if problems:
+        return finish(GateOutcome(QUEUE_ERROR, "checkout", "the gate checkout is not as the "
+                                  "queue left it", lines=tuple(problems)))
     try:
         plugin = load_plugin(checkout, request.plugin_revision or request.base)
     except PluginError as error:
@@ -1015,6 +1026,12 @@ def _push_once(
     push_env: dict[str, str],
 ) -> GateOutcome:
     target = f"refs/heads/{request.branch}"
+    # Again before the push: the check ran in this checkout as the queue's
+    # user, and could have changed its configuration or hooks.
+    problems = guard_ref_move(request.checkout, request.managed_hooks)
+    if problems:
+        return GateOutcome(QUEUE_ERROR, "push", "the gate checkout is not as the queue "
+                           "left it", lines=tuple(problems))
     # The pinned hooks directory: a check cannot switch the pre-push gate
     # off by pointing core.hooksPath elsewhere.
     argv = ["git", "-c", f"core.hooksPath={hooks}", "push", "--porcelain",
@@ -1437,6 +1454,26 @@ def _not_at(checkout: Path, tip: str, timeout: float) -> str | None:
     return None if head == tip else f"the gate checkout is at {head[:12]}, not {tip[:12]}"
 
 
+def guard_ref_move(checkout: Path, manifest: hookset.Manifest | None,
+                   kind: str = "product") -> list[str]:
+    """The reasons not to run a ref-moving git command in ``checkout``;
+    empty when it may run.
+
+    First its local configuration (and its submodules') must be on the
+    allow-list, read as data, before git runs there at all. Then, with a
+    managed-hooks manifest, its hooks directory must hold exactly ``kind``'s
+    managed set. Without a manifest that second check is off.
+    """
+    problems = localconfig.check_checkout(checkout)
+    if problems or manifest is None:
+        return problems
+    try:
+        hooks = Path(_hooks_dir(checkout, gitcmd.DEFAULT_TIMEOUT))
+    except gitcmd.GitError as error:
+        return [f"cannot find the hooks directory of {checkout}: {error}"]
+    return hookset.verify_hooks_dir(hooks, kind, manifest)
+
+
 def _hooks_dir(checkout: Path, timeout: float) -> str:
     """The hooks directory git uses in the checkout, as an absolute path."""
     path = Path(_git(checkout, timeout, "rev-parse", "--git-path", "hooks"))
@@ -1449,6 +1486,10 @@ def _reset(checkout: Path, tip: str) -> None:
     The checkout was clean before the check, so whatever is untracked now
     (and not ignored) was made by the check, and is removed.
     """
+    # Only into a checkout still as the queue left it; otherwise the next
+    # step's guard refuses it.
+    if localconfig.check_checkout(checkout):
+        return
     for args in (("reset", "--quiet", "--hard", tip), ("clean", "-ffdq")):
         try:
             gitcmd.run(checkout, *args, timeout=gitcmd.DEFAULT_TIMEOUT)
@@ -1482,7 +1523,10 @@ def _update_submodules(request: StepRequest, timeout: float) -> None:
     """
     if not _git(request.checkout, timeout, "ls-files", "--", ".gitmodules"):
         return
-    transports = ["https", "ssh", "git"] + (["file"] if request.allow_file_urls else [])
+    # https only (file in tests): the local-configuration allow-list takes
+    # no other URL, so a submodule fetched another way would leave a
+    # configuration the next ref move refuses.
+    transports = ["https"] + (["file"] if request.allow_file_urls else [])
     options = ["-c", "protocol.allow=never"]
     for transport in transports:
         options += ["-c", f"protocol.{transport}.allow=always"]

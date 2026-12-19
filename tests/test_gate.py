@@ -17,6 +17,7 @@ keeper pushing hold refs to the origin.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -30,7 +31,7 @@ from unittest import mock
 
 from gitfixture import Scratch, git, pin_git_environment
 
-from landing_queue import gate, processes
+from landing_queue import gate, hookset, processes
 from landing_queue.gate import (
     LANDED, LOST_RACE, NO_VERDICT, QUEUE_ERROR, RED, TIMEOUT,
     GateRunner, StatusWriter, StepRequest, run_step,
@@ -264,8 +265,10 @@ class StepTest(GateFixture):
         self.assertEqual(self.origin_main(), base)
 
     def test_ignored_files_may_stay(self) -> None:
-        git(self.gate_dir, "config", "core.excludesFile", str(self.root / "ignore"))
-        (self.root / "ignore").write_text("cache/\n")
+        # Through info/exclude: a local core.excludesFile is not on the
+        # local-configuration allow-list.
+        with open(self.gate_dir / ".git" / "info" / "exclude", "a") as exclude:
+            exclude.write("cache/\n")
         (self.gate_dir / "cache").mkdir()
         (self.gate_dir / "cache" / "warm").write_text("x")
         tip, base = self.batch_tip()
@@ -560,7 +563,7 @@ class SiblingAndSubmoduleTest(GateFixture):
         sub_commit = git(self.scratch.seed("sub"), "rev-parse", "HEAD")
         base = git(self.seed, "rev-parse", "main")
         git(self.seed, "-c", "protocol.file.allow=always", "submodule", "add", "--quiet",
-            str(sub), "sub")
+            sub.resolve().as_uri(), "sub")
         git(self.seed, "commit", "--quiet", "-m", "add sub")
         git(self.seed, "push", "--quiet", "origin", "HEAD:refs/heads/with-sub")
         git(self.gate_dir, "fetch", "--quiet", "origin")
@@ -589,12 +592,12 @@ class NestedSubmoduleTest(GateFixture):
         sub = self.scratch.origin("sub")
         sub_seed = self.scratch.seed("sub")
         git(sub_seed, "-c", "protocol.file.allow=always", "submodule", "add", "--quiet",
-            str(inner), "inner")
+            inner.resolve().as_uri(), "inner")
         git(sub_seed, "commit", "--quiet", "-m", "nest")
         git(sub_seed, "push", "--quiet", "origin", "main")
         base = git(self.seed, "rev-parse", "main")
         git(self.seed, "-c", "protocol.file.allow=always", "submodule", "add", "--quiet",
-            str(sub), "sub")
+            sub.resolve().as_uri(), "sub")
         git(self.seed, "commit", "--quiet", "-m", "add sub")
         git(self.seed, "push", "--quiet", "origin", "HEAD:refs/heads/with-sub")
         git(self.gate_dir, "fetch", "--quiet", "origin")
@@ -1271,3 +1274,68 @@ class StepInterpreterTest(GateFixture):
         self.assertEqual(outcome.kind, gate.QUEUE_ERROR, outcome)
         self.assertIn("inside the gate checkout", outcome.message)
         self.assertFalse(dump.exists(), "the step started anyway")
+
+
+class RefMoveGuardTest(GateFixture):
+    """Before the gate moves a ref, the checkout's local configuration is
+    on the allow-list and, with a managed-hooks manifest, its hooks
+    directory holds exactly the managed set."""
+
+    def manifest_for(self, hooks_dir: Path) -> hookset.Manifest:
+        lines = []
+        for path in sorted(hooks_dir.iterdir()):
+            if path.is_file() and os.access(path, os.X_OK):
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                lines.append(f"product {path.name} {digest}\n")
+        manifest = self.root / "managed-hooks"
+        manifest.write_text("".join(lines))
+        return hookset.parse_manifest(manifest)
+
+    def hooks_dir(self) -> Path:
+        path = Path(git(self.gate_dir, "rev-parse", "--git-path", "hooks"))
+        return path if path.is_absolute() else (self.gate_dir / path).resolve()
+
+    def test_a_planted_key_stops_the_gate_before_any_ref_moves(self) -> None:
+        tip, base = self.batch_tip()
+        head = git(self.gate_dir, "rev-parse", "HEAD")
+        ran = self.root / "fsmonitor-ran"
+        with open(self.gate_dir / ".git" / "config", "a") as config:
+            config.write(f"[core]\n\tfsmonitor = touch {ran}\n")
+        outcome = self.step(tip, base)
+        self.assertEqual(outcome.kind, gate.QUEUE_ERROR, outcome)
+        self.assertTrue(any("core.fsmonitor" in line for line in outcome.lines), outcome)
+        self.assertEqual(self.origin_main(), base)
+        self.assertFalse(ran.exists())
+        self.assertEqual(git(self.gate_dir, "rev-parse", "HEAD"), head)
+
+    def test_the_managed_set_lands(self) -> None:
+        tip, base = self.batch_tip()
+        manifest = self.manifest_for(self.hooks_dir())
+        outcome = self.step(tip, base, managed_hooks=manifest)
+        self.assertEqual(outcome.kind, LANDED, outcome)
+
+    def test_an_extra_hook_stops_the_gate(self) -> None:
+        tip, base = self.batch_tip()
+        manifest = self.manifest_for(self.hooks_dir())
+        extra = self.hooks_dir() / "reference-transaction"
+        extra.write_text("#!/bin/sh\nexit 0\n")
+        extra.chmod(0o755)
+        outcome = self.step(tip, base, managed_hooks=manifest)
+        self.assertEqual(outcome.kind, gate.QUEUE_ERROR, outcome)
+        self.assertTrue(any("reference-transaction" in line for line in outcome.lines), outcome)
+        self.assertEqual(self.origin_main(), base)
+
+    def test_a_hook_planted_by_the_check_stops_the_push(self) -> None:
+        manifest = self.manifest_for(self.hooks_dir())
+        planted = self.hooks_dir() / "post-update"
+        self.wrapped_check(
+            f"p = {str(planted)!r}\nopen(p, 'w').write('#!/bin/sh\\n')\nimport os\nos.chmod(p, 0o755)\n")
+        tip, base = self.batch_tip()
+        # The snapshot restore normally removes the planted hook; it is
+        # switched off here (the one mock in this class) to show that the
+        # guard before the push stops a hook that outlived it.
+        with mock.patch.object(gate._GitDirSnapshot, "restore", return_value=([], True)):
+            outcome = self.step(tip, base, managed_hooks=manifest)
+        self.assertEqual(outcome.kind, gate.QUEUE_ERROR, outcome)
+        self.assertTrue(any("post-update" in line for line in outcome.lines), outcome)
+        self.assertEqual(self.origin_main(), base)
