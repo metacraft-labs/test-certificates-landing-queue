@@ -25,13 +25,26 @@ seconds, before any slow hook starts. For each pushed branch:
   checked, and the hook says so.
 * **Any other branch** is never refused.
 
-**The queue's own refs.** A push whose every update is a hold ref or a
-queue lease ref, matched by exact name
-(:func:`landing_queue.refnames.is_queue_ref`), passes at once and says
-nothing: the queue pushes those with this hook on (the landing policy's
-"no write skips a hook"), and they carry no code. A push that mixes
-anything else in is judged in full, and a near miss (a branch named like
-a hold, say) is an ordinary ref.
+**The queue's own writes** (the landing policy's "no write skips a
+hook", with audit-mgr's ruling on how they are recognised). The queue
+pushes its holds, its lease and its records with this hook on. They are
+recognised by the push's destination ref alone, never by a commit message
+or any other property the pusher controls, and every commit a push brings
+to one of these refs must change only record paths:
+
+* a **hold ref** (:func:`landing_queue.refnames.is_hold_ref`) must point at
+  a commit the remote already has (its landing branch contains it); it
+  brings no commit;
+* the **lease ref** (:func:`landing_queue.refnames.is_lease_ref`) may bring
+  only commits that change ``lease.toml`` alone;
+* the **record store's branch**, recognised only when this hook runs in
+  the record store's own clone (``LANDING_STORE``), may bring only commits
+  that change paths under ``landing/``.
+
+A push to one of these refs that brings anything else is refused, whatever
+else it holds. A push whose every update is one of them passes at once and
+says nothing. Any other push gets the full checks below; a near miss (a
+branch named like a hold, say) is an ordinary ref.
 
 **Which pushes.** Only a push to the project's own remote is judged: the
 remote ``LANDING_REMOTE`` names (``origin`` by default), by name or by one
@@ -68,7 +81,7 @@ from landing_queue import gitcmd, hookenv
 from landing_queue.hold import check_holds, exempt_instances, hold_message
 from landing_queue.plugin import Plugin, PluginError, load_plugin
 from landing_queue.queueconfig import QueueConfigError, config_path, parse_mode
-from landing_queue.refnames import is_branch_name, is_queue_ref
+from landing_queue.refnames import is_branch_name, is_hold_ref, is_lease_ref, is_queue_ref
 from landing_queue.registry import BranchEntry, RegistryError, entry_path, parse_entry
 from landing_queue.store import RecordStore, StoreError
 
@@ -212,6 +225,116 @@ def _read_store(store_dir: str, branch: str, repo: str, branches: Sequence[str],
     return _StoreView(mode, entries)
 
 
+#: The paths a record commit may change: the queue's records in the store.
+RECORD_PATHS = ("landing/",)
+#: The one file a lease commit holds.
+LEASE_FILE = "lease.toml"
+
+
+def _new_commits(checkout: Path, local: str, remote_old: str) -> list[str] | None:
+    """The commits a ref update brings that the remote does not have, as
+    far as this repository can tell: those reachable from ``local`` and
+    neither from the ref's old value nor from any remote-tracking ref.
+    ``None`` when git cannot say."""
+    args = ["rev-list", local, "--not", "--remotes"]
+    if not hookenv.is_zero(remote_old):
+        args.append(remote_old)
+    done = gitcmd.run(checkout, *args, timeout=60, extra_env=_NO_FETCH)
+    if done.returncode != 0:
+        return None
+    return gitcmd.text(done.stdout).split()
+
+
+def _changed_paths(checkout: Path, commit: str) -> list[str] | None:
+    """Every path ``commit`` changes, against each of its parents (or none,
+    for a root commit); ``None`` when git cannot say."""
+    done = gitcmd.run(checkout, "diff-tree", "-r", "-z", "-m", "--root", "--no-commit-id",
+                      "--no-renames", "--name-only", commit, timeout=60,
+                      extra_env=_NO_FETCH)
+    if done.returncode != 0:
+        return None
+    return [os.fsdecode(name) for name in done.stdout.split(b"\0") if name]
+
+
+#: Never fetch a missing object from inside the hook (a partial clone would).
+_NO_FETCH = {"GIT_NO_LAZY_FETCH": "1"}
+
+
+def _on_remote(checkout: Path, url: str, commit: str) -> bool:
+    """Whether a branch on the remote contains ``commit``: one ``ls-remote``,
+    then one ``rev-list`` against the tips this repository holds."""
+    done = gitcmd.run(checkout, "ls-remote", "--heads", "--end-of-options", url, timeout=60)
+    if done.returncode != 0:
+        return False
+    tips = [line.split("\t", 1)[0] for line in gitcmd.text(done.stdout).splitlines()]
+    if not tips:
+        return False
+    present = gitcmd.run(checkout, "cat-file", "--batch-check=%(objectname) %(objecttype)",
+                         input_bytes=("\n".join(tips) + "\n").encode(), timeout=60,
+                         extra_env=_NO_FETCH)
+    held = [line.split()[0] for line in gitcmd.text(present.stdout).splitlines()
+            if line.endswith(" commit")]
+    if not held:
+        return False
+    outside = gitcmd.run(checkout, "rev-list", "-n1", commit, "--not", *held, timeout=60,
+                         extra_env=_NO_FETCH)
+    return outside.returncode == 0 and not gitcmd.text(outside.stdout)
+
+
+def queue_push(checkout: Path, url: str, refs: Sequence[Ref],
+               store_branch: str | None) -> tuple[str, str]:
+    """How a push stands against the queue's own namespaces.
+
+    Returns ``("queue", "")`` when every update goes to one of them and
+    brings only record content, ``("refuse", reason)`` when an update to
+    one of them brings anything else, and ``("other", "")`` otherwise.
+    ``store_branch`` is the record store's branch when this repository is
+    the record store's clone, else ``None``.
+    """
+    try:
+        return _queue_push(checkout, url, refs, store_branch)
+    except gitcmd.GitError as error:
+        # Inside the queue's namespaces, a check that cannot finish refuses;
+        # it never lets the push through unchecked.
+        if any(is_queue_ref(ref) or (store_branch is not None
+                                     and ref == f"refs/heads/{store_branch}")
+               for _, _, ref, _ in refs):
+            return "refuse", f"cannot check the push to the queue's refs: {error}"
+        return "other", ""
+
+
+def _queue_push(checkout: Path, url: str, refs: Sequence[Ref],
+                store_branch: str | None) -> tuple[str, str]:
+    queue = bool(refs)
+    for _, local, remote_ref, remote_old in refs:
+        if is_hold_ref(remote_ref):
+            if not hookenv.is_zero(local) and not _on_remote(checkout, url, local):
+                return "refuse", (f"{remote_ref} must point at a commit the remote already "
+                                  "has")
+            continue
+        if is_lease_ref(remote_ref):
+            allowed = lambda path: path == LEASE_FILE  # noqa: E731
+        elif store_branch is not None and remote_ref == f"refs/heads/{store_branch}":
+            allowed = lambda path: path.startswith(RECORD_PATHS)  # noqa: E731
+        else:
+            queue = False
+            continue
+        if hookenv.is_zero(local):
+            continue  # a deletion brings nothing
+        commits = _new_commits(checkout, local, remote_old)
+        if commits is None:
+            return "refuse", f"cannot tell what the push to {remote_ref} brings"
+        for commit in commits:
+            paths = _changed_paths(checkout, commit)
+            if paths is None:
+                return "refuse", f"cannot tell what {commit[:12]} changes"
+            stray = [path for path in paths if not allowed(path)]
+            if stray:
+                return "refuse", (f"{remote_ref} takes only record paths, and {commit[:12]} "
+                                  f"changes {', '.join(stray[:5])}")
+    return ("queue" if queue else "other"), ""
+
+
 def queue_refs_only(refs: Sequence[Ref]) -> bool:
     """Whether a push updates the queue's own refs and nothing else."""
     return bool(refs) and all(is_queue_ref(remote_ref) for _, _, remote_ref, _ in refs)
@@ -228,7 +351,14 @@ def check_push(
 ) -> int:
     """Judge one push, passing each message to ``say`` as soon as it is
     known; return the exit status."""
-    if queue_refs_only(refs):
+    store = hookenv.find_store(environ)
+    in_store = store is not None and Path(store).resolve() == checkout.resolve()
+    kind, reason = queue_push(checkout, url, refs,
+                              hookenv.store_branch(store, environ) if in_store else None)
+    if kind == "refuse":
+        say(f"refused: {reason}")
+        return 1
+    if kind == "queue":
         return 0
     project = hookenv.project_remote(str(checkout), remote, url, environ)
     if project is None:

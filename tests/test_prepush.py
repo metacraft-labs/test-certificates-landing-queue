@@ -497,6 +497,104 @@ class QueueRefsTest(HookFixture):
         self.assertFalse(queue_refs_only([]))
 
 
+class RecordPushTest(HookFixture):
+    """A push to the queue's namespaces is recognised by its destination
+    ref alone, never by a commit message or other property the pusher
+    controls, and every commit it brings must change only record paths,
+    or it is refused (audit-mgr's ruling on the landing policy's "no
+    write skips a hook"): holds point at a commit the remote has; the
+    lease's commits change only ``lease.toml``; the record store's branch,
+    seen from the store itself, gets only ``landing/`` paths. Every other
+    push gets the full checks."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        # The same hook, installed in the record store's clone, as a
+        # session or the queue would have it.
+        hooks = self.root / "hooks"
+        git(self.records, "config", "core.hooksPath", str(hooks))
+        self.base = git(self.work, "rev-parse", "origin/main")
+
+    def store_push(self, *refspecs: str, env=None) -> subprocess.CompletedProcess:
+        full = {**git_env(), **self.env, **(env or {})}
+        return subprocess.run(["git", "push", "origin", *refspecs], cwd=self.records,
+                              capture_output=True, text=True, env=full, timeout=120)
+
+    def store_commit(self, files: dict[str, str], message: str = "landing: x") -> str:
+        git(self.records, "fetch", "--quiet", "origin")
+        git(self.records, "reset", "--quiet", "--hard", "origin/main")
+        for path, text in files.items():
+            target = self.records / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text)
+            git(self.records, "add", path)
+        git(self.records, "commit", "--quiet", "-m", message)
+        return git(self.records, "rev-parse", "HEAD")
+
+    def test_the_queue_s_own_store_writes_pass(self) -> None:
+        # Through the real store code: a registration and a lease write.
+        self.register("feat")
+        from landing_queue.lease import lease_ref
+        self.store.update_ref_file(lease_ref("proj"), "lease.toml",
+                                   lambda old, message: b"held\n", "lease")
+        self.assertIsNotNone(self.store.read("landing/proj/branches/feat.toml"))
+
+    def test_a_record_push_passes_silently(self) -> None:
+        self.store_commit({"landing/proj/branches/b.toml": "x = 1\n"})
+        done = self.store_push("HEAD:main")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn("landing-queue:", done.stderr)
+
+    def test_a_record_branch_push_touching_a_code_path_is_refused(self) -> None:
+        for files in ({"src/run.py": "print(1)\n"},
+                      {".github/workflows/x.yml": "on: push\n"},
+                      {"landing/proj/b.toml": "x\n", ".pre-commit-config.yaml": "repos: []\n"}):
+            commit = self.store_commit(files)
+            done = self.store_push(f"{commit}:main")
+            self.assertNotEqual(done.returncode, 0, files)
+            self.assertIn("only record paths", done.stderr)
+            self.assertNotEqual(self.store.read(next(iter(files))), files[next(iter(files))]
+                                .encode())
+
+    def test_a_lease_push_touching_anything_else_is_refused(self) -> None:
+        commit = self.store_commit({"lease.toml": "held\n", "landing/x.toml": "x\n"})
+        done = self.store_push(f"{commit}:refs/landing/proj/lease")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("only record paths", done.stderr)
+
+    def test_a_hold_at_a_commit_the_remote_lacks_is_refused(self) -> None:
+        new = self.commit("new.txt")
+        done = self.push(f"{new}:refs/landing/hold/gate-1/100-280")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("a commit the remote already has", done.stderr)
+        self.assertEqual(git(self.work, "ls-remote", "origin", "refs/landing/hold/*"), "")
+        # The control: at the landing tip it passes.
+        done = self.push(f"{self.base}:refs/landing/hold/gate-1/100-280")
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_a_record_looking_message_on_a_code_branch_gets_the_full_checks(self) -> None:
+        self.register("feat")
+        git(self.work, "switch", "--quiet", "-c", "feat")
+        first = self.commit("f.txt")
+        self.assertEqual(self.push("feat").returncode, 0)
+        (self.work / "landing").mkdir()
+        (self.work / "landing" / "x.toml").write_text("x\n")
+        git(self.work, "add", "landing/x.toml")
+        git(self.work, "commit", "--quiet", "--amend", "-m", "landing: proj feat landed")
+        done = self.push("+feat")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("refused: feat is registered", done.stderr)
+        self.assertEqual(self.remote_tip("feat"), first)
+
+    def test_the_project_s_own_main_is_not_a_record_namespace(self) -> None:
+        # A code repository's branch named like the store's is judged as code:
+        # the hook runs in the work checkout, not the store.
+        self.commit("landing-only.txt")
+        done = self.push("HEAD:main")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn("only record paths", done.stderr)
+
+
 class DefaultBranchWithoutPluginTest(HookFixture):
     """A remote whose default branch is not the landing branch and has no
     plug-in (a product repository defaults to stable and lands on dev):
