@@ -310,6 +310,7 @@ class KeeperTest(RemoteTest):
     def test_a_remote_lost_while_held(self) -> None:
         keeper = self.keeper()
         held = keeper.take(self.base, now=1000)
+        self.assertIsNotNone(keeper.repository, self.log)
         # The keeper reaches the remote through its own repository's copy
         # of the remote's settings.
         git(keeper.repository, "remote", "set-url", "origin",

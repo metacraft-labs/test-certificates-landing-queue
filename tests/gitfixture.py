@@ -51,6 +51,10 @@ def pin_git_environment() -> None:
 
 def git(cwd: Path, *args: str) -> str:
     """Run git in ``cwd`` and return its stripped standard output."""
+    if cwd is None:
+        # subprocess would run git in the test process's own directory,
+        # which is the project's real checkout: never touch that.
+        raise ValueError("git() needs a directory to run in")
     # The same environment the code under test uses, so a test run from
     # inside a git hook (which sets GIT_DIR) still acts on ``cwd``.
     done = subprocess.run(
