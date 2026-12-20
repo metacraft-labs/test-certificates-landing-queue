@@ -86,5 +86,62 @@ class ValidateTest(unittest.TestCase):
         self.refused("[user\n")
 
 
+
+LFS = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-git-lfs-3.6.0/bin/git-lfs"
+GPG = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-gnupg-2.4.7/bin/gpg"
+LFS_KEYS = f"""[filter "lfs"]
+\tclean = {LFS} clean -- %f
+\tsmudge = {LFS} smudge -- %f
+\tprocess = {LFS} filter-process
+\trequired = true
+"""
+OPENPGP = """[credential "https://github.com"]
+\thelper = /nix/store/0123456789abcdfghijklmnpqrsvwxyz-gh-2.60.0/bin/gh auth git-credential
+[user]
+\tname = Landing Queue
+\temail = queue@example.invalid
+\tsigningkey = 0123456789ABCDEF0123456789ABCDEF01234567
+[commit]
+\tgpgsign = true
+[gpg]
+\tprogram = """ + GPG + "\n"
+
+
+class DesignFormsTest(unittest.TestCase):
+    """The gate-user design's further allowances: the pinned git-lfs filter,
+    and the OpenPGP signing form as the alternative to the SSH one."""
+
+    def test_the_pinned_lfs_filter_passes(self) -> None:
+        validate((GOOD + LFS_KEYS).encode(), HOSTS)
+
+    def test_another_lfs_program_or_value_refuses(self) -> None:
+        for old, new in ((LFS, "/usr/bin/git-lfs"), ("clean -- %f", "clean %f"),
+                         ("required = true", "required = false")):
+            with self.subTest(change=new), self.assertRaises(PinnedConfigError):
+                validate((GOOD + LFS_KEYS.replace(old, new, 1)).encode(), HOSTS)
+
+    def test_another_filter_refuses(self) -> None:
+        with self.assertRaises(PinnedConfigError):
+            validate((GOOD + '[filter "other"]\n\tclean = cat\n').encode(), HOSTS)
+
+    def test_the_openpgp_form_passes(self) -> None:
+        settings = validate(OPENPGP.encode(), HOSTS)
+        self.assertEqual(settings["gpg.program"], GPG)
+        validate((OPENPGP + "[gpg]\n\tformat = openpgp\n").encode(), HOSTS)
+
+    def test_the_openpgp_key_is_a_full_fingerprint(self) -> None:
+        with self.assertRaises(PinnedConfigError):
+            validate(OPENPGP.replace("0123456789ABCDEF0123456789ABCDEF01234567",
+                                     "89ABCDEF01234567").encode(), HOSTS)
+
+    def test_the_openpgp_program_must_be_the_pinned_gpg(self) -> None:
+        with self.assertRaises(PinnedConfigError):
+            validate(OPENPGP.replace(GPG, "/usr/bin/gpg").encode(), HOSTS)
+
+    def test_the_two_forms_never_mix(self) -> None:
+        with self.assertRaises(PinnedConfigError):
+            validate((GOOD + "[gpg]\n\tprogram = " + GPG + "\n").encode(), HOSTS)
+
+
 if __name__ == "__main__":
     unittest.main()

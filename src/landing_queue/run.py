@@ -60,9 +60,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-import grp
 import os
-import pwd
 import re
 import shlex
 import signal
@@ -213,14 +211,6 @@ def _run_flags(command: str, flags: tuple[str, ...]) -> dict[str, str] | None:
             elif index + 1 < len(rest):
                 values[name] = rest[index + 1]
     return values
-
-
-def _group_members(gid: int) -> set[str]:
-    """Every user in group ``gid``: its listed members and the users whose
-    primary group it is."""
-    members = set(grp.getgrgid(gid).gr_mem)
-    members |= {user.pw_name for user in pwd.getpwall() if user.pw_gid == gid}
-    return members
 
 
 class ConfigError(Exception):
@@ -572,7 +562,7 @@ class Queue:
         # Who may own a trusted file (root), and the members of a group by
         # id; tests replace both, since they cannot make root-owned files.
         self.trusted_owners: tuple[int, ...] = (0,)
-        self.group_members: Callable[[int], set[str]] = _group_members
+        self.trusted_group: int = 0
         self.pinned_settings: dict[str, str] | None = None
         # The queue's signer: built at start only when the pin flags are
         # given (the switch on), never because a file is there.
@@ -1246,10 +1236,10 @@ class Queue:
         """Read the pinned global git configuration as a trusted file and
         check it against its key list, before the queue reports ready.
 
-        Its group must be a dedicated one whose sole member is the queue's
-        user; the file must be owned by root, in that group, mode 0640,
-        reached through no link or writable directory, and hash to the
-        recorded sha256.
+        As the gate-user design fixes it: owned by root, group root, mode
+        0644 (readable by the gate user, holding no secret, with no group of
+        its own), reached through no link or writable directory, and hashing
+        to the recorded sha256.
 
         Raises:
             ConfigError: any check fails; the message names it.
@@ -1257,18 +1247,10 @@ class Queue:
         path = self.config.pinned_git_config
         if path is None:
             return
-        user = pwd.getpwuid(os.geteuid()).pw_name
-        try:
-            gid = os.lstat(path).st_gid
-        except OSError as error:
-            raise ConfigError(f"cannot read the pinned git configuration {path}: {error}") from error
-        members = self.group_members(gid)
-        if members != {user}:
-            raise ConfigError(f"the pinned git configuration's group {gid} must have the queue's "
-                              f"user {user!r} as its sole member, not {sorted(members)}")
         try:
             data = read_pinned_file(path, self.config.pinned_git_config_sha256 or "",
-                                    owners=self.trusted_owners, group=gid, mode=0o640)
+                                    owners=self.trusted_owners, group=self.trusted_group,
+                                    mode=0o644)
             hosts = tuple(sorted({urlsplit(url).hostname or "" for url in self._remote_urls()}
                                  - {""}))
             self.pinned_settings = pinnedconfig.validate(data, hosts)
@@ -1348,6 +1330,11 @@ class Queue:
         if not pinned:
             return
         settings = self.pinned_settings or {}
+        if "gpg.ssh.program" not in settings:
+            # The pinned configuration may name the OpenPGP form, but this
+            # queue signs with its dedicated SSH key only.
+            raise ConfigError("the pinned git configuration names OpenPGP signing; this queue "
+                              "signs with its dedicated SSH key (the SSH form)")
         signer = Signer(Path(settings["user.signingkey"]), Path(settings["gpg.ssh.program"]),
                         settings["user.email"], self.config.signing_key_sha256 or "")
         try:

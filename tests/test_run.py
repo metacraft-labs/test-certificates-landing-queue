@@ -1457,7 +1457,7 @@ class PinnedGitConfigStartTest(LoopFixture):
                             .replace("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh-9.9"
                                      "/bin/ssh-keygen", keygen))
         self.pinned.write_text(self.pinned_text)
-        self.pinned.chmod(0o640)
+        self.pinned.chmod(0o644)
         self.digest = hashlib.sha256(self.pinned_text.encode()).hexdigest()
         self.members = {self.me}
 
@@ -1469,7 +1469,7 @@ class PinnedGitConfigStartTest(LoopFixture):
             queue.config, pinned_git_config=path or self.pinned,
             pinned_git_config_sha256=digest or self.digest, signing_key_sha256=self.key_sha)
         queue.trusted_owners = (0, os.getuid())
-        queue.group_members = lambda gid: set(self.members)
+        queue.trusted_group = os.getgid()
         return queue
 
     def test_the_pinned_config_passes(self) -> None:
@@ -1545,17 +1545,23 @@ class PinnedGitConfigStartTest(LoopFixture):
         with self.assertRaises(ConfigError):
             self.pinned_queue(path=link).start()
 
-    def test_another_member_in_the_group_refuses(self) -> None:
-        self.members = {self.me, "gate"}
+    def test_another_group_or_mode_refuses(self) -> None:
+        # Root's group and 0644, as the design fixes it: no group of its own.
+        queue = self.pinned_queue()
+        queue.trusted_group = os.getgid() + 1
+        with self.assertRaises(ConfigError) as caught:
+            queue.start()
+        self.assertIn("group", str(caught.exception))
+        self.pinned.chmod(0o640)
         with self.assertRaises(ConfigError) as caught:
             self.pinned_queue().start()
-        self.assertIn("sole member", str(caught.exception))
+        self.assertIn("mode", str(caught.exception))
 
     def test_a_key_outside_the_list_refuses(self) -> None:
         import hashlib
 
         text = self.pinned_text + "[core]\n\tfsmonitor = /bin/true\n"
-        self.pinned.chmod(0o640)
+        self.pinned.chmod(0o644)
         self.pinned.write_text(text)
         with self.assertRaises(ConfigError) as caught:
             self.pinned_queue(digest=hashlib.sha256(text.encode()).hexdigest()).start()
@@ -1691,7 +1697,7 @@ class ManagedHooksDriftTest(FlagDriftTest):
                                            pinned_git_config_sha256=self.digest,
                                            signing_key_sha256=self.key_sha)
         queue.trusted_owners = (0, os.getuid())
-        queue.group_members = lambda gid: set(self.members)
+        queue.trusted_group = os.getgid()
         return queue
 
     def pin_flags(self) -> str:
@@ -1813,3 +1819,19 @@ class UnitShapesTest(FlagDriftTest):
             "[Service]\nExecStart=\nExecStart=/usr/bin/env /p/python -m landing_queue.cli "
             f"run \\\n    {flags}\n")
         self.drift_queue(unit).start()
+
+
+class OpenPgpFormTest(PinnedGitConfigStartTest):
+    def test_the_openpgp_form_refuses_this_queue_s_start(self) -> None:
+        import hashlib
+
+        text = self.pinned_text.replace(f"\tsigningkey = {self.key}\n",
+                                        "\tsigningkey = " + "A" * 40 + "\n")
+        start = text.index('[gpg]\n\tformat = ssh')
+        gpg = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-gnupg-2.4.7/bin/gpg"
+        text = text[:start] + f"[gpg]\n\tprogram = {gpg}\n"
+        self.pinned.write_text(text)
+        queue = self.pinned_queue(digest=hashlib.sha256(text.encode()).hexdigest())
+        with self.assertRaises(ConfigError) as caught:
+            queue.start()
+        self.assertIn("SSH", str(caught.exception))
