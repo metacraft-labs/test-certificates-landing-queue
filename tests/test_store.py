@@ -8,6 +8,7 @@ working tree or index. Uses real git repositories; nothing is mocked.
 from __future__ import annotations
 
 import os
+import shutil
 import threading
 import unittest
 from unittest import mock
@@ -311,3 +312,58 @@ class SwitchOffCommitsTest(unittest.TestCase):
         raw = git(self.checkout, "cat-file", "commit", git(self.checkout, "rev-parse", "origin/main"))
         self.assertIn("author Someone <someone@example.invalid>", raw)
         self.assertIn("committer Someone <someone@example.invalid>", raw)
+
+
+@unittest.skipUnless(shutil.which("ssh-keygen"), "ssh-keygen is not on PATH")
+class SignedStoreTest(unittest.TestCase):
+    """With a signer (the switch on), the store's commits are signed with
+    the queue's key and verified before the push; a signing failure pushes
+    nothing and is never made unsigned."""
+
+    setUp_store = RecordStoreTest.setUp
+
+    def setUp(self) -> None:
+        import hashlib
+        import subprocess
+
+        from landing_queue.signing import Signer
+
+        self.setUp_store()
+        keys = self.scratch.root / "keys"
+        keys.mkdir(mode=0o700)
+        key = keys / "queue"
+        subprocess.run([shutil.which("ssh-keygen"), "-q", "-t", "ed25519", "-N", "", "-f",
+                        str(key)], check=True)
+        pub_sha = hashlib.sha256(Path(f"{key}.pub").read_bytes().split()[1]).hexdigest()
+        self.signer = Signer(key, Path(shutil.which("ssh-keygen")), "queue@example.invalid",
+                             pub_sha)
+        self.broken = Signer(key, Path("/bin/false"), "queue@example.invalid", pub_sha)
+
+    def test_a_store_commit_is_signed_and_verifies(self) -> None:
+        store = RecordStore(self.checkout, branch="main", signer=self.signer)
+        store.update("f", lambda old: b"1", "one")
+        head = git(self.checkout, "rev-parse", "origin/main")
+        self.assertIn("gpgsig", git(self.checkout, "cat-file", "commit", head))
+        self.signer.verify(self.checkout, head)
+
+    def test_a_swapped_key_file_signs_but_is_refused_before_the_push(self) -> None:
+        import subprocess
+
+        store = RecordStore(self.checkout, branch="main", signer=self.signer)
+        store.update("f", lambda old: b"1", "one")
+        before = git(self.checkout, "ls-remote", "origin", "refs/heads/main")
+        # Another key put where the pinned one was.
+        for suffix in ("", ".pub"):
+            Path(f"{self.signer.key}{suffix}").unlink()
+        subprocess.run([shutil.which("ssh-keygen"), "-q", "-t", "ed25519", "-N", "", "-f",
+                        str(self.signer.key)], check=True)
+        with self.assertRaises(StoreError):
+            store.update("f", lambda old: b"2", "two")
+        self.assertEqual(git(self.checkout, "ls-remote", "origin", "refs/heads/main"), before)
+
+    def test_a_signing_failure_pushes_nothing(self) -> None:
+        before = git(self.checkout, "ls-remote", "origin", "refs/heads/main")
+        store = RecordStore(self.checkout, branch="main", signer=self.broken)
+        with self.assertRaises(StoreError):
+            store.update("f", lambda old: b"1", "one")
+        self.assertEqual(git(self.checkout, "ls-remote", "origin", "refs/heads/main"), before)

@@ -46,6 +46,7 @@ from typing import Any, TypeVar
 
 from landing_queue import gitcmd, hookset
 from landing_queue.refguard import guard_ref_move
+from landing_queue.signing import Signer, SigningError
 from landing_queue.processes import ProcessIdentity, is_gone, local_identity
 from landing_queue.refnames import is_branch_name
 
@@ -134,7 +135,8 @@ class RecordStore:
 
     def __init__(self, checkout: Path, branch: str, remote: str = "origin",
                  timeout: float = gitcmd.DEFAULT_TIMEOUT,
-                 managed_hooks: hookset.Manifest | None = None) -> None:
+                 managed_hooks: hookset.Manifest | None = None,
+                 signer: Signer | None = None) -> None:
         if not is_branch_name(branch):
             raise StoreError(f"{branch!r} is not a branch name")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", remote):
@@ -145,6 +147,9 @@ class RecordStore:
         self.timeout = timeout
         # With a manifest, the clone's hooks must be exactly the store set.
         self.managed_hooks = managed_hooks
+        # The queue's signer with the switch on: every store commit is
+        # signed and verified before it is pushed; None: unsigned.
+        self.signer = signer
 
     def _guard(self) -> None:
         """Refuse to move a ref in a clone that fails the check before a
@@ -306,11 +311,7 @@ class RecordStore:
         made = gitcmd.run(self.checkout, "mktree", input_bytes=f"100644 blob {blob}\t{filename}\n".encode())
         if made.returncode != 0:
             raise StoreError(f"cannot store {filename}: {gitcmd.text(made.stderr)}")
-        identity = gitcmd.queue_commit_env(self.checkout)
-        return gitcmd.git(
-            self.checkout, "commit-tree", "--no-gpg-sign", gitcmd.text(made.stdout), "-m", message,
-            extra_env=identity,
-        )
+        return self._make_commit(gitcmd.text(made.stdout), [], message)
 
     @_store_errors
     def read(self, path: str) -> bytes | None:
@@ -383,7 +384,6 @@ class RecordStore:
 
     def _commit(self, parent: str | None, path: str, content: bytes | None, message: str) -> str:
         """A commit on ``parent`` with ``path`` set to ``content``, built in a private index."""
-        identity = gitcmd.queue_commit_env(self.checkout)
         with tempfile.TemporaryDirectory(prefix="landing-queue-index-") as directory:
             env = {"GIT_INDEX_FILE": str(Path(directory) / "index")}
             if parent is not None:
@@ -402,10 +402,28 @@ class RecordStore:
                 if done.returncode != 0:
                     raise StoreError(f"cannot store {path}: {gitcmd.text(done.stderr)}")
             tree = gitcmd.git(self.checkout, "write-tree", extra_env=env)
-        args = ["commit-tree", "--no-gpg-sign", tree, "-m", message]
-        if parent is not None:
-            args[2:2] = ["-p", parent]
-        return gitcmd.git(self.checkout, *args, extra_env=identity)
+        return self._make_commit(tree, ["-p", parent] if parent is not None else [], message)
+
+    def _make_commit(self, tree: str, parents: list[str], message: str) -> str:
+        """Make one of the store's commits: signed with the queue's key and
+        verified against it when the store has a signer (the switch on),
+        else unsigned with the user's configuration isolated.
+
+        Raises:
+            StoreError: signing or its verification failed; the commit is
+                never made unsigned instead.
+        """
+        identity = gitcmd.queue_commit_env(self.checkout)
+        if self.signer is None:
+            return gitcmd.git(self.checkout, "commit-tree", "--no-gpg-sign", tree, *parents,
+                              "-m", message, extra_env=identity)
+        try:
+            commit = self.signer.commit_tree(self.checkout, tree, [*parents, "-m", message],
+                                             extra_env=identity)
+            self.signer.verify(self.checkout, commit)
+        except SigningError as error:
+            raise StoreError(f"the record store's commit: {error}") from error
+        return commit
 
 
 def _hooked_push(checkout: Path, *args: str, timeout: float):
