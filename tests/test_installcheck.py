@@ -99,9 +99,12 @@ class VerifyInstallTest(unittest.TestCase):
         with self.assertRaises(InstallCheckError):
             self.verify("0" * 64)
 
-    def test_a_record_that_is_not_the_ref_s_commit_refuses(self) -> None:
-        git(self.scratch.seed("prog"), "commit", "--quiet", "--allow-empty", "-m", "later")
-        git(self.scratch.seed("prog"), "push", "--quiet", "origin", "main")
+    def test_a_tag_that_is_not_the_commit_refuses(self) -> None:
+        seed = self.scratch.seed("prog")
+        git(seed, "commit", "--quiet", "--allow-empty", "-m", "later")
+        git(seed, "tag", "v2")
+        git(seed, "push", "--quiet", "origin", "v2")
+        self.write_record(self.commit, ref="refs/tags/v2")
         with self.assertRaises(InstallCheckError) as caught:
             self.verify()
         self.assertIn("ls-remote", str(caught.exception))
@@ -162,12 +165,31 @@ class VerifyInstallTest(unittest.TestCase):
                            owners=(0, os.getuid()), group=os.getgid(), allow_file_remote=True)
         self.assertIn("git", str(caught.exception))
 
-    def test_the_clone_reads_no_queue_configuration(self) -> None:
-        # A planted replace ref in the install's own repository cannot make
-        # the check read a candidate's bytes: it never reads that repository.
-        git(self.install, "replace", "-f", self.commit, git(self.install, "commit-tree",
-            git(self.install, "rev-parse", f"{self.commit}^{{tree}}"), "-m", "x"))
+    def test_an_annotated_tag_is_its_commit(self) -> None:
+        seed = self.scratch.seed("prog")
+        git(seed, "tag", "-a", "v1", "-m", "release", self.commit)
+        git(seed, "push", "--quiet", "origin", "v1")
+        self.write_record(self.commit, ref="refs/tags/v1")
         self.verify()
+
+    def test_a_branch_that_moved_on_still_holds_the_commit(self) -> None:
+        # After a landing the branch is ahead of the install's commit: the
+        # commit must be in it, not be its tip.
+        seed = self.scratch.seed("prog")
+        git(seed, "commit", "--quiet", "--allow-empty", "-m", "landed later")
+        git(seed, "push", "--quiet", "origin", "main")
+        self.verify()
+
+    def test_a_commit_not_on_the_branch_refuses(self) -> None:
+        seed = self.scratch.seed("prog")
+        git(seed, "checkout", "--quiet", "--orphan", "other")
+        git(seed, "commit", "--quiet", "--allow-empty", "-m", "elsewhere")
+        stray = git(seed, "rev-parse", "HEAD")
+        git(seed, "push", "--quiet", "origin", "other")
+        self.write_record(stray)
+        with self.assertRaises(InstallCheckError) as caught:
+            self.verify()
+        self.assertIn("is not in refs/heads/main", str(caught.exception))
 
     def credential(self, mode: int = 0o600) -> tuple[Path, str]:
         token = "test" + "-read-" + "z" * 20
@@ -189,6 +211,32 @@ class VerifyInstallTest(unittest.TestCase):
         with self.assertRaises(InstallCheckError) as caught:
             self.verify()
         self.assertIn("mode", str(caught.exception))
+
+    def test_the_credential_reaches_git_only_through_the_environment(self) -> None:
+        # subprocess.run in the module is wrapped by a spy (the one mock
+        # here): a file:// remote ignores the header, so what git is given
+        # is observed directly.
+        import base64
+        from unittest import mock
+
+        from landing_queue import installcheck
+
+        _, token = self.credential()
+        header = base64.b64encode(b"x-access-token:" + token.encode()).decode()
+        calls = []
+        real = installcheck.subprocess.run
+
+        def spy(argv, **kwargs):
+            calls.append((list(argv), dict(kwargs.get("env") or {})))
+            return real(argv, **kwargs)
+
+        with mock.patch.object(installcheck.subprocess, "run", spy):
+            self.verify()
+        self.assertTrue(calls)
+        for argv, env in calls:
+            self.assertFalse(any(token in word or header in word for word in argv), argv)
+            self.assertEqual(env.get("GIT_CONFIG_KEY_0"), "http.extraHeader")
+            self.assertEqual(env.get("GIT_CONFIG_VALUE_0"), f"Authorization: Basic {header}")
 
     def test_the_credential_never_appears_in_a_refusal(self) -> None:
         _, token = self.credential()

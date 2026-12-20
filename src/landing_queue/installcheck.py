@@ -65,8 +65,9 @@ _MAX_BYTES = 64 * 1024
 
 _KEYS = ("commit", "remote", "ref")
 _REF = re.compile(r"refs/(?:heads|tags)/[A-Za-z0-9._/-]+")
-#: The longest the clone and the listing may take, in seconds.
-TIMEOUT = 600
+#: The longest one git command may take, in seconds: well inside the
+#: unit's start timeout.
+TIMEOUT = 90
 
 
 class InstallCheckError(Exception):
@@ -366,15 +367,34 @@ def verify_install(install: Path, record_path: Path, record_sha256: str, work_ro
                                         f"{done.stderr.decode('utf-8', 'replace').strip()}")
             return done.stdout.decode("utf-8", "replace")
 
-        listed = run("ls-remote", "--end-of-options", record.remote, record.ref).split()
-        found = listed[0] if len(listed) >= 2 and listed[1] == record.ref else None
-        if found != record.commit:
-            raise InstallCheckError(f"ls-remote gives {found or 'nothing'} for {record.ref}, "
-                                    f"not the recorded {record.commit}")
+        tag = record.ref.startswith("refs/tags/")
+        refs: dict[str, str] = {}
+        for line in run("ls-remote", "--end-of-options", record.remote, record.ref,
+                        f"{record.ref}^{{}}").splitlines():
+            object_id, _, name = line.partition("\t")
+            refs[name] = object_id
+        if tag:
+            # An annotated tag names a tag object; its commit is the peeled
+            # entry.
+            found = refs.get(f"{record.ref}^{{}}", refs.get(record.ref))
+            if found != record.commit:
+                raise InstallCheckError(f"ls-remote gives {found or 'nothing'} for "
+                                        f"{record.ref}, not the recorded {record.commit}")
+        elif record.ref not in refs:
+            raise InstallCheckError(f"ls-remote gives nothing for {record.ref}")
         clone = scratch / "clone.git"
         run("init", "--quiet", "--bare", str(clone))
         run("fetch", "--quiet", "--no-tags", "--end-of-options", record.remote,
             f"{record.ref}:refs/install", cwd=clone)
+        if not tag:
+            # A branch moves on after each landing: the recorded commit must
+            # be in it, not be its tip.
+            contained = subprocess.run(
+                [str(git), "merge-base", "--is-ancestor", record.commit, "refs/install"],
+                cwd=clone, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                timeout=TIMEOUT)
+            if contained.returncode != 0:
+                raise InstallCheckError(f"{record.commit} is not in {record.ref}")
         tree: dict[str, tuple[str, str]] = {}
         for line in run("ls-tree", "-r", "-z", "--full-tree", record.commit,
                         cwd=clone).split("\0"):
