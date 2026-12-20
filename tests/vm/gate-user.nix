@@ -289,7 +289,7 @@ pkgs.testers.runNixOSTest {
     )
 
     with subtest("1. sudo shape: sudo itself allows exactly 'run <id>'"):
-        version = machine.succeed("sudo --version | head -1")
+        version = machine.succeed("sudo --version").splitlines()[0]
         release = re.search(r"(\d+)\.(\d+)\.(\d+)", version)
         assert release is not None, f"no sudo version in {version!r}"
         expect("sudo is 1.9.10 or later", tuple(int(x) for x in release.groups()) >= (1, 9, 10),
@@ -394,7 +394,7 @@ pkgs.testers.runNixOSTest {
             "chmod 0644 /etc/landing-queue/install.record",
         )
         record_sha = machine.succeed(
-            "sha256sum /etc/landing-queue/install.record | cut -d' ' -f1").strip()
+            "sha256sum /etc/landing-queue/install.record").split()[0]
         # The queue's dedicated SSH signing key, and the pinned configuration
         # that names it.
         machine.succeed(
@@ -416,7 +416,7 @@ pkgs.testers.runNixOSTest {
         machine.succeed(f"cat > /etc/landing-queue/gitconfig <<'EOF'\n{gitconfig}EOF",
                         "chmod 0644 /etc/landing-queue/gitconfig")
         config_sha = machine.succeed(
-            "sha256sum /etc/landing-queue/gitconfig | cut -d' ' -f1").strip()
+            "sha256sum /etc/landing-queue/gitconfig").split()[0]
         # The gate checkout (a clone of an origin out of the gate's reach)
         # and the record store.
         machine.succeed(
@@ -572,13 +572,15 @@ pkgs.testers.runNixOSTest {
     with subtest("6. a planted attempt link is recorded and replaced"):
         as_gate("rm -rf ${gateRoot}/attempt && mkdir ${gateRoot}/decoy && "
                 "ln -s ${gateRoot}/decoy ${gateRoot}/attempt")
-        events_before = machine.succeed("ls ${exchange}/events | wc -l").strip()
+        before = set(machine.succeed("ls -A ${exchange}/events").split())
         outcome, out = call("prepare")
         expect("prepare recovers the attempt directory", outcome, "passed", out)
         machine.succeed("test -d ${gateRoot}/attempt && test ! -L ${gateRoot}/attempt",
                         "test -d ${gateRoot}/decoy")
-        events = machine.succeed("cat ${exchange}/events/* 2>/dev/null")
-        expect("an event names the planted link", "planted-entry symlink" in events, True, events)
+        new = sorted(set(machine.succeed("ls -A ${exchange}/events").split()) - before)
+        expect("this prepare recorded exactly one event", len(new), 1, " ".join(new))
+        events = machine.succeed(f"cat ${exchange}/events/{new[0]}")
+        expect("it names the planted link", "planted-entry symlink" in events, True, events)
 
     with subtest("8. install: per-entry ownership with real users"):
         check = (
@@ -624,7 +626,8 @@ pkgs.testers.runNixOSTest {
         outcome, out = call("canary")
         expect("the canary passes on this systemd", outcome, "passed", out)
         verdicts = machine.succeed("ls ${exchange}/verdict")
-        line = machine.succeed("cat ${exchange}/verdict/$(ls -t ${exchange}/verdict | head -1)")
+        newest = machine.succeed("ls -t ${exchange}/verdict").split()[0]
+        line = machine.succeed(f"cat ${exchange}/verdict/{newest}")
         expect("its verdict is the canary's", " passed canary 0 " in line, True, line + verdicts)
         expect("no arguments file stays", machine.succeed("ls -A ${exchange}/args").strip(), "")
   '';
