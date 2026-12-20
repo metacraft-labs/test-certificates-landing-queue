@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import io
+import shutil
+import tempfile
 from pathlib import Path
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -170,3 +172,52 @@ class CliTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StepManagedHooksTest(unittest.TestCase):
+    """The step parses --managed-hooks into its request.
+
+    run_step is replaced by a spy (the one mock here): the test is about
+    the request the command line builds, not about gating, which the gate
+    tests cover with real repositories.
+    """
+
+    def setUp(self) -> None:
+        self.dir = Path(tempfile.mkdtemp(prefix="landing-queue-cli-"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def request_for(self, *extra: str):
+        from unittest import mock
+
+        from landing_queue import cli, gate
+
+        seen = []
+
+        def spy(request, status, **kwargs):
+            seen.append(request)
+            return gate.GateOutcome(gate.QUEUE_ERROR, "test", "spy")
+
+        argv = ["step", "--checkout", str(self.dir), "--tip", "a" * 40, "--base", "b" * 40,
+                "--branch", "main", "--url", "https://h.example/r.git",
+                "--state-dir", str(self.dir / "state"), "--status", str(self.dir / "status"),
+                "--log", str(self.dir / "log"), "--scratch", str(self.dir / "scratch"), *extra]
+        with mock.patch.object(gate, "run_step", spy), mock.patch.object(gate, "become_subreaper"):
+            try:
+                cli._step(cli._parser().parse_args(argv))
+            except SystemExit:
+                pass
+        return seen
+
+    def test_the_manifest_reaches_the_request(self) -> None:
+        from landing_queue import hookset
+
+        manifest = self.dir / "managed-hooks"
+        manifest.write_text("product pre-push " + "a" * 64 + "\n")
+        seen = self.request_for("--managed-hooks", str(manifest))
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0].managed_hooks, hookset.parse_manifest(manifest))
+
+    def test_without_it_the_request_has_none(self) -> None:
+        seen = self.request_for()
+        self.assertEqual(len(seen), 1)
+        self.assertIsNone(seen[0].managed_hooks)

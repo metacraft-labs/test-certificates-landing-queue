@@ -1256,6 +1256,9 @@ class HooksCheckSwitchTest(LoopFixture):
         self.assertEqual(queue._status["hooks_check"], f"on: {manifest}")
         self.assertFalse(any("check is OFF" in line for line in self.logged))
         self.assertEqual(queue.store.managed_hooks, queue.manifest)
+        # Both fetches into the gate checkout carry it.
+        self.assertIs(queue._fetch_tips.keywords["managed_hooks"], queue.manifest)
+        self.assertIs(queue._fetch_commits.keywords["managed_hooks"], queue.manifest)
         from landing_queue.plugin import load_plugin
         git(self.gate, "fetch", "--quiet", "origin")
         plugin = load_plugin(self.gate, git(self.gate, "rev-parse", "origin/main"))
@@ -1263,6 +1266,35 @@ class HooksCheckSwitchTest(LoopFixture):
         runner._scratch = self.root / "scratch"  # set by a run; the argv names it
         argv = runner._step_argv("a" * 40, "b" * 40, "u", self.root / "s", self.root / "l")
         self.assertEqual(argv[argv.index("--managed-hooks") + 1], str(manifest))
+
+    def test_a_round_fetches_no_tip_into_a_checkout_failing_the_manifest(self) -> None:
+        # The manifest lists a hook the gate checkout does not have, so the
+        # round's fetch refuses before any candidate tip reaches it.
+        from landing_queue.collect import TIPS_NAMESPACE
+
+        import hashlib
+
+        self.branch("a")
+        # The store's clone passes (its hooks, as they are), so only the
+        # gate checkout fails: a check that refused at the store first
+        # would leave the round's fetch untested.
+        hooks = Path(git(self.records, "rev-parse", "--path-format=absolute", "--git-path",
+                         "hooks"))
+        lines = [f"store {path.name} {hashlib.sha256(path.read_bytes()).hexdigest()}\n"
+                 for path in sorted(hooks.iterdir())
+                 if path.is_file() and os.access(path, os.X_OK)]
+        manifest = self.root / "managed-hooks"
+        manifest.write_text("".join(lines) + "product pre-push " + "a" * 64 + "\n")
+        queue = self.queue(LANDING_MANAGED_HOOKS=str(manifest))
+        queue.start()
+        before = self.origin_main()
+        logged = len(self.logged)
+        queue.round()
+        self.assertEqual(self.origin_main(), before)
+        refs = git(self.gate, "for-each-ref", "--format=%(refname)", TIPS_NAMESPACE)
+        self.assertEqual(refs, "")
+        self.assertTrue(any("gate checkout is not as the queue left it" in line
+                            for line in self.logged[logged:]), self.logged[logged:])
 
     def test_a_malformed_manifest_refuses(self) -> None:
         manifest = self.root / "managed-hooks"

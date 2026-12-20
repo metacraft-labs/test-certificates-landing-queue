@@ -58,6 +58,7 @@ program checkout runs, the target checkout is gated (:class:`InstanceConfig`).
 
 from __future__ import annotations
 
+import functools
 import os
 import dataclasses
 import re
@@ -487,6 +488,10 @@ class Queue:
             except hookset.HookSetError as error:
                 raise ConfigError(str(error)) from error
         self.store = RecordStore(config.store, branch=branch, managed_hooks=self.manifest)
+        # The fetches into the gate checkout, bound to the manifest once, so
+        # no call can leave it out.
+        self._fetch_tips = functools.partial(fetch_tips, managed_hooks=self.manifest)
+        self._fetch_commits = functools.partial(fetch_commits, managed_hooks=self.manifest)
         self.state_path = config.state_dir / "state.json"
         self.state = QueueState()
         self.identity = local_identity()
@@ -879,13 +884,13 @@ class Queue:
         self._prune(entries)
         sessions = {item.branch: item.session for item in entries}
         now_dt = datetime.fromtimestamp(now, timezone.utc)
-        tips = fetch_tips(config.checkout, [item.branch for item in entries], config.remote,
-                          managed_hooks=self.manifest)
+        tips = self._fetch_tips(config.checkout, [item.branch for item in entries],
+                                config.remote)
         collected = collect(config.checkout, entries, tips, landing_tip, self.state.previous,
                             self.state.arrivals, now_dt, config.max_staleness)
         if collected.missing:
-            fetch_commits(config.checkout, list(collected.missing.values()), config.remote,
-                          managed_hooks=self.manifest)
+            self._fetch_commits(config.checkout, list(collected.missing.values()),
+                                config.remote)
             collected = collect(config.checkout, entries, tips, landing_tip,
                                 self.state.previous, self.state.arrivals, now_dt,
                                 config.max_staleness)
