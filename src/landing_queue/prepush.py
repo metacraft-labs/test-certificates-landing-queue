@@ -394,13 +394,29 @@ def check_push(
     store_dir = hookenv.find_store(environ)
     remedy = (f"set LANDING_STORE to a clone of the record store"
               f"{' (' + plugin.store_hint + ')' if plugin.store_hint else ''}")
+    configured = bool(environ.get("LANDING_STORE", ""))
+    if store_dir is None and configured:
+        # Configured but not there: an unknown, not a pass.
+        say(f"cannot read the record store ({environ['LANDING_STORE']} is not a clone): "
+            "the push is refused, since whether this branch is the queue's cannot be told")
+        return 1
+    if store_dir is None and exempt_instances(environ):
+        # The queue names its own store on every push it makes; its push
+        # never takes the developer's path below.
+        say("the queue's own push names no record store (LANDING_STORE): refused")
+        return 1
     if store_dir is None:
-        say(f"no record store found, so direct mode is assumed and R1 is not checked: {remedy}")
+        # Absent altogether: a developer's push goes through, and the queue
+        # checks the branch again, authoritatively, at admission.
+        say(f"WARNING: no record store is configured (LANDING_STORE is unset), so direct "
+            f"mode is assumed and R1 is not checked here; the queue checks it at "
+            f"admission. {remedy}")
     else:
         store_ref = hookenv.store_branch(store_dir, environ)
         if store_ref is None:
-            say(f"cannot tell the record store's branch at {store_dir} (set "
-                "LANDING_STORE_BRANCH): direct mode is assumed and R1 is not checked")
+            say(f"cannot read the record store: its branch at {store_dir} cannot be told "
+                "(set LANDING_STORE_BRANCH); the push is refused")
+            return 1
         else:
             try:
                 view = _read_store(store_dir, store_ref, repo, branches,

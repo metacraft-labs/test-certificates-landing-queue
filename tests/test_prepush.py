@@ -274,8 +274,9 @@ class ModeTest(HookFixture):
         self.push("feat")
         git(self.work, "reset", "--quiet", "--hard", "HEAD~1")
         self.commit("g.txt")
-        # A rewrite of a registered branch, but no store to say so.
-        done = self.push("+feat", env={"LANDING_STORE": str(self.root / "no-store")})
+        # A rewrite of a registered branch, but no store configured to say
+        # so (LANDING_STORE unset; one configured but missing refuses).
+        done = self.push("+feat", env={"LANDING_STORE": ""})
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("no record store", done.stderr)
         self.assertIn("https://example.invalid/records.git", done.stderr)
@@ -315,6 +316,37 @@ class ModeTest(HookFixture):
         self.commit("a.txt")
         self.push("HEAD:main")
         self.assertEqual(git(self.records, "for-each-ref", "refs/landing-queue/store/"), "")
+
+    def test_an_absent_store_allows_a_developer_push_with_a_warning(self) -> None:
+        # No store configured at all: the queue re-checks at admission, so
+        # a developer's push goes through, saying loudly what is missing.
+        self.commit("a.txt")
+        done = self.push("HEAD:main", env={"LANDING_STORE": ""})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("no record store is configured", done.stderr)
+
+    def test_a_configured_store_that_is_not_a_clone_is_refused(self) -> None:
+        self.commit("a.txt")
+        done = self.push("HEAD:main", env={"LANDING_STORE": str(self.root / "no-such-store")})
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("cannot read the record store", done.stderr)
+
+    def test_a_store_whose_branch_cannot_be_told_is_refused(self) -> None:
+        # The store exists, but on no branch and with none named: unreadable.
+        git(self.records, "checkout", "--quiet", "--detach")
+        git(self.records, "remote", "set-head", "origin", "--delete")
+        self.commit("a.txt")
+        done = self.push("HEAD:main", env={"LANDING_STORE_BRANCH": ""})
+        self.assertNotEqual(done.returncode, 0, done.stderr)
+        self.assertIn("cannot be told", done.stderr)
+
+    def test_the_queue_s_own_push_without_its_store_is_refused(self) -> None:
+        # The queue names its instance; it must also name its store.
+        self.commit("a.txt")
+        done = self.push("HEAD:main", env={"LANDING_STORE": "",
+                                           "LANDING_QUEUE_HOLD_INSTANCE": "gate@test"})
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("the queue's own push", done.stderr)
 
     def test_a_store_that_is_a_linked_worktree_is_refused(self) -> None:
         # A linked worktree shares its common directory (objects, refs,
