@@ -251,5 +251,35 @@ class CallerTest(FilesTest):
         self.assertEqual(list((self.state / "commands").iterdir()), [])
 
 
+class HookWrapperTest(unittest.TestCase):
+    """The queue's hook wrapper: one exec of env -i, then sudo."""
+
+    ID = "a" * 40 + "-" + "b" * 32
+    GOOD = dict(shell=Path("/nix/store/x-bash/bin/sh"), env_program=Path("/nix/store/y-coreutils/bin/env"),
+                sudo=Path("/run/wrappers/bin/sudo"),
+                launcher=Path("/var/lib/landing-queue-root/bin/gaterun"))
+
+    def test_the_wrapper_is_one_exec_of_env_minus_i(self) -> None:
+        self.assertEqual(
+            gatecall.hook_wrapper(command_id=self.ID, **self.GOOD),
+            "#!/nix/store/x-bash/bin/sh\nexec /nix/store/y-coreutils/bin/env -i "
+            "/run/wrappers/bin/sudo -n /var/lib/landing-queue-root/bin/gaterun run " + self.ID
+            + "\n")
+
+    def test_what_the_line_cannot_hold_is_refused(self) -> None:
+        for key, value in (("env_program", Path("env")), ("sudo", Path("/run/x y/sudo")),
+                           ("launcher", Path("/var/$HOME/gaterun")),
+                           ("launcher", Path("/var/lib/../gaterun")),
+                           ("sudo", Path("/run/`x`/sudo")), ("shell", Path("/bin/bash")),
+                           ("shell", Path("sh"))):
+            with self.subTest(key=key, value=value):
+                with self.assertRaises(GateCallError):
+                    gatecall.hook_wrapper(command_id=self.ID, **{**self.GOOD, key: value})
+        for command_id in ("a" * 40, self.ID + " x", self.ID.upper(), "; rm -rf /"):
+            with self.subTest(command_id=command_id):
+                with self.assertRaises(GateCallError):
+                    gatecall.hook_wrapper(command_id=command_id, **self.GOOD)
+
+
 if __name__ == "__main__":
     unittest.main()

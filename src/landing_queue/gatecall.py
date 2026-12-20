@@ -253,6 +253,41 @@ class Caller:
         return self.call("canary", NO_COMMIT, NO_COMMIT, {}, "", run)
 
 
+#: A path a hook wrapper may name: absolute, plain characters only, so that
+#: nothing in the line is expanded, split or quoted by the shell.
+_PLAIN_PATH = re.compile(r"/[A-Za-z0-9._+@/-]+")
+
+
+def hook_wrapper(shell: Path, env_program: Path, sudo: Path, launcher: Path,
+                 command_id: str) -> str:
+    """The text of one of the queue's hook wrappers: the hook
+    the queue's own landing push runs, which hands it to the root runner.
+
+    git runs a hook with the push's environment, which carries the queue's
+    credentials (its home, its credential helper's configuration, any
+    askpass), so the wrapper's one command is ``env -i`` first: sudo and
+    the runner get none of it, and the runner runs the hook as the gate
+    user. ``exec`` keeps the hook's standard input (the refs being pushed)
+    for the runner and drops git's arguments, which the sudo rule would
+    refuse. The shell must be named ``sh``: as ``sh``, bash reads no
+    ``BASH_ENV`` before the ``exec``.
+
+    Raises:
+        GateCallError: a path is not absolute and plain, the shell is not
+            an ``sh``, or the id is not a command id.
+    """
+    for name, path in (("shell", shell), ("env", env_program), ("sudo", sudo),
+                       ("launcher", launcher)):
+        if _PLAIN_PATH.fullmatch(str(path)) is None or ".." in str(path).split("/"):
+            raise GateCallError(f"the hook wrapper's {name} {str(path)!r} is not an absolute "
+                                "path of plain characters")
+    if Path(shell).name != "sh":
+        raise GateCallError(f"the hook wrapper's shell {shell} is not an sh")
+    if _ID.fullmatch(command_id) is None:
+        raise GateCallError(f"{command_id!r} is not a command id")
+    return f"#!{shell}\nexec {env_program} -i {sudo} -n {launcher} run {command_id}\n"
+
+
 __all__ = ["COMMANDS_SCHEMA", "Caller", "GateCallError", "NO_COMMIT", "OUTCOMES",
-           "VERDICT_SCHEMA", "Verdict", "new_id", "parse_verdict", "read_verdict",
-           "remove_commands", "sudo_path", "write_commands"]
+           "VERDICT_SCHEMA", "Verdict", "hook_wrapper", "new_id", "parse_verdict",
+           "read_verdict", "remove_commands", "sudo_path", "write_commands"]

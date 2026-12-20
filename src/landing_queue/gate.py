@@ -1190,6 +1190,34 @@ def _unverified_queue_commits(request: StepRequest) -> list[str]:
     return problems
 
 
+def hooked_push(hooks: str | Path, *args: str) -> list[str]:
+    """git's arguments for a landing push with its hooks from ``hooks``: the
+    one place the landing pushes name their hooks directory, so a check
+    cannot point ``core.hooksPath`` elsewhere and no push runs without its
+    hooks. The step's push gives the managed hooks captured before the
+    check; the queue's own push gives its hook wrappers."""
+    return ["-c", f"core.hooksPath={hooks}", "push", *args]
+
+
+def hook_wrappers_problem(directory: Path | None) -> str | None:
+    """Why ``directory`` cannot be the queue push's hook wrappers, or
+    ``None``: it must be given, be a real directory (never a link) and hold
+    a real ``pre-push`` file. An empty or missing one would let the push
+    run with no hook at all."""
+    if directory is None:
+        return "no hook wrappers are given"
+    try:
+        info = os.lstat(directory)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            return f"the hook wrappers {directory} are not a real directory"
+        hook = os.lstat(directory / "pre-push")
+    except OSError as error:
+        return f"the hook wrappers {directory} cannot be read: {error}"
+    if not stat.S_ISREG(hook.st_mode):
+        return f"the hook wrappers {directory} hold no real pre-push file"
+    return None
+
+
 def _push_once(
     request: StepRequest,
     settings: GateSettings,
@@ -1211,9 +1239,9 @@ def _push_once(
                            "against its pinned signing key", lines=tuple(unverified))
     # The pinned hooks directory: a check cannot switch the pre-push gate
     # off by pointing core.hooksPath elsewhere.
-    argv = ["git", "-c", f"core.hooksPath={hooks}", "push", "--porcelain",
-            f"--force-with-lease={target}:{request.base}", request.url,
-            f"{request.tip}:{target}"]
+    argv = ["git", *hooked_push(hooks, "--porcelain",
+                                f"--force-with-lease={target}:{request.base}", request.url,
+                                f"{request.tip}:{target}")]
     # Each attempt's output goes to its own file, so nothing else writing
     # to the step log can change how the refusal is read.
     output_file = request.log.with_name(f"{request.log.name}.push-{attempt}")
@@ -2092,6 +2120,9 @@ class GateRunner:
         self.allow_file_urls = allow_file_urls
         # The managed-hooks manifest the step checks hooks against; None: off.
         self.managed_hooks: Path | None = None
+        # The switch on: the queue's hook wrappers, the only
+        # hooks its own landing push runs; None: that push refuses.
+        self.push_hooks: Path | None = None
         # The queue's record store, named to the landing push's hooks.
         self.store: Path | None = None
         # The queue's signer with the switch on; None: unsigned.
@@ -2545,9 +2576,11 @@ class GateRunner:
         :meth:`_amended` allows), its tree is the one the step reported, and
         every commit the queue made on the way from ``base`` verifies against
         the pinned key, all checked here just before the push. The push runs
-        no hook at all (an empty hooks directory of the queue's own): a hook
-        would read candidate content with the queue's credentials, and the
-        gate's verdict on this exact tip is what the push relies on.
+        its hooks only through the queue's hook wrappers (``push_hooks``):
+        each wrapper hands the hook to the root runner, which runs it as the
+        gate user with an empty environment, so no hook reads
+        candidate content with the queue's credentials. Without them the push
+        refuses as a queue error: it never runs with no hook at all.
 
         Before its first git command, the checkout's local configuration
         and hooks are read as data and must be on the allow-list: every git
@@ -2571,15 +2604,16 @@ class GateRunner:
         if outcome.tree is not None and tree != outcome.tree:
             return _with(outcome, kind=QUEUE_ERROR, detail="step",
                          message=f"{tip[:12]}'s tree is not the tree the gate judged")
-        no_hooks = self.work_dir / "no-hooks"
-        shutil.rmtree(no_hooks, ignore_errors=True)
-        no_hooks.mkdir(parents=True)
+        problem = hook_wrappers_problem(self.push_hooks)
+        if problem is not None:
+            return _with(outcome, kind=QUEUE_ERROR, detail="push-hooks",
+                         message=f"{tip[:12]} cannot be pushed: {problem}; the landing push "
+                                 "runs its hooks through the queue's hook wrappers or not at all")
         target = f"refs/heads/{self.branch}"
         try:
-            done = gitcmd.run(self.checkout, "-c", f"core.hooksPath={no_hooks}", "push",
-                              "--porcelain", f"--force-with-lease={target}:{base}",
-                              "--end-of-options", url, f"{tip}:{target}",
-                              timeout=REMOTE_TIMEOUT)
+            done = gitcmd.run(self.checkout, *hooked_push(
+                self.push_hooks, "--porcelain", f"--force-with-lease={target}:{base}",
+                "--end-of-options", url, f"{tip}:{target}"), timeout=REMOTE_TIMEOUT)
         except gitcmd.GitError as error:
             done = None
             failure = str(error)
