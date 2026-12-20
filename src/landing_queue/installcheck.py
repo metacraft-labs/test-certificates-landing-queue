@@ -4,8 +4,13 @@ commit of its remote.
 With the gate-user switch on, candidate code runs as the queue's own user
 while the switch is off, so it could have changed the program the next
 start loads, or the queue's checkouts it would be judged against. So, at
-each start, root (the unit's ``ExecStartPre=+``) checks the install
-against a **fresh clone** of the remote, never against a queue checkout,
+each start, root checks the install against a **fresh clone** of the
+remote, never against a queue checkout. It does so in a oneshot unit of
+its own that the queue's unit requires: no environment reaches it, where
+as the queue unit's ``ExecStartPre=+`` it would get the queue's instance
+file, whose variables (``LD_PRELOAD``) could run code as root. It also
+checks that the queue's instance files are root's before systemd loads
+them into the queue. The checkout is never trusted,
 where replace refs, planted loose objects or alternates could make git
 show a candidate's bytes:
 
@@ -52,8 +57,9 @@ import hmac
 import sys
 
 # This module is one self-contained file of the standard library alone:
-# root copies it out of the commit to a root-owned place and runs it with
-# python -I, so the check never loads code from the tree it checks. It
+# root runs a store copy of it with python -I -S (no user site, no
+# working directory, no PYTHON* variable, no site module and so no
+# sitecustomize), so the check never loads code from the tree it checks. It
 # therefore carries its own copies of the trusted read (landing_queue.trusted)
 # and the credential shapes (landing_queue.pinnedconfig).
 
@@ -332,7 +338,8 @@ def _git_env(home: Path, global_config: Path, credential: bytes | None) -> dict[
 
 def verify_install(install: Path, record_path: Path, record_sha256: str, work_root: Path,
                    git: Path, *, owners: tuple[int, ...] = (0,), group: int = 0,
-                   allow_file_remote: bool = False) -> None:
+                   allow_file_remote: bool = False,
+                   instance_files: tuple[Path, ...] = ()) -> None:
     """Refuse unless ``install`` is exactly the recorded commit; see the
     module notes. ``owners`` and ``group`` are root's in a deployment;
     ``allow_file_remote`` is for tests only.
@@ -348,8 +355,21 @@ def verify_install(install: Path, record_path: Path, record_sha256: str, work_ro
     # included: a directory above it that someone else can write would let
     # them swap the tree between this check and the queue's import, and an
     # install that is a link (never followed) could be re-pointed.
-    _require_root_owned(Path(os.path.abspath(install)), "the install", owners, directory=True)
+    # Named exactly as it is: an absolute, normalized path with no link on
+    # the way. abspath would resolve "link/.." in text while the kernel
+    # (and so the queue's import) follows the link.
+    if not os.path.isabs(install) or os.path.normpath(install) != str(install) \
+            or os.path.realpath(install) != str(install):
+        raise InstallCheckError(f"the install {install} must be named by its real, absolute, "
+                                "normalized path")
+    _require_root_owned(Path(install), "the install", owners, directory=True)
     _require_root_owned(Path(work_root), "the work root", owners, directory=True)
+    # The queue's instance files: systemd loads them into the queue's
+    # process before the queue can check them, so root checks them first.
+    for instance in instance_files:
+        if not os.path.isabs(instance):
+            raise InstallCheckError(f"the instance file {instance} must be an absolute path")
+        _require_root_owned(Path(instance), "the instance file", owners, directory=False)
     _require_root_owned(Path(os.path.realpath(git)), "git", owners, directory=False)
     try:
         record = parse_record(_read_root_file(record_path, record_sha256, owners=owners,
@@ -431,8 +451,9 @@ def verify_install(install: Path, record_path: Path, record_sha256: str, work_ro
 
 def main(argv: list[str] | None = None) -> int:
     """``installcheck.py verify-install --install DIR --record FILE
-    --install-record-sha256 HEX --work-root DIR --git PATH``: what root runs
-    from the unit (``python -I`` on a root-owned copy of this file). Exit 0
+    --install-record-sha256 HEX --work-root DIR --git PATH [--instance-file FILE]...``:
+    what root runs as the install-check unit's one command (``python -I -S``
+    on a store copy of this file, in a unit no environment reaches). Exit 0
     when the install is the recorded commit, 1 with the reason otherwise;
     never a traceback."""
     import argparse
@@ -443,10 +464,11 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("--install", "--record", "--work-root", "--git"):
         verify.add_argument(name, type=Path, required=True)
     verify.add_argument("--install-record-sha256", required=True)
+    verify.add_argument("--instance-file", type=Path, action="append", default=[])
     args = parser.parse_args(argv)
     try:
         verify_install(args.install, args.record, args.install_record_sha256, args.work_root,
-                       args.git)
+                       args.git, instance_files=tuple(args.instance_file))
     except (InstallCheckError, OSError, subprocess.SubprocessError) as error:
         print(f"landing-queue verify-install: {error}", file=sys.stderr)
         return 1

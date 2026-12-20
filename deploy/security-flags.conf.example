@@ -15,27 +15,25 @@
 # Not yet: until the queue makes the landing push itself, a start with the
 # pin flags (the switch on) refuses, saying so. Leave those two lines out
 # for now; --managed-hooks works today.
+[Unit]
+# With the switch on, root checks the install before every start in a unit
+# of its own (landing-queue-install-check@.service.example), which no
+# environment reaches: as this unit's ExecStartPre=+, the check would get
+# this unit's environment, the instance file's included. Requires= with
+# After= makes a failed check fail this start.
+Requires=landing-queue-install-check@%i.service
+After=landing-queue-install-check@%i.service
+
 [Service]
-# NOT YET: the install check below still loads its own code from the tree it
-# checks, so root must not run it; a queue started with it refuses. Leave it
-# commented out until the queue says otherwise.
-#
-# With the switch on, root first checks that the install is exactly the
-# recorded commit of its remote, from a fresh clone. Root runs a root-owned
-# copy of src/landing_queue/installcheck.py from that commit, with a Python
-# pinned by its store path and -I (no user site, no working directory, no
-# PYTHON* variables), so it loads nothing from the tree it checks.
-#WorkingDirectory=/
-#ExecStartPre=+/nix/store/<hash>-python3-<version>/bin/python3 -I -S /var/lib/landing-queue-root/installcheck.py verify-install \
-#    --install ${LANDING_PROGRAM} \
-#    --record /etc/landing-queue/install.record \
-#    --install-record-sha256 <the install record's sha256> \
-#    --work-root /var/lib/landing-queue-root/work \
-#    --git <the pinned git, by store path>
+# The queue's import path is the install's src only: -P keeps the working
+# directory off it, -s keeps the user site off it (a switch-on start refuses
+# either missing), and the python is named by its store path, never through
+# a variable an instance file could set.
+Environment=PYTHONPATH=<the install>/src
 ExecStart=
-# -s: the queue loads no user site (a switch-on start refuses otherwise).
-ExecStart=/usr/bin/env PYTHONPATH=${LANDING_PROGRAM}/src ${LANDING_PYTHON} -s -m landing_queue.cli run \
+ExecStart=/nix/store/<hash>-python3-<version>/bin/python3 -s -P -m landing_queue.cli run \
     --managed-hooks /etc/landing-queue/managed-hooks \
     --pinned-git-config /etc/landing-queue/gitconfig \
     --pinned-git-config-sha256 <the pinned configuration's sha256> \
-    --signing-key-sha256 <the signing public key's sha256>
+    --signing-key-sha256 <the signing public key's sha256> \
+    --install-check-unit landing-queue-install-check@%i.service

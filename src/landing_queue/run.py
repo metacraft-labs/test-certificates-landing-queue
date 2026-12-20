@@ -66,6 +66,7 @@ import re
 import shlex
 import signal
 import site
+import sys
 import socket
 import subprocess
 import stat
@@ -190,7 +191,10 @@ def _trusted_unit_text(path: Path, owners: tuple[int, ...]) -> str:
 
 
 #: The interpreter root runs the install check with: pinned by its store path.
-_PINNED_PYTHON = re.compile(r"/nix/store/[0-9a-z]{32}-python3[^/\s]*/bin/python3(?:\.\d+)?")
+# Only plain characters in the name: no "$" or "%" that systemd would expand.
+_PINNED_PYTHON = re.compile(r"/nix/store/[0-9a-z]{32}-python3[0-9A-Za-z+._-]*/bin/python3(?:\.\d+)?")
+#: Where busctl is looked for, by absolute path only (never through PATH).
+BUSCTL_PATHS = ("/run/current-system/sw/bin/busctl", "/usr/bin/busctl", "/bin/busctl")
 
 
 def _names_install_check(command: str) -> bool:
@@ -200,29 +204,55 @@ def _names_install_check(command: str) -> bool:
     return "verify-install" in command or "installcheck" in command
 
 
+#: The install check's options, each given once but --instance-file.
+_INSTALL_CHECK_OPTIONS = ("--install", "--record", "--install-record-sha256", "--work-root",
+                          "--git", "--instance-file")
+#: A script in the Nix store: a path nobody can change in place.
+_STORE_SCRIPT = re.compile(r"/nix/store/[0-9a-z]{32}-[0-9A-Za-z+._-]+(?:/[0-9A-Za-z+._-]+)*"
+                           r"/installcheck\.py")
+
+
+def _install_check_options(words: list[str]) -> dict[str, list[str]] | None:
+    """The install check's options (``--name value`` or ``--name=value``),
+    or ``None`` when a word is not one of them, a value is missing, or an
+    option other than ``--instance-file`` is given twice."""
+    options: dict[str, list[str]] = {}
+    index = 0
+    while index < len(words):
+        name, equals, value = words[index].partition("=")
+        if name not in _INSTALL_CHECK_OPTIONS:
+            return None
+        if not equals:
+            index += 1
+            if index >= len(words):
+                return None
+            value = words[index]
+        if name in options and name != "--instance-file":
+            return None
+        options.setdefault(name, []).append(value)
+        index += 1
+    return options
+
+
 def _argv_runs_install_check(words: list[str]) -> bool:
     """Whether a command's argv runs the install check as it must: by a
     Python pinned by its store path, isolated (``-I``: no user site, no
     working directory, no environment's PYTHON*) and without the site
     module (``-S``: a nixpkgs Python's sitecustomize reads NIX_PYTHONPATH,
-    which ``-I`` keeps and an instance file could set, and runs the .pth
-    files it names), on a script named by its absolute path (a root-owned
-    copy of ``installcheck.py``, never imported from the install), with the
-    record's sha256."""
+    which ``-I`` keeps, and runs the .pth files it names), on a copy of
+    ``installcheck.py`` in the Nix store (a path nobody can change in
+    place), with the record's sha256, the install and only known options."""
     if len(words) < 5 or _PINNED_PYTHON.fullmatch(words[0]) is None \
             or words[1:3] != ["-I", "-S"]:
         return False
-    script = words[3]
-    if not script.startswith("/") or os.path.basename(script) != "installcheck.py" \
+    if _STORE_SCRIPT.fullmatch(words[3]) is None or ".." in words[3].split("/") \
             or words[4] != "verify-install":
         return False
-    rest = words[5:]
-    for position, value in enumerate(rest):
-        name, equals, given = value.partition("=")
-        if name == "--install-record-sha256":
-            given = given if equals else (rest[position + 1] if position + 1 < len(rest) else "")
-            return re.fullmatch(r"[0-9a-f]{64}", given) is not None
-    return False
+    options = _install_check_options(words[5:])
+    if options is None or "--install" not in options:
+        return False
+    digest = options.get("--install-record-sha256", [""])[0]
+    return re.fullmatch(r"[0-9a-f]{64}", digest) is not None
 
 
 def _busctl_value(shown: str, signature: str) -> list:
@@ -324,39 +354,43 @@ def _environment_file_paths(shown: str) -> list[Path]:
     return paths
 
 
-def _systemd_environment_files() -> str:
-    """The instance files systemd loads for this queue's unit, specifiers
-    expanded: its EnvironmentFiles property, as busctl gives it.
+def _busctl() -> str:
+    """busctl, by the first of :data:`BUSCTL_PATHS` that exists.
+
+    Raises:
+        ConfigError: none does.
+    """
+    for path in BUSCTL_PATHS:
+        if os.path.isfile(path):
+            return path
+    raise ConfigError(f"cannot find busctl at any of {', '.join(BUSCTL_PATHS)}")
+
+
+def busctl_argv(unit: str, prop: str, interface: str = "org.freedesktop.systemd1.Service",
+                busctl: str | None = None) -> list[str]:
+    """The busctl command that reads ``prop`` of ``unit`` from systemd on the
+    system bus, as JSON."""
+    return [busctl or _busctl(), "--system", "--json=short", "get-property",
+            "org.freedesktop.systemd1", _unit_object_path(unit), interface, prop]
+
+
+SERVICE = "org.freedesktop.systemd1.Service"
+UNIT = "org.freedesktop.systemd1.Unit"
+
+
+def _busctl_get(unit: str, interface: str, prop: str) -> str:
+    """``busctl --system --json=short get-property`` of a property of
+    ``unit`` (a system unit), on ``interface``.
 
     Raises:
         ConfigError: systemd cannot say.
     """
-    return _busctl_property("EnvironmentFiles")
-
-
-def _systemd_exec_start_pre() -> str:
-    """What systemd will run before this queue: its unit's ExecStartPreEx
-    property, as busctl gives it.
-
-    Raises:
-        ConfigError: systemd cannot say.
-    """
-    return _busctl_property("ExecStartPreEx")
-
-
-def _busctl_property(prop: str) -> str:
-    """``busctl --system --json=short get-property`` of a Service property
-    of this queue's own unit, which must be a system unit.
-
-    Raises:
-        ConfigError: systemd cannot say, or the unit is not a system unit.
-    """
-    unit = _own_unit()
-    argv = ["busctl", "--system", "--json=short", "get-property", "org.freedesktop.systemd1",
-            _unit_object_path(unit), "org.freedesktop.systemd1.Service", prop]
+    argv = busctl_argv(unit, prop, interface)
     try:
+        # Its own environment: nothing of the unit's (an instance file could
+        # name another bus) reaches it; the system bus is its default.
         done = subprocess.run(argv, capture_output=True, text=True, timeout=30,
-                              stdin=subprocess.DEVNULL)
+                              stdin=subprocess.DEVNULL, env={"LC_ALL": "C"})
     except (OSError, subprocess.SubprocessError) as error:
         raise ConfigError(f"cannot ask systemd about {unit}: {error}") from error
     if done.returncode != 0:
@@ -461,6 +495,9 @@ class InstanceConfig:
     pinned_git_config: Path | None = None
     pinned_git_config_sha256: str | None = None
     signing_key_sha256: str | None = None
+    #: The root unit that checks the install (switch on), run's
+    #: --install-check-unit.
+    install_check_unit: str | None = None
 
     @property
     def keys_path(self) -> Path:
@@ -749,12 +786,19 @@ class Queue:
         self.switch_on_supported = False
         # Whether this process loads the user site (no python -s or -I).
         self.user_site_enabled = bool(site.ENABLE_USER_SITE)
-        # What systemd will run before the queue (ExecStartPreEx of the
-        # queue's own unit); tests give it.
-        self.systemd_exec_start_pre: Callable[[], str] = _systemd_exec_start_pre
-        # The instance files systemd loads for the queue's unit (its
-        # EnvironmentFiles, specifiers expanded); tests give it.
-        self.systemd_environment_files: Callable[[], str] = _systemd_environment_files
+        # Whether this process runs with python -P (no working directory or
+        # script directory first on sys.path).
+        self.safe_path = bool(sys.flags.safe_path)
+        # A property of a unit as systemd's bus gives it (busctl --json):
+        # (unit, interface, property) -> answer; tests give it.
+        self.systemd_get: Callable[[str, str, str], str] = _busctl_get
+        # The system unit this queue runs in; tests give it.
+        self.own_unit: Callable[[], str] = _own_unit
+        # The install check root runs: compared, byte for byte, with the
+        # store copy the root unit runs.
+        self.install_check_source = Path(__file__).with_name("installcheck.py")
+        # Reads the store copy the root unit runs; tests give it.
+        self.read_install_check: Callable[[Path], bytes] = Path.read_bytes
         # The installed program: the checkout this package runs from.
         self.install_dir = Path(__file__).resolve().parents[2]
         self.pinned_settings: dict[str, str] | None = None
@@ -1457,7 +1501,7 @@ class Queue:
     #: The security flags of ``run`` whose running values must be the
     #: installed unit's.
     PINNED_FLAGS = ("--pinned-git-config", "--pinned-git-config-sha256", "--managed-hooks",
-                    "--signing-key-sha256")
+                    "--signing-key-sha256", "--install-check-unit")
 
     def _check_flag_drift(self) -> None:
         """Refuse to start when the running security flags differ from the
@@ -1513,9 +1557,11 @@ class Queue:
                     value = line[len("ExecStart="):].strip()
                     commands = [] if not value else commands + [value]
         checks = [command for command in pre_commands if _names_install_check(command)]
+        own_unit = self.own_unit() if self.signer is not None else ""
         if self.signer is not None:
             # As systemd loads them, specifiers (%E, %i, ...) expanded.
-            instance_files = _environment_file_paths(self.systemd_environment_files())
+            instance_files = _environment_file_paths(
+                self.systemd_get(own_unit, SERVICE, "EnvironmentFiles"))
         if self.signer is not None:
             # With the switch on, the instance file is root's like the unit
             # (D2): candidate code must not be able to rewrite what the next
@@ -1531,32 +1577,136 @@ class Queue:
                    "--pinned-git-config-sha256": self.config.pinned_git_config_sha256,
                    "--managed-hooks": (str(self.config.managed_hooks)
                                        if self.config.managed_hooks else None),
-                   "--signing-key-sha256": self.config.signing_key_sha256}
+                   "--signing-key-sha256": self.config.signing_key_sha256,
+                   "--install-check-unit": self.config.install_check_unit}
         for flag in self.PINNED_FLAGS:
             if installed.get(flag) != running[flag]:
                 raise ConfigError(f"{flag} is {running[flag]!r} here but "
                                   f"{installed.get(flag)!r} in the installed unit {unit}: the "
                                   "queue runs only with the flags its unit gives")
-        entries = ([entry for entry in _exec_entries(self.systemd_exec_start_pre())
-                    if _names_install_check(" ".join([entry[0], *entry[1]]))]
-                   if self.signer is not None else [])
-        # The program systemd executes is the entry's path; argv[0] is only
-        # what it is told it is called ("@" sets it apart), so they must agree.
-        if self.signer is not None and (len(entries) != 1 or entries[0][2] != {"privileged"}
-                                        or not entries[0][1]
-                                        or entries[0][0] != entries[0][1][0]
-                                        or not _argv_runs_install_check(entries[0][1])):
-            # D1: with the switch on, root checks the install against a
-            # fresh clone before every start.
-            raise ConfigError(f"the gate-user switch is on, but the installed unit {unit} does "
-                              "not run '<python> -I -S <installcheck.py> verify-install "
-                              "--install-record-sha256 <sha256>' exactly once, as root, before the queue (ExecStartPre=+, with "
-                              "no other prefix: '-' would start the queue after a failed check)")
+        if self.signer is not None:
+            self._check_root_install_unit(own_unit, instance_files, owners)
         if self.signer is None and checks:
             # Not yet: the root install check still loads code from the tree
             # it checks, so root must not run it while the switch is off.
             raise ConfigError(f"the installed unit {unit} runs verify-install, which is not yet "
                               "safe to run as root; remove that line while the switch is off")
+
+    def _check_root_install_unit(self, own_unit: str, instance_files: list[Path],
+                                 owners: tuple[int, ...]) -> None:
+        """D1 with the switch on: root checks the install against a fresh
+        clone before every start, in a unit of its own that no environment
+        reaches. Run as the queue unit's ``ExecStartPre=+``, the check would
+        get the unit's environment, the instance file's included, and an
+        instance file can carry variables (``LD_PRELOAD``) that run code as
+        root whatever ``python -I -S`` drops. So, read from what systemd
+        will do (its bus properties, every unit file and drop-in applied):
+
+        * the queue's own unit runs no install check, is started by a pinned
+          python with ``-s -P``, and ``Requires=`` and ``After=`` the unit
+          ``--install-check-unit`` names, so a failed check fails the start;
+        * that unit is loaded from root-owned files, a ``oneshot`` that does
+          not remain after exit (so it runs again before each start), runs
+          as root, has no environment of any kind (no ``EnvironmentFile=``,
+          ``Environment=`` or ``PassEnvironment=``), no command but its one
+          ``ExecStart=``, which runs the install check exactly, with no
+          prefix (``-`` would let the queue start after a failed check),
+          on a store copy byte-identical to this install's
+          ``installcheck.py``, for this install, with every instance file of
+          the queue's unit.
+
+        Raises:
+            ConfigError: naming what does not hold.
+        """
+        name = self.config.install_check_unit
+        if name is None or re.fullmatch(r"[A-Za-z0-9:_.\\@-]+\.service", name) is None:
+            raise ConfigError("the gate-user switch is on, but run is not given "
+                              "--install-check-unit naming the root unit that checks the install "
+                              "before each start")
+        get = self.systemd_get
+
+        def strings(unit: str, interface: str, prop: str) -> list[str]:
+            value = _busctl_value(get(unit, interface, prop), "as")
+            if not _strings(value):
+                raise ConfigError(f"systemd's {prop} of {unit} is not a list of names")
+            return value
+
+        def scalar(unit: str, interface: str, prop: str, signature: str):
+            try:
+                answer = json.loads(get(unit, interface, prop))
+            except ValueError as error:
+                raise ConfigError(f"systemd's answer cannot be read: {error}") from error
+            if not isinstance(answer, dict) or answer.get("type") != signature \
+                    or "data" not in answer:
+                raise ConfigError(f"systemd's {prop} of {unit} is not of type {signature}")
+            return answer["data"]
+
+        # The queue's own unit.
+        if [entry for entry in _exec_entries(get(own_unit, SERVICE, "ExecStartPreEx"))
+                if _names_install_check(" ".join([entry[0], *entry[1]]))]:
+            raise ConfigError(f"the gate-user switch is on, but {own_unit} runs the install "
+                              "check itself, where its environment reaches root: run it in "
+                              f"{name} instead")
+        for prop in ("Requires", "After"):
+            if name not in strings(own_unit, UNIT, prop):
+                raise ConfigError(f"the gate-user switch is on, but {own_unit} does not "
+                                  f"{prop}= {name}, so the queue could start without its check")
+        started = _exec_entries(get(own_unit, SERVICE, "ExecStartEx"))
+        if len(started) != 1 or _PINNED_PYTHON.fullmatch(started[0][0]) is None \
+                or started[0][1][:1] != [started[0][0]] \
+                or started[0][1][1:6] != ["-s", "-P", "-m", "landing_queue.cli", "run"]:
+            raise ConfigError(f"the gate-user switch is on, but {own_unit} does not start the "
+                              "queue as '<python by store path> -s -P -m landing_queue.cli run'")
+        if not self.safe_path:
+            raise ConfigError("the gate-user switch is on, but this queue runs without python "
+                              "-P, so its working directory comes first on its import path")
+        # The check's unit.
+        if scalar(name, UNIT, "LoadState", "s") != "loaded":
+            raise ConfigError(f"the install-check unit {name} is not loaded")
+        files = [scalar(name, UNIT, "FragmentPath", "s"), *strings(name, UNIT, "DropInPaths")]
+        for path in files:
+            if not isinstance(path, str) or not path.startswith("/"):
+                raise ConfigError(f"systemd names no unit file for {name}")
+            _trusted_unit_text(Path(path), owners)
+        wanted = {("Type", "s"): "oneshot", ("RemainAfterExit", "b"): False,
+                  ("User", "s"): "", ("Group", "s"): "", ("DynamicUser", "b"): False}
+        for (prop, signature), value in wanted.items():
+            if scalar(name, SERVICE, prop, signature) != value:
+                raise ConfigError(f"the install-check unit {name} must have {prop}= "
+                                  f"{value!r} (a oneshot run afresh by root before each start)")
+        if _environment_file_paths(get(name, SERVICE, "EnvironmentFiles")) \
+                or strings(name, SERVICE, "Environment") \
+                or strings(name, SERVICE, "PassEnvironment"):
+            raise ConfigError(f"the install-check unit {name} must take no environment: no "
+                              "EnvironmentFile=, Environment= or PassEnvironment=")
+        for prop in ("ExecStartPreEx", "ExecStartPostEx", "ExecStopEx", "ExecStopPostEx"):
+            if _exec_entries(get(name, SERVICE, prop)):
+                raise ConfigError(f"the install-check unit {name} must run nothing but its "
+                                  f"check ({prop[:-2]}= is set)")
+        entries = _exec_entries(get(name, SERVICE, "ExecStartEx"))
+        # The program systemd executes is the entry's path; argv[0] is only
+        # what it is told it is called ("@" sets it apart), so they agree.
+        if len(entries) != 1 or entries[0][2] or not entries[0][1] \
+                or entries[0][0] != entries[0][1][0] \
+                or not _argv_runs_install_check(entries[0][1]):
+            raise ConfigError(f"the install-check unit {name} does not run '<python> -I -S "
+                              "<installcheck.py in the store> verify-install ...' as its one "
+                              "command, with no prefix")
+        options = _install_check_options(entries[0][1][5:]) or {}
+        script = Path(entries[0][1][3])
+        try:
+            same = self.read_install_check(script) == self.install_check_source.read_bytes()
+        except OSError as error:
+            raise ConfigError(f"cannot compare the install check {script}: {error}") from error
+        if not same:
+            raise ConfigError(f"the install check {script} is not this install's "
+                              "installcheck.py")
+        if options.get("--install") != [str(self.install_dir)]:
+            raise ConfigError(f"the install-check unit {name} checks "
+                              f"{options.get('--install')}, not this install {self.install_dir}")
+        if sorted(options.get("--instance-file", [])) != sorted(map(str, instance_files)):
+            raise ConfigError(f"the install-check unit {name} does not check exactly the "
+                              f"instance files {own_unit} loads")
 
     def _check_user_site(self) -> None:
         """With the switch on, refuse to run with the user site loaded: its

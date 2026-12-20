@@ -1,0 +1,37 @@
+# The root install check, as its own unit (the gate-user switch on).
+#
+# Before every start of landing-queue@<instance>.service, which Requires=
+# and After= it, root checks that the install is exactly the recorded commit
+# of its remote, from a fresh clone, and that the queue's instance files are
+# root's before systemd loads them into the queue. Install it as
+# /etc/systemd/system/landing-queue-install-check@.service, owned by root
+# and writable by no one else.
+#
+# What the queue checks at start, through systemd's view of this unit:
+# - a oneshot that does not remain after exit, so it runs again before
+#   every start of the queue;
+# - run by root (no User=, Group= or DynamicUser=);
+# - no environment of any kind: no EnvironmentFile=, Environment= or
+#   PassEnvironment=, so nothing an instance file says (LD_PRELOAD, say)
+#   reaches root;
+# - no command but its one ExecStart=, with no prefix ("-" would let the
+#   queue start after a failed check);
+# - that command is a python pinned by its store path, with -I -S (no user
+#   site, no working directory, no PYTHON* variables, no site module), on
+#   a store copy of src/landing_queue/installcheck.py byte-identical to the
+#   install's own, checking the queue's install and exactly the instance
+#   files the queue's unit loads.
+[Unit]
+Description=Check the landing queue's install (%i) before it starts
+
+[Service]
+Type=oneshot
+RemainAfterExit=no
+WorkingDirectory=/
+ExecStart=/nix/store/<hash>-python3-<version>/bin/python3 -I -S /nix/store/<hash>-landing-queue-installcheck/installcheck.py verify-install \
+    --install <the install> \
+    --record /etc/landing-queue/install.record \
+    --install-record-sha256 <the install record's sha256> \
+    --work-root /var/lib/landing-queue-root/work \
+    --git <the pinned git, by store path> \
+    --instance-file /etc/landing-queue/%i.env

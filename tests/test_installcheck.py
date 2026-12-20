@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from gitfixture import Scratch, git, pin_git_environment
@@ -90,10 +91,60 @@ class VerifyInstallTest(unittest.TestCase):
         self.record.chmod(0o644)
         self.digest = hashlib.sha256(self.record.read_bytes()).hexdigest()
 
-    def verify(self, digest: str | None = None) -> None:
+    def verify(self, digest: str | None = None, instance_files=()) -> None:
         verify_install(self.install, self.record, digest or self.digest, self.work,
                        Path(shutil.which("git")), owners=(0, os.getuid()), group=os.getgid(),
-                       allow_file_remote=True)
+                       allow_file_remote=True, instance_files=tuple(instance_files))
+
+    def instance(self, mode: int = 0o640) -> Path:
+        directory = self.scratch.root / "etc"
+        directory.mkdir(exist_ok=True)
+        directory.chmod(0o755)
+        path = directory / "gate.env"
+        path.write_text("LANDING_REPO=proj\n")
+        path.chmod(mode)
+        return path
+
+    def test_a_root_instance_file_passes(self) -> None:
+        self.verify(instance_files=[self.instance()])
+
+    def test_an_instance_file_others_can_change_refuses(self) -> None:
+        # systemd loads it into the queue before the queue can check it.
+        for mode in (0o660, 0o646):
+            with self.subTest(mode=oct(mode)):
+                with self.assertRaises(InstallCheckError) as caught:
+                    self.verify(instance_files=[self.instance(mode)])
+                self.assertIn("instance file", str(caught.exception))
+
+    def test_an_instance_file_named_through_a_link_or_relatively_refuses(self) -> None:
+        real = self.instance()
+        link = real.with_name("link.env")
+        link.symlink_to(real)
+        # The relative name names a real, good file from here.
+        before = os.getcwd()
+        os.chdir(self.scratch.root)
+        self.addCleanup(os.chdir, before)
+        self.assertTrue(Path("etc/gate.env").is_file())
+        for path, said in ((link, "instance file"), (Path("etc/gate.env"), "absolute")):
+            with self.subTest(path=str(path)), self.assertRaises(InstallCheckError) as caught:
+                self.verify(instance_files=[path])
+            self.assertIn(said, str(caught.exception))
+
+    def test_main_passes_every_instance_file(self) -> None:
+        from landing_queue import installcheck
+
+        seen = {}
+
+        def fake(*args, **kwargs):
+            seen.update(kwargs)
+
+        with mock.patch.object(installcheck, "verify_install", fake):
+            status = installcheck.main(["verify-install", "--install", "/i", "--record", "/r",
+                                        "--install-record-sha256", "e" * 64, "--work-root", "/w",
+                                        "--git", "/g", "--instance-file", "/a.env",
+                                        "--instance-file", "/b.env"])
+        self.assertEqual(status, 0)
+        self.assertEqual(seen["instance_files"], (Path("/a.env"), Path("/b.env")))
 
     def test_the_recorded_commit_installed_passes(self) -> None:
         self.verify()
@@ -173,7 +224,26 @@ class VerifyInstallTest(unittest.TestCase):
         self.install = link
         with self.assertRaises(InstallCheckError) as caught:
             self.verify()
-        self.assertIn("not a real directory", str(caught.exception))
+        self.assertIn("its real, absolute, normalized path", str(caught.exception))
+
+    def test_an_install_named_through_a_link_and_dot_dot_refuses(self) -> None:
+        # "<link>/../<name>" reads as a sibling of the link in text, but the
+        # kernel resolves ".." from the link's target: a directory others
+        # control could stand there.
+        elsewhere = self.scratch.root / "elsewhere"
+        (elsewhere / "inner").mkdir(parents=True)
+        link = self.scratch.root / "hop"
+        link.symlink_to(elsewhere / "inner")
+        (elsewhere / self.install.name).symlink_to(self.install)
+        self.install = Path(f"{link}/../{self.install.name}")
+        with self.assertRaises(InstallCheckError) as caught:
+            self.verify()
+        self.assertIn("its real, absolute, normalized path", str(caught.exception))
+
+    def test_a_relative_install_refuses(self) -> None:
+        self.install = Path(os.path.relpath(self.install))
+        with self.assertRaises(InstallCheckError):
+            self.verify()
 
     def test_a_work_root_others_can_write_refuses(self) -> None:
         self.work.chmod(0o777)

@@ -214,6 +214,9 @@ def _parser() -> argparse.ArgumentParser:
                      help="the sha256 of the queue's pinned signing public key")
     run.add_argument("--pinned-git-config-sha256",
                      help="the pinned configuration's recorded sha256")
+    run.add_argument("--install-check-unit",
+                     help="the root unit that checks the install before each start "
+                          "(switch on); the queue's unit Requires= and After= it")
     run.set_defaults(run=_run)
 
     status = commands.add_parser("status", help="show what the queue is doing")
@@ -321,7 +324,8 @@ def run_config(args: argparse.Namespace, environ):
     path, digest = _pinned(args)
     return dataclasses.replace(config, pinned_git_config=path, pinned_git_config_sha256=digest,
                                managed_hooks=args.managed_hooks,
-                               signing_key_sha256=args.signing_key_sha256)
+                               signing_key_sha256=args.signing_key_sha256,
+                               install_check_unit=getattr(args, "install_check_unit", None))
 
 
 def _verify_install(args: argparse.Namespace) -> None:
