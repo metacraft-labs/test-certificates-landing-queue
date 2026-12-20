@@ -1636,10 +1636,15 @@ class FlagDriftTest(PinnedGitConfigStartTest):
     """The running pin must be the one the installed unit gives: a drifted
     install cannot run quietly without the check it should have."""
 
-    def unit(self, flags: str) -> Path:
+    def unit(self, flags: str, install_check: bool | None = None) -> Path:
         unit = self.pinned_dir / "landing-queue@gate.service"
-        unit.write_text("[Service]\n" + VERIFY_INSTALL_PRE + "ExecStart=/usr/bin/env PYTHONPATH=/p/src /p/python "
-                        f"-m landing_queue.cli run {flags}\n")
+        # A switch-on unit (one giving the pin, here or in a drop-in) runs the
+        # root install check.
+        if install_check is None:
+            install_check = "--pinned-git-config" in flags
+        pre = VERIFY_INSTALL_PRE if install_check else ""
+        unit.write_text("[Service]\n" + pre + "ExecStart=/usr/bin/env PYTHONPATH=/p/src "
+                        f"/p/python -m landing_queue.cli run {flags}\n")
         unit.chmod(0o644)
         return unit
 
@@ -1792,7 +1797,7 @@ class UnitShapesTest(FlagDriftTest):
         self.assertIn("--pinned-git-config", str(caught.exception))
 
     def test_a_drop_in_carries_the_flags(self) -> None:
-        unit = self.unit("")
+        unit = self.unit("", install_check=True)
         dropins = Path(f"{unit}.d")
         dropins.mkdir()
         (dropins / "flags.conf").write_text(
@@ -1853,7 +1858,7 @@ class UnitShapesTest(FlagDriftTest):
         self.assertIn(".d", str(caught.exception))
 
     def test_a_continued_command_line_is_joined(self) -> None:
-        unit = self.unit("")
+        unit = self.unit("", install_check=True)
         dropins = Path(f"{unit}.d")
         dropins.mkdir()
         flags = self.full_flags().replace(" --", " \\\n    --")
@@ -2103,3 +2108,20 @@ class VerifyInstallLineTest(PinnedGitConfigStartTest):
         with self.assertRaises(ConfigError) as caught:
             queue.start()
         self.assertIn("verify-install", str(caught.exception))
+
+
+class InstallCheckNotYetTest(UnitShapesTest):
+    """Until the root install check runs only verified code, a unit with the
+    switch off must not carry it: root would run code from a tree it has
+    not yet checked."""
+
+    def test_a_switch_off_unit_with_the_install_check_refuses(self) -> None:
+        unit = self.pinned_dir / "landing-queue@.service"
+        unit.write_text("[Service]\n" + VERIFY_INSTALL_PRE +
+                        "ExecStart=/usr/bin/env /p/python -m landing_queue.cli run\n")
+        with self.assertRaises(ConfigError) as caught:
+            self.off_queue(unit).start()
+        self.assertIn("verify-install", str(caught.exception))
+
+    def test_a_switch_off_unit_without_it_starts(self) -> None:
+        self.off_queue(self.unit("")).start()

@@ -1362,13 +1362,6 @@ class Queue:
                     value = line[len("ExecStart="):].strip()
                     commands = [] if not value else commands + [value]
         checks = [command for command in pre_commands if _names_install_check(command)]
-        if self.signer is not None and (len(checks) != 1 or not _runs_install_check(checks[0])):
-            # D1: with the switch on, root checks the install against a
-            # fresh clone before every start.
-            raise ConfigError(f"the gate-user switch is on, but the installed unit {unit} does "
-                              "not run 'verify-install --install-record-sha256 <sha256>' "
-                              "exactly once, as root, before the queue (ExecStartPre=+, with "
-                              "no other prefix: '-' would start the queue after a failed check)")
         if self.signer is not None:
             # With the switch on, the instance file is root's like the unit
             # (D2): candidate code must not be able to rewrite what the next
@@ -1390,6 +1383,18 @@ class Queue:
                 raise ConfigError(f"{flag} is {running[flag]!r} here but "
                                   f"{installed.get(flag)!r} in the installed unit {unit}: the "
                                   "queue runs only with the flags its unit gives")
+        if self.signer is not None and (len(checks) != 1 or not _runs_install_check(checks[0])):
+            # D1: with the switch on, root checks the install against a
+            # fresh clone before every start.
+            raise ConfigError(f"the gate-user switch is on, but the installed unit {unit} does "
+                              "not run 'verify-install --install-record-sha256 <sha256>' "
+                              "exactly once, as root, before the queue (ExecStartPre=+, with "
+                              "no other prefix: '-' would start the queue after a failed check)")
+        if self.signer is None and checks:
+            # Not yet: the root install check still loads code from the tree
+            # it checks, so root must not run it while the switch is off.
+            raise ConfigError(f"the installed unit {unit} runs verify-install, which is not yet "
+                              "safe to run as root; remove that line while the switch is off")
 
     def _check_install(self) -> None:
         """D2: with the switch on, refuse an installed program that someone
