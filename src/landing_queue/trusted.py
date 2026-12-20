@@ -68,7 +68,18 @@ def _sticky_guards(info: os.stat_result, child: Path, owners: tuple[int, ...]) -
         return False
 
 
-def read_pinned_file(path: Path, sha256: str, *, owners: tuple[int, ...] = (0,),
+def read_trusted_file(path: Path, *, owners: tuple[int, ...] = (0,), group: int,
+                      mode: int) -> bytes:
+    """Like :func:`read_pinned_file`, for a file with no recorded digest (a
+    credential the operator provides): every other check is the same.
+
+    Raises:
+        TrustedFileError: any check fails; the message names it.
+    """
+    return read_pinned_file(path, None, owners=owners, group=group, mode=mode)
+
+
+def read_pinned_file(path: Path, sha256: str | None, *, owners: tuple[int, ...] = (0,),
                      group: int, mode: int,
                      _after_read: Callable[[], None] | None = None) -> bytes:
     """The bytes of the pinned file at ``path``, after every check above.
@@ -125,10 +136,13 @@ def read_pinned_file(path: Path, sha256: str, *, owners: tuple[int, ...] = (0,),
         raise TrustedFileError(f"{path} was rewritten while it was read")
     if (named.st_ino, named.st_dev) != (before.st_ino, before.st_dev):
         raise TrustedFileError(f"{path} was replaced while it was read")
+    if sha256 is None:
+        return data
     actual = hashlib.sha256(data).hexdigest()
     if not hmac.compare_digest(actual, sha256.lower()):
         raise TrustedFileError(f"{path} does not hash to its recorded sha256")
     return data
 
 
-__all__ = ["MAX_BYTES", "TrustedFileError", "parent_chain_problems", "read_pinned_file"]
+__all__ = ["MAX_BYTES", "TrustedFileError", "parent_chain_problems", "read_pinned_file",
+           "read_trusted_file"]
