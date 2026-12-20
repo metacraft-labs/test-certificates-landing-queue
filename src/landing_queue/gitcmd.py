@@ -127,6 +127,11 @@ def git_env(cwd: Path | None = None) -> dict[str, str]:
         check()
         env["GIT_CONFIG_GLOBAL"] = str(path)
     env["GIT_TERMINAL_PROMPT"] = "0"
+    # Never a replace ref: with one, git reads another commit wherever the
+    # replaced one is named, so the tree check and signature verification
+    # could judge a commit other than the one pushed (git(1),
+    # GIT_NO_REPLACE_OBJECTS).
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
     # Never the system configuration, whatever the caller set: a system
     # filter or other driver would run with a candidate's attributes as the
     # queue's own user.

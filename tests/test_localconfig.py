@@ -186,6 +186,44 @@ class AllowListTest(unittest.TestCase):
         problems = check_checkout(self.checkout)
         self.assertTrue(any("commondir" in p for p in problems), problems)
 
+    def test_replace_refs_are_refused_loose_or_packed(self) -> None:
+        head = git(self.checkout, "rev-parse", "HEAD")
+        stand_in = git(self.checkout, "commit-tree", f"{head}^{{tree}}", "-m", "stand-in")
+        git(self.checkout, "replace", head, stand_in)
+        problems = check_checkout(self.checkout)
+        self.assertTrue(any("replace refs" in p for p in problems), problems)
+        git(self.checkout, "pack-refs", "--all")
+        replace = self.checkout / ".git" / "refs" / "replace"
+        self.assertFalse(any(names for _, _, names in os.walk(replace)))
+        problems = check_checkout(self.checkout)
+        self.assertTrue(any("packed-refs holds replace refs" in p for p in problems), problems)
+
+    def test_a_replace_path_that_is_not_a_directory_is_refused(self) -> None:
+        (self.checkout / ".git" / "refs" / "replace").write_text("")
+        problems = check_checkout(self.checkout)
+        self.assertTrue(any("replace is not a directory" in p for p in problems), problems)
+
+    def test_grafts_shallow_and_reftable_are_refused(self) -> None:
+        git_dir = self.checkout / ".git"
+        for name in ("info/grafts", "shallow", "reftable"):
+            with self.subTest(name=name):
+                path = git_dir / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("")
+                problems = check_checkout(self.checkout)
+                self.assertTrue(any(str(path) in p and "other history" in p
+                                    for p in problems), problems)
+                path.unlink()
+        self.assertEqual(check_checkout(self.checkout), [])
+
+    def test_a_submodule_s_replace_refs_are_refused(self) -> None:
+        modules = self.checkout / ".git" / "modules" / "sub"
+        (modules / "refs" / "replace").mkdir(parents=True)
+        (modules / "config").write_text("[core]\n\tbare = false\n")
+        (modules / "refs" / "replace" / ("a" * 40)).write_text("b" * 40 + "\n")
+        problems = check_checkout(self.checkout)
+        self.assertTrue(any("modules/sub/refs/replace holds" in p for p in problems), problems)
+
     def test_object_alternates_are_refused(self) -> None:
         info = self.checkout / ".git" / "objects" / "info"
         info.mkdir(parents=True, exist_ok=True)

@@ -50,9 +50,11 @@ class GitEnvTest(unittest.TestCase):
             os.environ[name] = "x"
             self.addCleanup(os.environ.pop, name, None)
         env = gitcmd.git_env()
-        for name in ("GIT_REPLACE_REF_BASE", "GIT_NO_REPLACE_OBJECTS", "GIT_GRAFT_FILE",
-                     "GIT_SHALLOW_FILE", "GIT_QUARANTINE_PATH", "GIT_DIR"):
+        for name in ("GIT_REPLACE_REF_BASE", "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE",
+                     "GIT_QUARANTINE_PATH", "GIT_DIR"):
             self.assertNotIn(name, env)
+        # Not dropped but set: replace refs are never followed.
+        self.assertEqual(env["GIT_NO_REPLACE_OBJECTS"], "1")
 
 
 class SshChoiceTest(unittest.TestCase):
@@ -139,6 +141,27 @@ class NoSystemConfigTest(unittest.TestCase):
     def test_git_env_always_sets_nosystem(self) -> None:
         with mock.patch.dict(os.environ, {"GIT_CONFIG_NOSYSTEM": "0"}):
             self.assertEqual(gitcmd.git_env()["GIT_CONFIG_NOSYSTEM"], "1")
+
+    def test_git_env_always_ignores_replace_refs(self) -> None:
+        with mock.patch.dict(os.environ, {"GIT_NO_REPLACE_OBJECTS": "0"}):
+            self.assertEqual(gitcmd.git_env()["GIT_NO_REPLACE_OBJECTS"], "1")
+
+    def test_a_replace_ref_is_never_followed(self) -> None:
+        # With one, git reads another commit wherever the replaced one is
+        # named: a check or signature verification of the pushed commit
+        # would judge a different one.
+        repo = self.dir / "repo"
+        ids = []
+        for message in ("real", "stand-in"):
+            done = subprocess.run(
+                ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                 "commit-tree", "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "-m", message],
+                cwd=repo, check=True, capture_output=True, text=True,
+                env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1"})
+            ids.append(done.stdout.strip())
+        subprocess.run(["git", "replace", ids[0], ids[1]], cwd=repo, check=True)
+        shown = gitcmd.git(repo, "log", "-1", "--format=%s", ids[0])
+        self.assertEqual(shown, "real")
 
     def test_a_system_config_is_never_read(self) -> None:
         with mock.patch.dict(os.environ, {"GIT_CONFIG_SYSTEM": str(self.system),

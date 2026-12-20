@@ -237,6 +237,60 @@ def borrowed_state(git_dir: Path) -> list[str]:
     return problems
 
 
+#: Files that make git read history other than the commits' own:
+#: ``info/grafts`` and ``shallow`` change a commit's parents, and a
+#: ``reftable`` directory holds refs (refs/replace/ among them) that are not
+#: files these checks could read (gitrepository-layout(5)).
+_REWRITING = ("info/grafts", "shallow", "reftable")
+
+
+def rewritten_history(git_dir: Path) -> list[str]:
+    """The problems with ``git_dir`` making git see other objects than the
+    ones named: any replace ref (``refs/replace/``, loose or packed; with
+    one, git reads another commit wherever the replaced one is named, so a
+    check and a signature verification could pass on a commit other than
+    the one pushed), grafts, a shallow file, or reftable refs. The queue
+    also runs every git with ``GIT_NO_REPLACE_OBJECTS=1``; this refuses a
+    checkout that tries anyway."""
+    problems = []
+    replace = git_dir / "refs" / "replace"
+    try:
+        info = os.lstat(replace)
+    except FileNotFoundError:
+        info = None
+    except OSError as error:
+        problems.append(f"cannot read {replace}: {error}")
+        info = None
+    if info is not None:
+        if not stat.S_ISDIR(info.st_mode):
+            problems.append(f"{replace} is not a directory")
+        else:
+            for _, _, names in os.walk(replace):
+                if names:
+                    problems.append(f"{replace} holds replace refs")
+                    break
+    packed = git_dir / "packed-refs"
+    try:
+        with open(packed, "rb") as file:
+            if any(b" refs/replace/" in line for line in file):
+                problems.append(f"{packed} holds replace refs")
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        problems.append(f"cannot read {packed}: {error}")
+    for name in _REWRITING:
+        path = git_dir / name
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            problems.append(f"cannot read {path}: {error}")
+            continue
+        problems.append(f"{path} makes git read other history than the commits' own")
+    return problems
+
+
 def check_checkout(checkout: Path) -> list[str]:
     """The problems with a checkout's own configuration and its
     submodules' (``.git/modules/**/config``), each naming the file and the
@@ -246,7 +300,7 @@ def check_checkout(checkout: Path) -> list[str]:
         git_dir = find_git_dir(checkout)
     except LocalConfigError as error:
         return [str(error)]
-    problems = borrowed_state(git_dir)
+    problems = borrowed_state(git_dir) + rewritten_history(git_dir)
     try:
         problems += [f"{git_dir / 'config'}: {p}"
                      for p in check_pairs(read_config(git_dir / "config"))]
@@ -260,7 +314,7 @@ def check_checkout(checkout: Path) -> list[str]:
             # A submodule's work tree is under the superproject's top level,
             # whose git directory holds this one.
             superproject = checkout
-            problems += borrowed_state(config.parent)
+            problems += borrowed_state(config.parent) + rewritten_history(config.parent)
             try:
                 problems += [f"{config}: {p}" for p in check_pairs(
                     read_config(config), submodule_git_dir=config.parent,
@@ -271,4 +325,4 @@ def check_checkout(checkout: Path) -> list[str]:
 
 
 __all__ = ["LocalConfigError", "MAX_BYTES", "borrowed_state", "check_checkout", "check_pairs",
-           "find_git_dir", "read_config", "url_problem"]
+           "find_git_dir", "read_config", "rewritten_history", "url_problem"]

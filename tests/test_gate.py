@@ -37,6 +37,7 @@ from landing_queue.gate import (
     LANDED, LOST_RACE, NO_VERDICT, QUEUE_ERROR, RED, TIMEOUT,
     GateRunner, StatusWriter, StepRequest, run_step,
 )
+from landing_queue.derived import DerivedSettings
 from landing_queue.hold import HoldKeeper, HoldSettings
 
 CHECK = textwrap.dedent('''
@@ -1590,6 +1591,74 @@ class QueuePushTest(GateFixture):
         self.assertIn("core.fsmonitor", outcome.message + " ".join(outcome.lines))
         self.assertEqual(self.origin_main(), base)
         self.assertFalse(marker.exists(), "the planted fsmonitor ran as the queue")
+
+    def test_a_replace_ref_never_passes_off_an_unsigned_tip(self) -> None:
+        # A planted refs/replace/<tip> pointing at a signed commit would make
+        # the tree check and the signature verification judge that commit
+        # while the push lands the real, unsigned tip.
+        from test_fastpath import throwaway_signer
+
+        signer = throwaway_signer(self.root)
+        runner = self.runner(())
+        runner.signer = signer
+        signed, base = self.signed_batch_tip(signer)
+        tree = git(self.gate_dir, "rev-parse", f"{signed}^{{tree}}")
+        unsigned = git(self.gate_dir, "commit-tree", tree, "-p", base, "-m", "unsigned")
+        git(self.gate_dir, "replace", unsigned, signed)
+        judged = gate.GateOutcome(gate.READY, "", "ready", tree=tree)
+        outcome = runner._queue_push(judged, str(self.origin), unsigned, base)
+        self.assertEqual(outcome.kind, gate.QUEUE_ERROR, outcome)
+        self.assertIn("replace refs", " ".join(outcome.lines))
+        self.assertEqual(self.origin_main(), base)
+
+    def test_an_unsigned_tip_is_refused_without_its_replace_ref_too(self) -> None:
+        # The other half: git never follows a replace ref, so even past the
+        # checkout guard the signature check sees the real commit.
+        from test_fastpath import throwaway_signer
+
+        signer = throwaway_signer(self.root)
+        runner = self.runner(())
+        runner.signer = signer
+        signed, base = self.signed_batch_tip(signer)
+        tree = git(self.gate_dir, "rev-parse", f"{signed}^{{tree}}")
+        unsigned = git(self.gate_dir, "commit-tree", tree, "-p", base, "-m", "unsigned")
+        git(self.gate_dir, "replace", unsigned, signed)
+        judged = gate.GateOutcome(gate.READY, "", "ready", tree=tree)
+        with mock.patch.object(gate.GateRunner, "_planted", return_value=[]):
+            outcome = runner._queue_push(judged, str(self.origin), unsigned, base)
+        self.assertEqual((outcome.kind, outcome.detail), (gate.QUEUE_ERROR, "signing"), outcome)
+        self.assertEqual(self.origin_main(), base)
+
+    def test_an_amendment_is_never_judged_in_a_planted_checkout(self) -> None:
+        # _amended runs git in the gate checkout: the guard comes first.
+        runner = self.runner(())
+        runner.derived = DerivedSettings(paths=("work.txt",))
+        base = git(self.gate_dir, "rev-parse", "HEAD")
+        tree = git(self.gate_dir, "rev-parse", "HEAD^{tree}")
+        parent = git(self.gate_dir, "rev-parse", "HEAD^") if git(
+            self.gate_dir, "rev-list", "--count", "HEAD") != "1" else None
+        args = ["-p", parent] if parent else []
+        amended = git(self.gate_dir, "commit-tree", tree, *args, "-m", "amended")
+        self.assertTrue(runner._amended(base, amended))
+        marker = self.root / "fsmonitor-ran"
+        planted = self.root / "fsmonitor"
+        planted.write_text(f"#!/bin/sh\ntouch {marker}\nexit 1\n")
+        planted.chmod(0o755)
+        git(self.gate_dir, "config", "core.fsmonitor", str(planted))
+        real_run = gate.gitcmd.run
+        in_checkout = []
+
+        def spy(cwd, *args, **kwargs):
+            # The guard parses configuration with git at /, as data; no git
+            # may run in the checkout itself.
+            if Path(cwd).resolve() == self.gate_dir.resolve():
+                in_checkout.append(args)
+            return real_run(cwd, *args, **kwargs)
+
+        with mock.patch.object(gate.gitcmd, "run", side_effect=spy):
+            self.assertFalse(runner._amended(base, amended))
+        self.assertEqual(in_checkout, [])
+        self.assertFalse(marker.exists())
 
     def test_queue_pushes_without_the_switch_refuses(self) -> None:
         # READY is for a switch-on gate only: without a signer the step

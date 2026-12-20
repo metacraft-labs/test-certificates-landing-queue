@@ -99,6 +99,8 @@ def git_env():
                  "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX", "GIT_COMMON_DIR"):
         env.pop(name, None)
     env["GIT_TERMINAL_PROMPT"] = "0"
+    # Never a replace ref, as the queue's own git (gitcmd).
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
     # Never the system configuration, as the queue's own git (gitcmd).
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     return env

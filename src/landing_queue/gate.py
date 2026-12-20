@@ -2554,12 +2554,7 @@ class GateRunner:
         command here runs with the queue's credentials, so a key candidate
         code could have planted (``core.fsmonitor``, say) must never run.
         """
-        try:
-            manifest = (hookset.parse_manifest(self.managed_hooks)
-                        if self.managed_hooks is not None else None)
-            planted = guard_ref_move(self.checkout, manifest)
-        except hookset.HookSetError as error:
-            planted = [str(error)]
+        planted = self._planted()
         if planted:
             return _with(outcome, kind=QUEUE_ERROR, detail="checkout",
                          message=f"{tip[:12]} cannot be pushed: the gate checkout is not as "
@@ -2600,10 +2595,27 @@ class GateRunner:
         return _with(outcome, kind=NO_VERDICT, detail="push",
                      message=f"the queue's push of {tip[:12]} did not land: {failure}")
 
+    def _planted(self) -> list[str]:
+        """What candidate code may have planted in the gate checkout, read
+        as data before any queue git runs there: configuration or hooks off
+        the allow-list, or history rewritten by replace refs, grafts or a
+        shallow file (:func:`guard_ref_move`). Empty when there is none."""
+        try:
+            manifest = (hookset.parse_manifest(self.managed_hooks)
+                        if self.managed_hooks is not None else None)
+            return guard_ref_move(self.checkout, manifest)
+        except hookset.HookSetError as error:
+            return [str(error)]
+
     def _amended(self, tip: str, candidate: str) -> bool:
         """Whether ``candidate`` is ``tip`` with only derived paths changed:
-        the same parents, and every changed path derived."""
+        the same parents, and every changed path derived. Never with
+        anything planted in the checkout (:meth:`_planted`), which is
+        checked before this method's git runs there; the queue's push then
+        refuses the checkout itself."""
         if not is_commit_id(candidate) or not self.derived.paths:
+            return False
+        if self._planted():
             return False
         try:
             parents = gitcmd.run(self.checkout, "rev-parse", f"{tip}^@", f"{candidate}^@",
