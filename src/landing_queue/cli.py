@@ -192,6 +192,18 @@ def _parser() -> argparse.ArgumentParser:
                       help="the mode to set; without it, the mode is shown")
     mode.set_defaults(run=_mode)
 
+    verify = commands.add_parser(
+        "verify-install",
+        help="check, as root, that the install is exactly its recorded commit (the unit's "
+             "ExecStartPre=+)")
+    verify.add_argument("--install", type=Path, required=True, help="the installed program")
+    verify.add_argument("--record", type=Path, required=True, help="the install record")
+    verify.add_argument("--install-record-sha256", required=True, help="the record's sha256")
+    verify.add_argument("--work-root", type=Path, required=True,
+                        help="a root-owned directory for the fresh clone")
+    verify.add_argument("--git", type=Path, required=True, help="git, by absolute path")
+    verify.set_defaults(run=_verify_install)
+
     run = commands.add_parser("run", help="run the queue (the unit's command)")
     run.add_argument("--once", action="store_true", help="run one round and stop")
     run.add_argument("--managed-hooks", type=Path,
@@ -310,6 +322,17 @@ def run_config(args: argparse.Namespace, environ):
     return dataclasses.replace(config, pinned_git_config=path, pinned_git_config_sha256=digest,
                                managed_hooks=args.managed_hooks,
                                signing_key_sha256=args.signing_key_sha256)
+
+
+def _verify_install(args: argparse.Namespace) -> None:
+    from landing_queue.installcheck import InstallCheckError, verify_install
+
+    try:
+        verify_install(args.install, args.record, args.install_record_sha256, args.work_root,
+                       args.git)
+    except InstallCheckError as error:
+        raise CliError(str(error)) from error
+    print("landing-queue verify-install: the install is the recorded commit")
 
 
 def _run(args: argparse.Namespace) -> int:

@@ -1428,6 +1428,11 @@ PINNED = """[user]
 """
 
 
+#: The root install check a switch-on unit runs before the queue.
+VERIFY_INSTALL_PRE = ("ExecStartPre=+/usr/bin/env /p/python -B -m landing_queue.cli "
+                      "verify-install --install-record-sha256 " + "e" * 64 + "\n")
+
+
 class PinnedGitConfigStartTest(LoopFixture):
     """--pinned-git-config is read at start as a trusted file and checked
     against its key list. The test user stands in for root as the owner,
@@ -1471,7 +1476,9 @@ class PinnedGitConfigStartTest(LoopFixture):
         queue = self.queue()
         # The switch on needs its installed unit: one giving these flags.
         unit = self.pinned_dir / "installed-landing-queue@.service"
-        unit.write_text("[Service]\nExecStart=/usr/bin/env /p/python -m landing_queue.cli run "
+        unit.write_text("[Service]\nExecStartPre=+/usr/bin/env /p/python -B -m landing_queue.cli "
+                        f"verify-install --install-record-sha256 {'e' * 64}\n"
+                        "ExecStart=/usr/bin/env /p/python -m landing_queue.cli run "
                         f"--pinned-git-config {path or self.pinned} "
                         f"--pinned-git-config-sha256 {digest or self.digest} "
                         f"--signing-key-sha256 {self.key_sha}\n")
@@ -1631,7 +1638,7 @@ class FlagDriftTest(PinnedGitConfigStartTest):
 
     def unit(self, flags: str) -> Path:
         unit = self.pinned_dir / "landing-queue@gate.service"
-        unit.write_text("[Service]\nExecStart=/usr/bin/env PYTHONPATH=/p/src /p/python "
+        unit.write_text("[Service]\n" + VERIFY_INSTALL_PRE + "ExecStart=/usr/bin/env PYTHONPATH=/p/src /p/python "
                         f"-m landing_queue.cli run {flags}\n")
         unit.chmod(0o644)
         return unit
@@ -1806,16 +1813,16 @@ class UnitShapesTest(FlagDriftTest):
         entry = store / "abc-landing-queue-unit"
         entry.mkdir()
         unit = entry / "landing-queue@.service"
-        unit.write_text("[Service]\nExecStart=/usr/bin/env /p/python -m landing_queue.cli run "
-                        f"{self.full_flags()}\n")
+        unit.write_text("[Service]\n" + VERIFY_INSTALL_PRE + "ExecStart=/usr/bin/env /p/python "
+                        f"-m landing_queue.cli run {self.full_flags()}\n")
         unit.chmod(0o444)
         store.chmod(0o1775)
         self.drift_queue(unit).start()
 
     def test_the_script_form_is_parsed(self) -> None:
         unit = self.pinned_dir / "landing-queue@.service"
-        unit.write_text(f"[Service]\nExecStart=/nix/store/x-q/bin/landing-queue run "
-                        f"{self.full_flags()}\n")
+        unit.write_text("[Service]\n" + VERIFY_INSTALL_PRE + "ExecStart=/nix/store/x-q/bin/"
+                        f"landing-queue run {self.full_flags()}\n")
         self.drift_queue(unit).start()
         with self.assertRaises(ConfigError):
             self.off_queue(unit).start()
@@ -2016,7 +2023,7 @@ class InstanceFileTest(UnitShapesTest):
         instance.write_text("LANDING_REPO=proj\n")
         instance.chmod(mode)
         unit = self.pinned_dir / "landing-queue@.service"
-        unit.write_text(f"[Service]\nEnvironmentFile={instance}\n"
+        unit.write_text(f"[Service]\nEnvironmentFile={instance}\n" + VERIFY_INSTALL_PRE +
                         "ExecStart=/usr/bin/env /p/python -m landing_queue.cli run "
                         f"{self.full_flags()}\n")
         return unit
@@ -2037,3 +2044,37 @@ class InstanceFileTest(UnitShapesTest):
         with self.assertRaises(ConfigError) as caught:
             queue.start()
         self.assertIn("LANDING_UNIT_FILE", str(caught.exception))
+
+
+
+class VerifyInstallLineTest(PinnedGitConfigStartTest):
+    """With the switch on, the installed unit runs the install check as
+    root before the queue (ExecStartPre=+ ... verify-install, with the
+    record's sha256); a unit without it refuses the start."""
+
+    def start_with(self, pre: str) -> None:
+        import dataclasses
+
+        queue = self.pinned_queue()
+        unit = queue.config.unit_file
+        text = unit.read_text().split("\n", 1)[1]
+        unit.write_text("[Service]\n" + pre + text.split("\n", 1)[1])
+        queue.start()
+
+    def test_a_unit_without_the_install_check_refuses(self) -> None:
+        with self.assertRaises(ConfigError) as caught:
+            self.start_with("")
+        self.assertIn("verify-install", str(caught.exception))
+
+    def test_the_check_must_run_as_root(self) -> None:
+        with self.assertRaises(ConfigError):
+            self.start_with("ExecStartPre=/p/python -m landing_queue.cli verify-install "
+                            f"--install-record-sha256 {'e' * 64}\n")
+
+    def test_the_check_needs_the_record_sha(self) -> None:
+        with self.assertRaises(ConfigError):
+            self.start_with("ExecStartPre=+/p/python -m landing_queue.cli verify-install\n")
+
+    def test_the_variable_in_the_environment_refuses(self) -> None:
+        with self.assertRaises(ConfigError):
+            InstanceConfig.from_env({**self.env, "LANDING_INSTALL_RECORD_SHA256": "e" * 64})

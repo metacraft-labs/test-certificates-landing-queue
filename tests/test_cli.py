@@ -170,9 +170,6 @@ class CliTest(unittest.TestCase):
         self.assertIsNotNone(entry(self.store(), "proj", "feat"))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class StepManagedHooksTest(unittest.TestCase):
     """The step parses --managed-hooks into its request.
@@ -247,3 +244,30 @@ class StepManagedHooksTest(unittest.TestCase):
         self.assertEqual(len(seen), 1)
         self.assertIsNone(seen[0].managed_hooks)
         self.assertIsNone(seen[0].signer)
+
+
+class VerifyInstallCommandTest(unittest.TestCase):
+    """verify-install refuses, exiting non-zero with the reason, when the
+    install cannot be shown to be the recorded commit (here the record is
+    the test user's, not root's)."""
+
+    def test_an_untrusted_record_refuses(self) -> None:
+        import shutil as sh
+
+        directory = Path(tempfile.mkdtemp(prefix="landing-queue-verify-"))
+        self.addCleanup(sh.rmtree, directory, True)
+        record = directory / "install.record"
+        record.write_text("commit=" + "a" * 40 + "\nremote=https://h.example/r.git\n"
+                          "ref=refs/heads/main\n")
+        record.chmod(0o644)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code = main(["verify-install", "--install", str(directory), "--record", str(record),
+                         "--install-record-sha256", "0" * 64, "--work-root", str(directory),
+                         "--git", sh.which("git")])
+        self.assertNotEqual(code, 0)
+        self.assertIn("install record", err.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

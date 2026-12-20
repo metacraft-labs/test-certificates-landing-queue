@@ -152,7 +152,8 @@ _INSTANCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9@:._-]*")
 
 #: Environment names of the security flags, which are refused if set.
 _ARGV_ONLY = ("LANDING_MANAGED_HOOKS", "LANDING_PINNED_GIT_CONFIG",
-              "LANDING_PINNED_GIT_CONFIG_SHA256", "LANDING_SIGNING_KEY_SHA256")
+              "LANDING_PINNED_GIT_CONFIG_SHA256", "LANDING_SIGNING_KEY_SHA256",
+              "LANDING_INSTALL_RECORD_SHA256")
 
 
 def _trusted_unit_text(path: Path, owners: tuple[int, ...]) -> str:
@@ -182,6 +183,30 @@ def _trusted_unit_text(path: Path, owners: tuple[int, ...]) -> str:
     if problems:
         raise ConfigError(f"the installed unit cannot be trusted: {'; '.join(problems)}")
     return text
+
+
+def _runs_install_check(command: str) -> bool:
+    """Whether an ExecStartPre= command runs the install check as root
+    (the ``+`` prefix) with a record sha256."""
+    prefix = command[:len(command) - len(command.lstrip("-@:+!"))]
+    if "+" not in prefix:
+        return False
+    try:
+        words = shlex.split(command.lstrip("-@:+!"))
+    except ValueError:
+        return False
+    for index, word in enumerate(words[:-1]):
+        if (word == "landing_queue.cli" or os.path.basename(word) == "landing-queue") \
+                and words[index + 1] == "verify-install":
+            rest = words[index + 2:]
+            for position, value in enumerate(rest):
+                name, equals, given = value.partition("=")
+                if name == "--install-record-sha256":
+                    given = given if equals else (rest[position + 1]
+                                                   if position + 1 < len(rest) else "")
+                    return re.fullmatch(r"[0-9a-f]{64}", given) is not None
+            return False
+    return False
 
 
 def _run_flags(command: str, flags: tuple[str, ...]) -> dict[str, str] | None:
@@ -1304,6 +1329,7 @@ class Queue:
         if dropins.is_dir():
             files += sorted(path for path in dropins.iterdir() if path.name.endswith(".conf"))
         commands: list[str] = []
+        pre_commands: list[str] = []
         instance_files: list[Path] = []
         for path in files:
             # A line ending in a backslash continues on the next
@@ -1316,9 +1342,19 @@ class Queue:
                     named = line[len("EnvironmentFile="):].strip().lstrip("-")
                     if named:
                         instance_files.append(Path(named))
+                if line.startswith("ExecStartPre="):
+                    value = line[len("ExecStartPre="):].strip()
+                    pre_commands = [] if not value else pre_commands + [value]
                 if line.startswith("ExecStart="):
                     value = line[len("ExecStart="):].strip()
                     commands = [] if not value else commands + [value]
+        if self.signer is not None and not any(_runs_install_check(command)
+                                               for command in pre_commands):
+            # D1: with the switch on, root checks the install against a
+            # fresh clone before every start.
+            raise ConfigError(f"the gate-user switch is on, but the installed unit {unit} does "
+                              "not run 'verify-install --install-record-sha256 <sha256>' as "
+                              "root before the queue (ExecStartPre=+)")
         if self.signer is not None:
             # With the switch on, the instance file is root's like the unit
             # (D2): candidate code must not be able to rewrite what the next
