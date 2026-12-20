@@ -85,14 +85,18 @@ class Fixture(unittest.TestCase):
         self.root = Path(tempfile.mkdtemp(prefix="gaterun-", dir=base))
         self.root.chmod(0o755)
         self.addCleanup(shutil.rmtree, self.root, True)
+        # Modes set explicitly: mkdir's are masked by the caller's umask.
         for name in ("gate", "exchange", "state", "state/commands", "install", "proc",
                      "cgroup"):
-            (self.root / name).mkdir(mode=0o755)
+            (self.root / name).mkdir()
+            (self.root / name).chmod(0o755)
         (self.root / "proc/sys/kernel/yama").mkdir(parents=True)
         (self.root / "state/commands").chmod(0o700)
         for name in ("verdict", "events"):
-            (self.root / "exchange" / name).mkdir(mode=0o755)
-        (self.root / "exchange/args").mkdir(mode=0o711)
+            (self.root / "exchange" / name).mkdir()
+            (self.root / "exchange" / name).chmod(0o755)
+        (self.root / "exchange/args").mkdir()
+        (self.root / "exchange/args").chmod(0o711)
         (self.root / "proc/sys/kernel/yama/ptrace_scope").write_text("1\n")
         (self.root / "gate/attempt/work").mkdir(parents=True)
         self.ran: list[list[str]] = []
