@@ -273,12 +273,14 @@ pkgs.testers.runNixOSTest {
     ID_TIP = "a" * 40
     TREE = "b" * 40
 
+    # stderr is captured with stdout: machine.execute returns stdout only,
+    # and a check that a refusal says something must see where it is said.
     def as_queue(command):
-        return machine.execute(f"runuser -u landing-queue -- {command}")
+        return machine.execute(f"runuser -u landing-queue -- {command} 2>&1")
 
     def as_gate(command):
         return machine.execute(
-            f"runuser -u landing-gate -- ${pkgs.bash}/bin/bash -c {json.dumps(command)}")
+            f"runuser -u landing-gate -- ${pkgs.bash}/bin/bash -c {json.dumps(command)} 2>&1")
 
     def call(kind, tip=ID_TIP, tree=TREE, cwd=""):
         status, out = as_queue(f"${pythonBin} -I ${callProgram} {kind} {tip} {tree} '{cwd}'")
