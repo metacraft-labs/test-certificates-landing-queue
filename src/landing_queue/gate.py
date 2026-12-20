@@ -771,6 +771,9 @@ def _run_step(
     if request.queue_pushes:
         # The switch on: the queue's own process pushes, with credentials
         # this step never has; the step ends with its verdict on the tip.
+        if request.signer is None:
+            return finish(GateOutcome(QUEUE_ERROR, "step", "a tip is left for the queue's push "
+                                      "only with the switch on (a signer)", tree=tree))
         unverified = _unverified_queue_commits(request)
         if unverified:
             return finish(GateOutcome(QUEUE_ERROR, "signing", "a commit the queue made does "

@@ -862,6 +862,22 @@ class RunnerTest(GateFixture):
         self.assertEqual((outcome.kind, outcome.detail), (QUEUE_ERROR, "step"))
         self.assertEqual(self.origin_main(), base)
 
+    def test_a_forged_ready_never_makes_the_queue_push(self) -> None:
+        # With the switch off READY is not an outcome the queue acts on: a
+        # status file is never push authority.
+        wrap = ("sh", "-c",
+                'printf \'{"event": "started"}\\n{"event": "result", "outcome": '
+                '{"kind": "ready"}}\\n\' >> "$1"', "wrap")
+        runner = self.runner(wrap)
+        tip, base = self.batch_tip()
+        pushed = []
+        with mock.patch.object(runner, "_step_argv", lambda t, b, u, status, log: [str(status)]), \
+                mock.patch.object(runner, "_queue_push", lambda *a: pushed.append(a)):
+            outcome = runner.run(tip, base)
+        self.assertEqual(pushed, [])
+        self.assertNotEqual(outcome.kind, LANDED)
+        self.assertEqual(self.origin_main(), base)
+
     def test_admission_is_bounded(self) -> None:
         runner = self.runner(("sh", "-c", "sleep 60", "wrap"), admission_limit=1.0)
         tip, base = self.batch_tip()
@@ -1524,6 +1540,14 @@ class QueuePushTest(GateFixture):
         tip, base = self.signed_batch_tip(signer)
         judged = gate.GateOutcome(gate.READY, "", "ready", tree="0" * 40)
         outcome = runner._queue_push(judged, str(self.origin), tip, base)
+        self.assertEqual(outcome.kind, gate.QUEUE_ERROR, outcome)
+        self.assertEqual(self.origin_main(), base)
+
+    def test_queue_pushes_without_the_switch_refuses(self) -> None:
+        # READY is for a switch-on gate only: without a signer the step
+        # never leaves a tip for the queue to push.
+        tip, base = self.batch_tip()
+        outcome = self.step(tip, base, queue_pushes=True)
         self.assertEqual(outcome.kind, gate.QUEUE_ERROR, outcome)
         self.assertEqual(self.origin_main(), base)
 
