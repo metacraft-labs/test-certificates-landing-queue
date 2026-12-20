@@ -661,7 +661,7 @@ class Queue:
         self._make_signer()
         self._check_install()
         self._check_flag_drift()
-        self._refuse_switch_on_without_queue_push()
+        self._refuse_switch_on_without_runner()
         self._status["hooks_check"] = (
             f"on: {self.config.managed_hooks}" if self.manifest is not None
             else hookset.off_message())
@@ -1419,19 +1419,22 @@ class Queue:
         if problems:
             raise ConfigError("the install cannot be trusted: " + "; ".join(problems))
 
-    def _refuse_switch_on_without_queue_push(self) -> None:
-        """With the switch on, the gate runs with none of the queue's
-        credentials, so the landing push must be the queue's own; until the
-        queue makes it, a start with the switch on refuses, saying why,
-        rather than starting and failing at the first landing.
+    def _refuse_switch_on_without_runner(self) -> None:
+        """With the switch on, the queue makes the landing push on the
+        gate's verdict, so that verdict must come from where candidate code
+        cannot write it: the root runner, running the gate as its own user.
+        Until the queue runs the gate through it, a start with the switch on
+        refuses, saying why, rather than trusting a verdict the gate's own
+        status file gives.
 
         Raises:
             ConfigError: the switch is on.
         """
         if self.signer is not None and not self.switch_on_supported:
             raise ConfigError("the gate-user switch is on (--pinned-git-config is given), but "
-                              "this queue does not yet make the landing push itself, which the "
-                              "switch needs: start it without the pin flags")
+                              "this queue does not yet run the gate through the root runner, "
+                              "whose verdict the queue's landing push needs: start it without "
+                              "the pin flags")
 
     def _make_signer(self) -> None:
         """With the pin flags given, build the queue's signer from the

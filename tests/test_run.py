@@ -1930,15 +1930,15 @@ class PinnedGitRunsTest(PinnedGitConfigStartTest):
 
 
 class SwitchOnRefusedTest(PinnedGitConfigStartTest):
-    """Until the queue makes the landing push itself, a start with the
-    switch on refuses, saying why, rather than failing at the first push."""
+    """Until the queue runs the gate through the root runner, whose verdict
+    its landing push needs, a start with the switch on refuses, saying why."""
 
     def test_a_start_with_the_switch_on_refuses(self) -> None:
         queue = self.pinned_queue()
         queue.switch_on_supported = False
         with self.assertRaises(ConfigError) as caught:
             queue.start()
-        self.assertIn("does not yet make the landing push", str(caught.exception))
+        self.assertIn("does not yet run the gate through the root runner", str(caught.exception))
 
     def test_a_start_with_the_switch_off_is_unaffected(self) -> None:
         self.queue().start()
