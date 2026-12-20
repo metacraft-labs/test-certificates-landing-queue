@@ -256,6 +256,24 @@ def _argv_runs_install_check(words: list[str]) -> bool:
     return re.fullmatch(r"[0-9a-f]{64}", digest) is not None
 
 
+#: The queue unit's commands other than ExecStart=, as systemd's bus names
+#: them: with the switch on, each must be in the pinned form.
+_OTHER_COMMANDS = ("ExecConditionEx", "ExecStartPreEx", "ExecStartPostEx", "ExecReloadEx",
+                   "ExecStopEx", "ExecStopPostEx")
+
+
+def _pinned_queue_command(entry: tuple[str, list[str], set[str]]) -> bool:
+    """Whether a command of the queue's unit loads only what the install
+    pins: a Python named by its store path, run as itself (systemd's ``@``
+    would let argv[0] differ from the program), with no prefix, as
+    ``-s -P -m landing_queue.cli``. ``-s`` keeps the user site and ``-P``
+    the working directory off the import path, so nothing the queue's user
+    wrote is imported."""
+    path, argv, flags = entry
+    return (not flags and _PINNED_PYTHON.fullmatch(path) is not None and argv[:1] == [path]
+            and argv[1:5] == ["-s", "-P", "-m", "landing_queue.cli"])
+
+
 def _busctl_value(shown: str, signature: str) -> list:
     """The value of a ``busctl --json=short get-property`` answer, which must
     have D-Bus type ``signature``.
@@ -292,7 +310,7 @@ def _exec_entries(shown: str) -> list[tuple[str, list[str], set[str]]]:
     for item in _busctl_value(shown, "a(sasasttttuii)"):
         if not (isinstance(item, list) and len(item) == 10 and isinstance(item[0], str)
                 and _strings(item[1]) and _strings(item[2])):
-            raise ConfigError("systemd's ExecStartPreEx has an entry of another shape")
+            raise ConfigError("systemd's command property has an entry of another shape")
         entries.append((item[0], list(item[1]), set(item[2])))
     return entries
 
@@ -1668,6 +1686,16 @@ class Queue:
             if name not in strings(own_unit, UNIT, prop):
                 raise ConfigError(f"the gate-user switch is on, but {own_unit} does not "
                                   f"{prop}= {name}, so the queue could start without its check")
+        # Its other commands load nothing the queue's user could write,
+        # and it runs from /, never the queue's home.
+        for prop in _OTHER_COMMANDS:
+            if not all(map(_pinned_queue_command, _exec_entries(get(own_unit, SERVICE, prop)))):
+                raise ConfigError(f"the gate-user switch is on, but {own_unit}'s {prop[:-2]}= "
+                                  "runs a command not in the form '<python by store path> -s -P "
+                                  "-m landing_queue.cli ...' with no prefix")
+        if scalar(own_unit, SERVICE, "WorkingDirectory", "s") != "/":
+            raise ConfigError(f"the gate-user switch is on, but {own_unit} does not run with "
+                              "WorkingDirectory=/")
         started = _exec_entries(get(own_unit, SERVICE, "ExecStartEx"))
         if len(started) != 1 or _PINNED_PYTHON.fullmatch(started[0][0]) is None \
                 or started[0][1][:1] != [started[0][0]] \

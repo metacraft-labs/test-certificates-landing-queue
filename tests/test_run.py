@@ -1456,6 +1456,12 @@ CHECK_UNIT = "landing-queue-install-check@gate.service"
 STORE_CHECK = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-landing-queue/installcheck.py"
 #: How a switch-on unit starts the queue.
 RUN_ARGV = [PINNED_PYTHON, "-s", "-P", "-m", "landing_queue.cli", "run"]
+#: The queue unit's commands other than ExecStart=, as systemd's bus names them.
+OTHER_COMMANDS = ("ExecConditionEx", "ExecStartPreEx", "ExecStartPostEx", "ExecReloadEx",
+                  "ExecStopEx", "ExecStopPostEx")
+#: The template check, as the switch-on drop-in gives it again.
+CHECK_UNIT_ARGV = [PINNED_PYTHON, "-s", "-P", "-m", "landing_queue.cli", "check-unit",
+                   "--template", "/var/lib/landing-queue-root/install/deploy/landing-queue@.service"]
 
 
 def check_argv(install, instance_files=()) -> list[str]:
@@ -1493,7 +1499,8 @@ class FakeSystemd:
         return {
             (OWN_UNIT, "EnvironmentFiles"): ("a(sb)", [[str(p), False]
                                                        for p in self.instance_files]),
-            (OWN_UNIT, "ExecStartPreEx"): self.entries(),
+            **{(OWN_UNIT, prop): self.entries() for prop in OTHER_COMMANDS},
+            (OWN_UNIT, "WorkingDirectory"): ("s", "/"),
             (OWN_UNIT, "Requires"): ("as", ["sysinit.target", CHECK_UNIT]),
             (OWN_UNIT, "After"): ("as", ["network.target", CHECK_UNIT]),
             (OWN_UNIT, "ExecStartEx"): self.entries((PINNED_PYTHON, [*RUN_ARGV, "--once"], [])),
@@ -2498,6 +2505,59 @@ class RootInstallUnitTest(PinnedGitConfigStartTest):
                     OWN_UNIT, "ExecStartEx", *FakeSystemd.entries(*entries)),
                     "-s -P -m landing_queue.cli run")
 
+    def test_a_pinned_template_check_passes(self) -> None:
+        # The drop-in gives check-unit again in the start line's form.
+        fake = self.start_with(lambda fake, queue: fake.set(
+            OWN_UNIT, "ExecStartPreEx", *FakeSystemd.entries((PINNED_PYTHON, CHECK_UNIT_ARGV, []))))
+        asked = {(unit, prop) for unit, _, prop in fake.asked}
+        # Anti-vacuity: every command property and the directory were read.
+        for prop in (*OTHER_COMMANDS, "WorkingDirectory"):
+            self.assertIn((OWN_UNIT, prop), asked)
+
+    def test_no_other_command_runs_in_another_form(self) -> None:
+        # The template's own ExecStartPre=, as it is without the drop-in.
+        template = ("/usr/bin/env", ["/usr/bin/env", "PYTHONPATH=${LANDING_PROGRAM}/src",
+                                     "${LANDING_PYTHON}", "-m", "landing_queue.cli", "check-unit",
+                                     "--template", "x"], [])
+        rest = CHECK_UNIT_ARGV[5:]
+        forms = (
+            ("the template's, through env", template),
+            ("a python from a variable", (PINNED_PYTHON, ["${LANDING_PYTHON}",
+                                                          *CHECK_UNIT_ARGV[1:]], [])),
+            ("an unpinned python", ("/usr/bin/python3", ["/usr/bin/python3",
+                                                         *CHECK_UNIT_ARGV[1:]], [])),
+            ("no -s", (PINNED_PYTHON, [PINNED_PYTHON, "-P", "-m", "landing_queue.cli", *rest], [])),
+            ("no -P", (PINNED_PYTHON, [PINNED_PYTHON, "-s", "-m", "landing_queue.cli", *rest], [])),
+            ("another module", (PINNED_PYTHON, [PINNED_PYTHON, "-s", "-P", "-m", "evil", *rest],
+                                [])),
+            ("a script, not the module", (PINNED_PYTHON, [PINNED_PYTHON, "-s", "-P",
+                                                          "/var/lib/landing-queue/x.py"], [])),
+            ("@ another program", ("/run/evil", CHECK_UNIT_ARGV, [])),
+            ("the + prefix", (PINNED_PYTHON, CHECK_UNIT_ARGV, ["privileged"])),
+            ("the - prefix", (PINNED_PYTHON, CHECK_UNIT_ARGV, ["ignore-failure"])),
+            ("the ! prefix", (PINNED_PYTHON, CHECK_UNIT_ARGV, ["no-setuid"])),
+            ("no argv", (PINNED_PYTHON, [], [])),
+        )
+        for prop in OTHER_COMMANDS:
+            for name, entry in forms:
+                with self.subTest(prop=prop, form=name):
+                    self.refuses(lambda fake, queue, p=prop, e=entry: fake.set(
+                        OWN_UNIT, p, *FakeSystemd.entries(e)),
+                        f"{prop[:-2]}= runs a command not in the form")
+            with self.subTest(prop=prop, form="a good one, then a bad one"):
+                self.refuses(lambda fake, queue, p=prop: fake.set(
+                    OWN_UNIT, p, *FakeSystemd.entries((PINNED_PYTHON, CHECK_UNIT_ARGV, []),
+                                                      template)),
+                    f"{prop[:-2]}= runs a command not in the form")
+
+    def test_the_working_directory_is_the_root(self) -> None:
+        for directory in ("", "~", "!/", "/var/lib/landing-queue", "/home/landing-queue", "//"):
+            with self.subTest(directory=directory):
+                self.refuses(lambda fake, queue, d=directory: fake.set(
+                    OWN_UNIT, "WorkingDirectory", "s", d), "WorkingDirectory=/")
+        self.refuses(lambda fake, queue: fake.set(OWN_UNIT, "WorkingDirectory", "as", ["/"]),
+                     "WorkingDirectory")
+
     def test_a_queue_without_p_refuses(self) -> None:
         def change(fake, queue):
             queue.safe_path = False
@@ -2703,6 +2763,24 @@ class ExampleUnitsTest(unittest.TestCase):
         self.assertEqual(argv[argv.index("--install-check-unit") + 1], unit)
         self.assertFalse([line for line in lines if "installcheck" in line
                           and line.startswith("ExecStartPre")])
+
+    def test_the_queue_drop_in_replaces_the_template_s_other_commands(self) -> None:
+        # The template's ExecStartPre= runs from the queue's home through
+        # env, with a python the instance file names. The drop-in empties it
+        # first, then gives only commands the switch-on start accepts.
+        lines = self.lines("security-flags.conf.example")
+        pre = [line[len("ExecStartPre="):] for line in lines if line.startswith("ExecStartPre=")]
+        self.assertEqual(pre[0], "", "the drop-in must empty ExecStartPre= first")
+        self.assertGreater(len(pre), 1, "the template check (Q7) is given again")
+        for command in pre[1:]:
+            argv = shlex.split(command)
+            self.assertTrue(run_module._pinned_queue_command((argv[0], argv, set())), argv)
+        self.assertIn("check-unit", pre[1].split())
+        self.assertEqual([line for line in lines if line.startswith("WorkingDirectory=")],
+                         ["WorkingDirectory=/"])
+        for prop in ("ExecCondition=", "ExecStartPost=", "ExecReload=", "ExecStop=",
+                     "ExecStopPost="):
+            self.assertFalse([line for line in lines if line.startswith(prop)], prop)
 
 
 class BusctlTest(unittest.TestCase):

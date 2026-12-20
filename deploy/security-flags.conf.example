@@ -30,6 +30,16 @@ After=landing-queue-install-check@%i.service
 # either missing), and the python is named by its store path, never through
 # a variable an instance file could set.
 Environment=PYTHONPATH=<the install>/src
+# No other command of the unit loads what the queue's user can write. The
+# template's ExecStartPre= runs the unit check through env, with a python the
+# instance file names, from the queue's home; emptied here, then given again
+# in the run line's form. A switch-on start refuses any other command of the
+# unit (ExecCondition=, ExecStartPre=, ExecStartPost=, ExecReload=,
+# ExecStop=, ExecStopPost=) not in that form, and any working directory but /.
+WorkingDirectory=/
+ExecStartPre=
+ExecStartPre=/nix/store/<hash>-python3-<version>/bin/python3 -s -P -m landing_queue.cli check-unit \
+    --template <the install>/deploy/landing-queue@.service
 ExecStart=
 ExecStart=/nix/store/<hash>-python3-<version>/bin/python3 -s -P -m landing_queue.cli run \
     --managed-hooks /etc/landing-queue/managed-hooks \
