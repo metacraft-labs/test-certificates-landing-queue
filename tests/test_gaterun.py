@@ -51,11 +51,11 @@ def config_text(root: Path, **changes) -> str:
         "gate_uid": GATE_UID, "gate_gid": GATE_GID, "queue_uid": QUEUE_UID,
         "gate_timeout_seconds": 600, "gate_memory_max": "8G", "nix_daemon": False,
         "gate_root": f"{root}/gate", "exchange": f"{root}/exchange",
-        "state_dir": f"{root}/state", "python": "/nix/store/x-python3/bin/python3",
-        "exec_program": f"{root}/install/gateexec.py",
-        "reset_program": f"{root}/install/gatereset.py",
-        "env_program": "/run/current-system/sw/bin/env",
-        "systemd_run": "/run/current-system/sw/bin/systemd-run",
+        "state_dir": f"{root}/state", "python": f"{STORE}-python3-3.12.8/bin/python3",
+        "exec_program": f"{STORE}-landing-queue-root/lib/gateexec.py",
+        "reset_program": f"{STORE}-landing-queue-root/lib/gatereset.py",
+        "env_program": f"{STORE}-coreutils-9.5/bin/env",
+        "systemd_run": f"{STORE}-systemd-257.10/bin/systemd-run",
         "ssl_cert_file": "/etc/ssl/certs/ca-certificates.crt",
         "signing_key": f"{root}/state/keys/signing",
         "path": ["/run/current-system/sw/bin"],
@@ -162,6 +162,16 @@ class ConfigTest(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(GateRunError) as caught:
                 self.parse(**{key: None})
             self.assertIn(key, str(caught.exception))
+
+    def test_what_root_runs_must_be_in_the_store(self) -> None:
+        # A path outside the store could be changed in place; a writable
+        # exec program could make even the probe "pass".
+        for key in ("python", "exec_program", "reset_program", "env_program", "systemd_run"):
+            for value in ("/run/current-system/sw/bin/env", "/var/lib/lq/bin/gateexec.py",
+                          f"{STORE}-x/../../../var/lib/lq/gateexec.py", f"{STORE}-x"):
+                with self.subTest(key=key, value=value), self.assertRaises(GateRunError) as caught:
+                    self.parse(**{key: value})
+                self.assertIn(key, str(caught.exception))
 
     def test_an_unknown_key_refuses(self) -> None:
         with self.assertRaises(GateRunError):
@@ -366,7 +376,7 @@ class ServiceArgvTest(Fixture):
         assigned = [w.split("=", 1)[0] for w in argv[start + 3:] if "=" in w]
         self.assertEqual(sorted(assigned), sorted(
             w.split("=", 1)[0] for w in gaterun.allow_list(self.config)))
-        self.assertEqual(argv[-5:], [str(self.config.python), "-I",
+        self.assertEqual(argv[-6:], [str(self.config.python), "-I", "-S",
                                      str(self.config.exec_program), "/x/args", ID])
 
     def test_the_reset_service_runs_the_reset_program_only(self) -> None:
@@ -661,3 +671,23 @@ class ExampleTest(unittest.TestCase):
                       f"--config /x run {ID}"):
             self.assertIsNone(re.fullmatch(pattern[1:-1], other), other)
         self.assertNotIn("SETENV", rule)
+        # The launcher is pinned by its digest, right before its path.
+        self.assertIn("NOPASSWD: sha256:<the launcher's sha256> "
+                      "/var/lib/landing-queue-root/bin/gaterun ^run ", rule)
+
+    def test_the_launcher_runs_only_store_programs_isolated(self) -> None:
+        import shlex
+
+        text = (self.deploy / "gaterun.launcher.example").read_text()
+        lines = text.splitlines()
+        self.assertRegex(lines[0], r"^#!/nix/store/<hash>-bash-<version>/bin/bash$")
+        command = " ".join(line.rstrip("\\").strip() for line in lines
+                           if line and not line.startswith("#"))
+        words = shlex.split(command.replace("<the configuration's sha256>", "SHA"))
+        self.assertEqual(words[0], "exec")
+        store = [word for word in words if word.startswith("/nix/store/")]
+        self.assertEqual(store, words[1:2] + words[3:4] + words[6:7])
+        self.assertEqual(words[2], "-i")
+        self.assertEqual(words[4:6], ["-I", "-S"])
+        self.assertEqual(words[7:], ["--config", "/var/lib/landing-queue-root/main/gate-run.toml",
+                                     "--config-sha256", "SHA", "$@"])

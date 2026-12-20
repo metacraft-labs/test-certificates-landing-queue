@@ -1,5 +1,7 @@
 # The one command the queue's user may run as root: the runner's launcher,
-# with exactly "run <id>". Needs sudo 1.9.10 or later (regular expressions
-# in arguments). No SETENV; env_reset is the default and stays.
+# pinned by its sha256 (sudoers(5), Digest_Spec), with exactly "run <id>".
+# Needs sudo 1.9.10 or later (regular expressions in arguments). No SETENV;
+# env_reset is the default and stays. sudo matches the arguments joined by
+# spaces, so the runner refuses any other argument count itself.
 Defaults!/var/lib/landing-queue-root/bin/gaterun env_reset, !setenv
-landing-queue ALL=(root) NOPASSWD: /var/lib/landing-queue-root/bin/gaterun ^run [0-9a-f]{40}-[0-9a-f]{32}$
+landing-queue ALL=(root) NOPASSWD: sha256:<the launcher's sha256> /var/lib/landing-queue-root/bin/gaterun ^run [0-9a-f]{40}-[0-9a-f]{32}$

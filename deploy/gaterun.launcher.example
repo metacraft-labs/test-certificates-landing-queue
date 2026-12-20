@@ -1,9 +1,13 @@
-#!/run/current-system/sw/bin/bash
+#!/nix/store/<hash>-bash-<version>/bin/bash
 # The root runner's launcher, root:root 0555: the only path the sudo rule
-# names. It pins the interpreter, the runner and its configuration; the
-# caller supplies only "run <id>", which the runner checks again.
-exec /run/current-system/sw/bin/env -i \
-  /nix/store/<hash>-python3-<version>/bin/python3 -I \
-  /var/lib/landing-queue-root/bin/gaterun.py \
+# names, which pins this file by its sha256. It pins in turn every program
+# by its store path (content nobody can change in place) and the runner's
+# configuration by its sha256. The caller supplies only "run <id>", which
+# the runner checks again. -I -S: no user site, no working directory, no
+# PYTHON* variables and no site module (a nixpkgs Python's sitecustomize
+# reads NIX_PYTHONPATH).
+exec /nix/store/<hash>-coreutils-<version>/bin/env -i \
+  /nix/store/<hash>-python3-<version>/bin/python3 -I -S \
+  /nix/store/<hash>-landing-queue-root/lib/gaterun.py \
   --config /var/lib/landing-queue-root/main/gate-run.toml \
   --config-sha256 <the configuration's sha256> "$@"

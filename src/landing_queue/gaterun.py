@@ -37,7 +37,7 @@ for what the queue protects, the signing key always among them,
 root>/attempt``, and the hardening listed in :func:`service_argv`), with an
 environment built from nothing. No value from a candidate, a remote or the
 commands file is on systemd's command line: the command is ``env -i
-<allow-list> <python> -I <exec program> <arguments file> <id>``, and the
+<allow-list> <python> -I -S <exec program> <arguments file> <id>``, and the
 root-written arguments file is read by the exec program, which runs exactly
 the words it holds after checking that the file names ``<id>``.
 
@@ -100,6 +100,8 @@ _OUTCOMES = ("passed", "failed", "leftover-killed", "refused")
 #: The nix daemon's socket: inaccessible unless the configuration says the
 #: gate builds through it (and then the gate user must not be trusted).
 NIX_DAEMON_SOCKET = "/nix/var/nix/daemon-socket"
+#: The programs root runs or hands the gate: each a /nix/store path.
+_STORE_KEYS = ("python", "exec_program", "reset_program", "env_program", "systemd_run")
 _PATH_KEYS = ("gate_root", "exchange", "state_dir", "python", "exec_program", "reset_program",
               "env_program", "systemd_run", "ssl_cert_file", "signing_key")
 _LIST_KEYS = ("path", "inaccessible", "read_only")
@@ -367,6 +369,11 @@ def parse_config(data: bytes) -> Config:
         raise GateRunError("gate_memory_max must be a MemoryMax= size such as 8G")
     for key in _PATH_KEYS:
         _plain_path(table[key], key)
+    for key in _STORE_KEYS:
+        # What root runs, or hands the gate to run, is pinned by its store
+        # path: nobody can change a store path's content in place.
+        if _STORE_PROGRAM.fullmatch(table[key]) is None or ".." in table[key].split("/"):
+            raise GateRunError(f"{key} must be a program in /nix/store")
     for key in _LIST_KEYS:
         if not all(isinstance(item, str) for item in table[key]):
             raise GateRunError(f"{key} must be a list of strings")
@@ -763,7 +770,7 @@ def service_argv(config: Config, command_id: str, arguments: Path | None,
     for prop in properties:
         if prop is not None:
             argv += ["-p", prop]
-    argv += ["--", str(config.env_program), "-i", *allow_list(config), str(config.python), "-I"]
+    argv += ["--", str(config.env_program), "-i", *allow_list(config), str(config.python), "-I", "-S"]
     if reset:
         # The queue's checkouts, which the attempt clones from, are another
         # user's: the reset writes them into home/.gitconfig as safe.directory.

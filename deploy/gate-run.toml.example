@@ -17,11 +17,13 @@ nix_daemon = false
 gate_root = "/var/lib/landing-queue-gate/main"
 exchange = "/var/lib/landing-queue-root/main"
 state_dir = "/var/lib/landing-queue/main"
+# What root runs or hands the gate to run: each a program in /nix/store,
+# whose content nobody can change in place.
 python = "/nix/store/<hash>-python3-<version>/bin/python3"
-exec_program = "/var/lib/landing-queue-root/bin/gateexec.py"
-reset_program = "/var/lib/landing-queue-root/bin/gatereset.py"
-env_program = "/run/current-system/sw/bin/env"
-systemd_run = "/run/current-system/sw/bin/systemd-run"
+exec_program = "/nix/store/<hash>-landing-queue-root/lib/gateexec.py"
+reset_program = "/nix/store/<hash>-landing-queue-root/lib/gatereset.py"
+env_program = "/nix/store/<hash>-coreutils-<version>/bin/env"
+systemd_run = "/nix/store/<hash>-systemd-<version>/bin/systemd-run"
 ssl_cert_file = "/etc/ssl/certs/ca-certificates.crt"
 # Always inaccessible to the gate, and always probed.
 signing_key = "/var/lib/landing-queue/main/keys/signing"
