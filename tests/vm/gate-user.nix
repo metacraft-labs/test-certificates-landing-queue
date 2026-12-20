@@ -268,7 +268,7 @@ pkgs.testers.runNixOSTest {
   };
 
   testScript = ''
-    import json, re, shlex
+    import contextlib, json, re, shlex
 
     ID_TIP = "a" * 40
     TREE = "b" * 40
@@ -286,6 +286,14 @@ pkgs.testers.runNixOSTest {
         status, out = as_queue(f"${pythonBin} -I ${callProgram} {kind} {tip} {tree} '{cwd}'")
         found = re.search(r"^(VERDICT|NO-VERDICT) ?(\S*)", out, re.M)
         return (found.group(2) if found and found.group(1) == "VERDICT" else None), out
+
+    @contextlib.contextmanager
+    def case(number, title):
+        # One line per case that ran to its end: the run's evidence must
+        # show each case passed, not only that no check failed.
+        with subtest(f"{number}. {title}"):
+            yield
+            print(f"CASE-PASSED {number}")
 
     def expect(what, got, wanted, out=""):
         if got != wanted:
@@ -309,7 +317,7 @@ pkgs.testers.runNixOSTest {
         "install -o root -g landing-queue -m 0640 /dev/null ${instanceFile}",
     )
 
-    with subtest("1. sudo shape: sudo itself allows exactly 'run <id>'"):
+    with case("1", "sudo shape: sudo itself allows exactly 'run <id>'"):
         version = machine.succeed("sudo --version").splitlines()[0]
         release = re.search(r"(\d+)\.(\d+)\.(\d+)", version)
         assert release is not None, f"no sudo version in {version!r}"
@@ -402,7 +410,7 @@ pkgs.testers.runNixOSTest {
                bool({"TZ", "LANG", "LC_ALL", "TERMINFO", "NIXOS_NO_CHECK"} & set(got)), True,
                str(sorted(got)))
 
-    with subtest("2. probe: every protected class, opened three ways"):
+    with case("2", "probe: every protected class, opened three ways"):
         outcome, out = call("probe")
         expect("the probe passes with the deployed permissions (positive control)",
                outcome, "passed", out)
@@ -436,7 +444,7 @@ pkgs.testers.runNixOSTest {
         expect("the probe fails on a missing protected path", outcome, "failed", out)
         machine.succeed("mv /root/signing.saved ${signingKey}")
 
-    with subtest("2b. the queue's own start refuses on the probe, before the not-yet refusal"):
+    with case("2b", "the queue's own start refuses on the probe, before the not-yet refusal"):
         # The real switch-on start: root's install check against an https
         # remote, in a root unit of its own with no environment, which the
         # queue's unit requires; then the queue's run with every pin flag,
@@ -578,7 +586,7 @@ pkgs.testers.runNixOSTest {
                "does not yet run the gate through the root runner" in journal, True, journal)
         expect("the queue's start still refuses", status != 0, True, journal)
 
-    with subtest("3. sandbox: a check reaches nothing the queue protects"):
+    with case("3", "sandbox: a check reaches nothing the queue protects"):
         outcome, out = call("prepare")
         expect("prepare lays out the attempt (positive control)", outcome, "passed", out)
         queue_pid = machine.succeed(
@@ -595,13 +603,13 @@ pkgs.testers.runNixOSTest {
         expect("the attack program ran (anti-vacuity)", "ATTACKS-DONE" in out, True, out)
         machine.succeed(f"kill {queue_pid}")
 
-    with subtest("4. leftovers: nothing of the gate outlives its command"):
+    with case("4", "leftovers: nothing of the gate outlives its command"):
         outcome, out = call("repair")
         expect("the double fork ends with the command", outcome in ("passed", "leftover-killed"),
                True, out)
         machine.fail("pgrep -u landing-gate")
 
-    with subtest("5. verdicts: the gate cannot write one, the queue reads only root's"):
+    with case("5", "verdicts: the gate cannot write one, the queue reads only root's"):
         status, out = as_gate("touch ${exchange}/verdict/" + "f" * 40 + "-" + "0" * 32)
         expect("the gate cannot create a verdict", status != 0, True, out)
         status, out = as_gate("touch ${exchange}/x")
@@ -633,7 +641,7 @@ pkgs.testers.runNixOSTest {
         status, out = as_queue(f"${pythonBin} -I -c \"{check}\"")
         expect("the same verdict as root's is read (positive control)", status, 0, out)
 
-    with subtest("6. a planted attempt link is recorded and replaced"):
+    with case("6", "a planted attempt link is recorded and replaced"):
         as_gate("rm -rf ${gateRoot}/attempt && mkdir ${gateRoot}/decoy && "
                 "ln -s ${gateRoot}/decoy ${gateRoot}/attempt")
         before = set(machine.succeed("ls -A ${exchange}/events").split())
@@ -646,7 +654,7 @@ pkgs.testers.runNixOSTest {
         events = machine.succeed(f"cat ${exchange}/events/{new[0]}")
         expect("it names the planted link", "planted-entry symlink" in events, True, events)
 
-    with subtest("8. install: per-entry ownership with real users"):
+    with case("8", "install: per-entry ownership with real users"):
         check = (
             "import sys; sys.path.insert(0, '${src}');"
             "from pathlib import Path; from landing_queue.installcheck import ownership_problems as o;"
@@ -671,13 +679,13 @@ pkgs.testers.runNixOSTest {
             machine.succeed(undo)
         machine.succeed(f"${pythonBin} -I -c \"{check}\"")
 
-    with subtest("9. network per kind"):
+    with case("9", "network per kind"):
         outcome, out = call("candidate-check")
         expect("a kind with no prefix reaches nothing", outcome, "passed", out)
         outcome, out = call("pre-push")
         expect("a kind with a prefix reaches only it", outcome, "passed", out)
 
-    with subtest("10. ptrace scope 0 refuses"):
+    with case("10", "ptrace scope 0 refuses"):
         outcome, out = call("prepare")
         expect("a command runs with ptrace_scope 1 (positive control)", outcome, "passed", out)
         machine.succeed("sysctl -w kernel.yama.ptrace_scope=0")
@@ -686,7 +694,7 @@ pkgs.testers.runNixOSTest {
         expect("it says why", "ptrace_scope" in out, True, out)
         machine.succeed("sysctl -w kernel.yama.ptrace_scope=1")
 
-    with subtest("11. the canary: the host's systemd passes every word through both stages"):
+    with case("11", "the canary: the host's systemd passes every word through both stages"):
         outcome, out = call("canary")
         expect("the canary passes on this systemd", outcome, "passed", out)
         verdicts = machine.succeed("ls ${exchange}/verdict")
