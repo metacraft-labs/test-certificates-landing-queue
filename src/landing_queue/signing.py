@@ -50,12 +50,16 @@ class Signer:
         program: The pinned ``ssh-keygen``.
         email: The principal the allowed-signers file names (``user.email``).
         public_sha256: The recorded sha256 of the public key's base64 blob.
+        name: The commits' author and committer name (``user.name``); with
+            ``email``, the identity of every signed commit, never the
+            environment's.
     """
 
     key: Path
     program: Path
     email: str
     public_sha256: str
+    name: str = "landing-queue"
 
     def _env(self) -> dict[str, str]:
         # No agent: git signs from the key file alone.
@@ -114,8 +118,10 @@ class Signer:
         Raises:
             SigningError: git could not sign or make it. Never unsigned.
         """
+        identity = {"GIT_AUTHOR_NAME": self.name, "GIT_AUTHOR_EMAIL": self.email,
+                    "GIT_COMMITTER_NAME": self.name, "GIT_COMMITTER_EMAIL": self.email}
         done = gitcmd.run(cwd, *self._config(), "commit-tree", "-S", tree, *args,
-                          extra_env={**(extra_env or {}), **self._env()},
+                          extra_env={**(extra_env or {}), **identity, **self._env()},
                           input_bytes=input_bytes)
         commit = gitcmd.text(done.stdout)
         if done.returncode != 0 or not commit:

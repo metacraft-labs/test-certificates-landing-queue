@@ -145,5 +145,20 @@ class SignatureIsPinnedTest(unittest.TestCase):
                 self.assertFalse(signature_is_pinned(status, found, ssh, self.PINNED))
 
 
+
+@unittest.skipUnless(SSH_KEYGEN, "ssh-keygen is not on PATH")
+class SignedIdentityTest(SignerTest):
+    def test_a_signed_commit_takes_the_pinned_identity(self) -> None:
+        signer = Signer(self.key, Path(SSH_KEYGEN), "queue@example.invalid", self.pub_sha,
+                        name="Landing Queue")
+        tree = git(self.repo, "rev-parse", "HEAD^{tree}")
+        commit = signer.commit_tree(self.repo, tree, ["-p", "HEAD", "-m", "x"],
+                                    extra_env={"GIT_AUTHOR_NAME": "Ambient",
+                                               "GIT_AUTHOR_EMAIL": "ambient@example.invalid"})
+        raw = git(self.repo, "cat-file", "commit", commit)
+        self.assertIn("author Landing Queue <queue@example.invalid>", raw)
+        self.assertIn("committer Landing Queue <queue@example.invalid>", raw)
+
+
 if __name__ == "__main__":
     unittest.main()

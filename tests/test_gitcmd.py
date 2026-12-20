@@ -153,3 +153,34 @@ class HookEnvNoSystemTest(unittest.TestCase):
         from landing_queue import hookenv
         with mock.patch.dict(os.environ, {"GIT_CONFIG_NOSYSTEM": "0"}):
             self.assertEqual(hookenv.git_env()["GIT_CONFIG_NOSYSTEM"], "1")
+
+
+class PinnedGlobalTest(unittest.TestCase):
+    """With a pinned global configuration registered (the switch on), every
+    git command reads it as its global configuration, and a pin that no
+    longer checks refuses the command."""
+
+    def setUp(self) -> None:
+        self.dir = Path(tempfile.mkdtemp(prefix="landing-queue-pin-"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.addCleanup(gitcmd.unpin_global)
+        self.pinned = self.dir / "gitconfig"
+        self.pinned.write_text("[landingqueue]\n\tmarker = pinned\n")
+        self.good = True
+
+        def check() -> None:
+            if not self.good:
+                raise gitcmd.GitError("the pinned git configuration changed")
+
+        gitcmd.pin_global(self.pinned, check)
+        subprocess.run(["git", "init", "--quiet", str(self.dir / "repo")], check=True)
+
+    def test_git_reads_the_pinned_file(self) -> None:
+        self.assertEqual(gitcmd.git(self.dir / "repo", "config", "--global", "landingqueue.marker"),
+                         "pinned")
+
+    def test_a_pin_that_no_longer_checks_refuses_the_command(self) -> None:
+        self.good = False
+        with self.assertRaises(gitcmd.GitError) as caught:
+            gitcmd.run(self.dir / "repo", "status")
+        self.assertIn("changed", str(caught.exception))

@@ -1336,13 +1336,27 @@ class Queue:
             raise ConfigError("the pinned git configuration names OpenPGP signing; this queue "
                               "signs with its dedicated SSH key (the SSH form)")
         signer = Signer(Path(settings["user.signingkey"]), Path(settings["gpg.ssh.program"]),
-                        settings["user.email"], self.config.signing_key_sha256 or "")
+                        settings["user.email"], self.config.signing_key_sha256 or "",
+                        name=settings["user.name"])
         try:
             signer.check_key()
         except SigningError as error:
             raise ConfigError(f"the queue's signing key: {error}") from error
         self.signer = signer
         self.store.signer = signer
+        # From now on every git command of the queue reads the pinned file as
+        # its global configuration, re-checked before each one.
+        path = self.config.pinned_git_config
+        digest = self.config.pinned_git_config_sha256 or ""
+        owners, group = self.trusted_owners, self.trusted_group
+
+        def check() -> None:
+            try:
+                read_pinned_file(path, digest, owners=owners, group=group, mode=0o644)
+            except TrustedFileError as error:
+                raise gitcmd.GitError(f"the pinned git configuration changed: {error}") from error
+
+        gitcmd.pin_global(path, check)
 
     def _remote_urls(self) -> list[str]:
         """The https remote urls of the gate checkout and the store, read as

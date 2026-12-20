@@ -1440,6 +1440,10 @@ class PinnedGitConfigStartTest(LoopFixture):
         import hashlib
         import pwd
 
+        from landing_queue import gitcmd
+
+        # A pinned queue pins this process's git; never past the test.
+        self.addCleanup(gitcmd.unpin_global)
         self.me = pwd.getpwuid(os.getuid()).pw_name
         self.pinned_dir = self.root / "pinned"
         self.pinned_dir.mkdir(mode=0o755)
@@ -1835,3 +1839,23 @@ class OpenPgpFormTest(PinnedGitConfigStartTest):
         with self.assertRaises(ConfigError) as caught:
             queue.start()
         self.assertIn("SSH", str(caught.exception))
+
+
+class PinnedGitRunsTest(PinnedGitConfigStartTest):
+    """With the switch on, the queue's git reads the pinned file and stops
+    when it changes; signed commits carry the pinned identity."""
+
+    def test_the_queue_s_git_reads_the_pin_and_stops_when_it_changes(self) -> None:
+        from landing_queue import gitcmd
+
+        self.addCleanup(gitcmd.unpin_global)
+        queue = self.pinned_queue()
+        queue.start()
+        self.assertEqual(os.environ["GIT_CONFIG_GLOBAL"], str(self.pinned))
+        self.assertEqual(gitcmd.git(self.gate, "config", "--global", "user.name"),
+                         "Landing Queue")
+        self.assertEqual(queue.signer.name, "Landing Queue")
+        self.pinned.write_text(self.pinned_text + "# changed\n")
+        with self.assertRaises(gitcmd.GitError) as caught:
+            gitcmd.run(self.gate, "status")
+        self.assertIn("changed", str(caught.exception))

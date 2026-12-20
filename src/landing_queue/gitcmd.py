@@ -32,6 +32,7 @@ import os
 import re
 import signal
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 #: The default limit for one git command, in seconds. Local commands take a
@@ -65,6 +66,39 @@ class GitError(Exception):
     """A git command could not run, or exited non-zero."""
 
 
+# The pinned global configuration, with the switch on: its path and a check
+# that raises GitError when it no longer is the pinned file.
+_PINNED: tuple[Path, Callable[[], None]] | None = None
+
+
+def pin_global(path: Path, check: Callable[[], None]) -> None:
+    """From now on, every git command of this process reads ``path`` as its
+    global configuration, after ``check`` passes (it raises
+    :class:`GitError` when the file is no longer the pinned one, so the
+    command is refused)."""
+    global _PINNED, _BEFORE_PIN
+    if _PINNED is None:
+        _BEFORE_PIN = os.environ.get("GIT_CONFIG_GLOBAL")
+    _PINNED = (path, check)
+    # Also for what reads the process environment rather than git_env: the
+    # throwaway copy the hooks get, and the processes the queue starts.
+    os.environ["GIT_CONFIG_GLOBAL"] = str(path)
+
+
+_BEFORE_PIN: str | None = None
+
+
+def unpin_global() -> None:
+    """Undo :func:`pin_global` (tests)."""
+    global _PINNED
+    if _PINNED is not None:
+        if _BEFORE_PIN is None:
+            os.environ.pop("GIT_CONFIG_GLOBAL", None)
+        else:
+            os.environ["GIT_CONFIG_GLOBAL"] = _BEFORE_PIN
+    _PINNED = None
+
+
 def git_env(cwd: Path | None = None) -> dict[str, str]:
     """The process environment, minus repository redirections, never prompting.
 
@@ -86,6 +120,12 @@ def git_env(cwd: Path | None = None) -> dict[str, str]:
         for key, value in env.items()
         if not key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
     }
+    if _PINNED is not None:
+        # Re-checked before every command: a file changed since the start
+        # refuses it rather than being read.
+        path, check = _PINNED
+        check()
+        env["GIT_CONFIG_GLOBAL"] = str(path)
     env["GIT_TERMINAL_PROMPT"] = "0"
     # Never the system configuration, whatever the caller set: a system
     # filter or other driver would run with a candidate's attributes as the
