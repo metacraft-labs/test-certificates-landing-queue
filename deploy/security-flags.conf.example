@@ -26,7 +26,7 @@
 # pinned by its store path and -I (no user site, no working directory, no
 # PYTHON* variables), so it loads nothing from the tree it checks.
 #WorkingDirectory=/
-#ExecStartPre=+/nix/store/<hash>-python3-<version>/bin/python3 -I /var/lib/landing-queue-root/installcheck.py verify-install \
+#ExecStartPre=+/nix/store/<hash>-python3-<version>/bin/python3 -I -S /var/lib/landing-queue-root/installcheck.py verify-install \
 #    --install ${LANDING_PROGRAM} \
 #    --record /etc/landing-queue/install.record \
 #    --install-record-sha256 <the install record's sha256> \
