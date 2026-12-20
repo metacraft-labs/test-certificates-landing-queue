@@ -151,6 +151,7 @@ class NoCredentialTest(unittest.TestCase):
     def test_each_credential_shape_refuses(self) -> None:
         body = "x" * 36
         shapes = [prefix + "_" + body for prefix in ("ghp", "gho", "ghu", "ghs", "ghr")]
+        shapes += ["queue" + "ghp_" + body]  # glued to other text, no boundary
         shapes += ["github" + "_pat_" + body, "x-access" + "-token",
                    "https://user:" + "pw@github.com/o/r", "Authorization" + ": basic abc",
                    "Bear" + "er abc"]

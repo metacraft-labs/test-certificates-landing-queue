@@ -49,7 +49,7 @@ _CREDENTIAL = re.compile(r"credential\.https://(?P<host>[^/\s]+)\.helper")
 #: user: GitHub token prefixes, the x-access-token user, a URL carrying
 #: user information, and an authorization header.
 _CREDENTIAL_SHAPE = re.compile(
-    r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]|\bgithub_pat_|x-access-token"
+    r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]|github_pat_|x-access-token"
     r"|[A-Za-z][A-Za-z0-9+.-]*://[^/\s@]+@|authorization\s*:|\bbearer\s",
     re.IGNORECASE)
 _SSH_KEYS = ("user.name", "user.email", "user.signingkey", "commit.gpgsign", "gpg.format",
