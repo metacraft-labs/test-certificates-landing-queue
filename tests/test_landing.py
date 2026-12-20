@@ -728,7 +728,12 @@ if not os.path.exists({str(flag)!r}):
     open({str(flag)!r}, "w").close()
     r = {str(racer)!r}
     open(os.path.join(r, "race.txt"), "w").write("x")
-    for args in (["add", "race.txt"], ["commit", "-q", "-m", "race"], ["push", "-q", "origin", "HEAD:main"]):
+    # The racer names its own identity: the gate step gets no global
+    # configuration of the queue's to take one from.
+    for args in (["add", "race.txt"],
+                 ["-c", "user.name=Racer", "-c", "user.email=racer@example.invalid",
+                  "commit", "-q", "-m", "race"],
+                 ["push", "-q", "origin", "HEAD:main"]):
         subprocess.run(["git", *args], cwd=r, check=True)
 """)
         (self.seed / ".landing-queue.toml").write_text(
