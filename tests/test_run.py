@@ -1264,6 +1264,44 @@ class FileRemoteStartTest(LoopFixture):
         self.assertIn("symbolic link", str(caught.exception))
 
 
+class QueueConfigPostponementLogTest(LoopFixture):
+    """A relative submodule url under the file:// gate remote, while
+    submodule file urls are off (the queue never turns them on), is the
+    queue's own configuration: postponed, and logged the round it starts
+    with the conflict named."""
+
+    def test_the_round_logs_the_conflict(self) -> None:
+        sub = self.scratch.origin("sub")
+        published = git(self.scratch.seed("sub"), "rev-parse", "main")
+        git(self.seed, "switch", "--quiet", "-C", "rel", "main")
+        (self.seed / ".gitmodules").write_text(
+            '[submodule "sub"]\n\tpath = sub\n\turl = ../sub.git\n')
+        git(self.seed, "add", ".gitmodules")
+        git(self.seed, "update-index", "--add", "--cacheinfo", f"160000,{published},sub")
+        git(self.seed, "commit", "--quiet", "-m", "relative submodule")
+        git(self.seed, "push", "--quiet", "--force", "origin", "rel")
+        git(self.seed, "switch", "--quiet", "main")
+        register(self.store, "proj", "rel", session="host:rel", registered_by="t",
+                 now=datetime.fromtimestamp(self.clock(), timezone.utc))
+        self.assertTrue(sub.exists())
+        queue = self.queue()
+        queue.start()
+        logged = len(self.logged)
+        queue.round()
+        lines = [line for line in self.logged[logged:]
+                 if "postponed by the queue's own configuration" in line]
+        self.assertEqual(len(lines), 1, self.logged[logged:])
+        self.assertIn("submodule file urls are off", lines[0])
+        self.assertIn("rel at", lines[0])
+        # Once, the round it starts: the next round, still postponed, logs
+        # nothing new (the hour's alert follows if it does not clear).
+        self.clock.now += 60
+        logged = len(self.logged)
+        queue.round()
+        self.assertFalse(any("postponed by the queue's own configuration" in line
+                             for line in self.logged[logged:]), self.logged[logged:])
+
+
 class HooksCheckSwitchTest(LoopFixture):
     """Without a managed-hooks manifest the hooks check is off, and the
     queue says so at start and in its status; a bad manifest refuses."""
