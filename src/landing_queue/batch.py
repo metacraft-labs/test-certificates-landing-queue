@@ -72,6 +72,7 @@ from landing_queue import gitcmd
 from landing_queue.checks import CandidateChecks, CheckError, OutOfTime
 from landing_queue.collect import Candidate
 from landing_queue.derived import DerivedSettings
+from landing_queue.signing import Signer, SigningError
 from landing_queue.refnames import is_commit_id
 
 #: How long one git step of a merge (merge-tree, commit-tree) may take, and
@@ -274,6 +275,7 @@ def build_batch(
     deadline: float | None = None,
     derived: DerivedSettings | None = None,
     checks: CandidateChecks | None = None,
+    signer: Signer | None = None,
 ) -> Batch:
     """Merge ``candidates`` onto ``base``, in order.
 
@@ -354,7 +356,7 @@ def build_batch(
         check_deadline = deadline if judged else None
         try:
             outcome = _merge_one(checkout, tip, candidate, sessions, landing_branch, publication,
-                                 derived, checks, check_deadline)
+                                 derived, checks, check_deadline, signer)
             if outcome is None:
                 outcome = _classify_contained(checkout, base, merged, candidate)
             elif isinstance(outcome, LeftOut) \
@@ -511,6 +513,7 @@ def _merge_one(
     derived: DerivedSettings | None = None,
     checks: CandidateChecks | None = None,
     deadline: float | None = None,
+    signer: Signer | None = None,
 ) -> Merged | LeftOut | Postponed | None:
     """Merge one candidate onto ``tip``; ``None`` when ``tip`` contains it.
 
@@ -556,12 +559,12 @@ def _merge_one(
             return refused
     return Merged(branch, snapshot,
                   merge_commit(checkout, tip, snapshot, tree, branch, landing_branch,
-                               sessions.get(branch), derived))
+                               sessions.get(branch), derived, signer))
 
 
 def merge_commit(checkout: Path, tip: str, snapshot: str, tree: str, branch: str,
                  landing_branch: str, session: str | None,
-                 derived: DerivedSettings | None = None) -> str:
+                 derived: DerivedSettings | None = None, signer: Signer | None = None) -> str:
     """Make the merge commit of ``snapshot`` onto ``tip`` with ``tree``, in
     the object store, and check it (:func:`check_merge_commit`); its id.
 
@@ -578,14 +581,25 @@ def merge_commit(checkout: Path, tip: str, snapshot: str, tree: str, branch: str
         f"Snapshot: {snapshot}\n"
         f"Session: {session or 'unknown'}\n"
     )
-    done = gitcmd.run(
-        checkout, "commit-tree", "--no-gpg-sign", "-p", tip, "-p", snapshot, "-m", message,
-        "--end-of-options", tree,
-        timeout=STEP_TIMEOUT, extra_env=gitcmd.queue_commit_env(checkout),
-    )
-    merge = gitcmd.text(done.stdout)
-    if done.returncode != 0 or not _OBJECT_ID.fullmatch(merge):
-        raise gitcmd.GitError(f"git commit-tree failed: {gitcmd.text(done.stderr)}")
+    if signer is not None:
+        # The switch on: signed with the queue's key and verified against
+        # the pinned key at once; a failure is a queue error, never an
+        # unsigned merge.
+        try:
+            merge = signer.commit_tree(checkout, tree, ["-p", tip, "-p", snapshot, "-m", message],
+                                       extra_env=gitcmd.queue_commit_env(checkout))
+            signer.verify(checkout, merge)
+        except SigningError as error:
+            raise gitcmd.GitError(f"the merge commit: {error}") from error
+    else:
+        done = gitcmd.run(
+            checkout, "commit-tree", "--no-gpg-sign", "-p", tip, "-p", snapshot, "-m", message,
+            "--end-of-options", tree,
+            timeout=STEP_TIMEOUT, extra_env=gitcmd.queue_commit_env(checkout),
+        )
+        merge = gitcmd.text(done.stdout)
+        if done.returncode != 0 or not _OBJECT_ID.fullmatch(merge):
+            raise gitcmd.GitError(f"git commit-tree failed: {gitcmd.text(done.stderr)}")
     check = check_merge_commit(checkout, merge, derived)
     if (check.parent, check.snapshot) != (tip, snapshot):
         raise CommitCheckError(f"{merge[:12]}'s parents are not {tip[:12]} and {snapshot[:12]}")

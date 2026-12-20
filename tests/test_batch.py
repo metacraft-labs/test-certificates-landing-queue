@@ -12,6 +12,7 @@ told otherwise (``allow_file_urls``), exactly because a candidate's
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import time
 import unittest
@@ -1004,3 +1005,58 @@ class ResolveUrlTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _throwaway_signer(directory: Path, program: str | None = None):
+    """A Signer over a throwaway ed25519 key made in ``directory``."""
+    import hashlib
+
+    from landing_queue.signing import Signer
+
+    keygen = shutil.which("ssh-keygen")
+    keys = directory / "keys"
+    keys.mkdir(mode=0o700, exist_ok=True)
+    key = keys / "queue"
+    if not key.exists():
+        subprocess.run([keygen, "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+    pub_sha = hashlib.sha256(Path(f"{key}.pub").read_bytes().split()[1]).hexdigest()
+    return Signer(key, Path(program or keygen), "queue@example.invalid", pub_sha)
+
+
+@unittest.skipUnless(shutil.which("ssh-keygen"), "ssh-keygen is not on PATH")
+class SignedMergeTest(BatchFixture):
+    """With a signer (the switch on), each merge the queue makes is signed
+    and verified at once; a signing failure is the queue's error, never an
+    unsigned merge."""
+
+    def build(self, candidates, **kwargs):
+        return build_batch(self.gate, self.base, candidates, self.sessions,
+                           landing_branch="main", batch_max=4, cache_dir=self.cache, **kwargs)
+
+    def test_the_merges_are_signed_and_verify(self) -> None:
+        signer = _throwaway_signer(self.scratch.root)
+        a = self.branch("a", {"a.txt": "a\n"})
+        batch = self.build([self.candidate("a", a)], signer=signer)
+        merge = batch.merged[0].merge
+        self.assertIn("gpgsig", git(self.gate, "cat-file", "commit", merge))
+        signer.verify(self.gate, merge)
+
+    def test_a_signing_failure_is_the_queue_s_error(self) -> None:
+        signer = _throwaway_signer(self.scratch.root, program="/bin/false")
+        a = self.branch("a", {"a.txt": "a\n"})
+        batch = self.build([self.candidate("a", a)], signer=signer)
+        # Nothing is merged, and never unsigned: the candidate waits on the
+        # queue's own failure.
+        self.assertEqual(batch.merged, ())
+        self.assertEqual([p.branch for p in batch.postponed], ["a"])
+        self.assertIn("sign", batch.postponed[0].detail)
+
+    def test_a_swapped_key_file_is_refused(self) -> None:
+        signer = _throwaway_signer(self.scratch.root)
+        for suffix in ("", ".pub"):
+            Path(f"{signer.key}{suffix}").unlink()
+        subprocess.run([shutil.which("ssh-keygen"), "-q", "-t", "ed25519", "-N", "", "-f",
+                        str(signer.key)], check=True)
+        a = self.branch("a", {"a.txt": "a\n"})
+        batch = self.build([self.candidate("a", a)], signer=signer)
+        self.assertEqual(batch.merged, ())
