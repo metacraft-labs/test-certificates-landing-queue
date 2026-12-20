@@ -16,7 +16,7 @@ from pathlib import Path
 
 from gitfixture import Scratch, git, pin_git_environment
 
-from landing_queue.signing import Signer, SigningError
+from landing_queue.signing import Signer, SigningError, signature_is_pinned
 
 SSH_KEYGEN = shutil.which("ssh-keygen")
 
@@ -78,6 +78,71 @@ class SignerTest(unittest.TestCase):
             self.signer(pub_sha="0" * 64).check_key()
         self.assertIn("sha256", str(caught.exception))
         self.signer().check_key()
+
+
+
+FAKE_GPG = r"""#!/bin/sh
+# A gpg that signs with a fixed armoured blob and calls every check good.
+case "$*" in
+  *--verify*)
+    echo "[GNUPG:] NEWSIG"
+    echo "[GNUPG:] GOODSIG 0123456789ABCDEF Someone <someone@example.invalid>"
+    echo "[GNUPG:] VALIDSIG 0123456789ABCDEF0123456789ABCDEF01234567 2026-12-20 0 4 0 22 10 00 0123456789ABCDEF0123456789ABCDEF01234567"
+    echo "[GNUPG:] TRUST_ULTIMATE 0 pgp"
+    exit 0 ;;
+  *)
+    cat > /dev/null
+    echo "[GNUPG:] SIG_CREATED D 22 10 00 1797760000 0123456789ABCDEF0123456789ABCDEF01234567" >&2
+    printf -- '-----BEGIN PGP SIGNATURE-----\n\niQEzBAABCAAdFiEE\n=AAAA\n-----END PGP SIGNATURE-----\n'
+    exit 0 ;;
+esac
+"""
+
+
+@unittest.skipUnless(SSH_KEYGEN, "ssh-keygen is not on PATH")
+class OnlyThePinnedSshKeyTest(SignerTest):
+    """A commit verifies only by an SSH signature whose fingerprint is the
+    pinned key's: a PGP signature a gpg calls good does not."""
+
+    def test_a_pgp_signature_a_gpg_calls_good_is_refused(self) -> None:
+        import os
+
+        fake = self.scratch.root / "fake-gpg"
+        fake.write_text(FAKE_GPG)
+        fake.chmod(0o755)
+        tree = git(self.repo, "rev-parse", "HEAD^{tree}")
+        commit = git(self.repo, "-c", f"gpg.program={fake}", "-c", "user.signingkey=X",
+                     "commit-tree", "-S", tree, "-p", "HEAD", "-m", "pgp")
+        self.assertIn("BEGIN PGP SIGNATURE", git(self.repo, "cat-file", "commit", commit))
+        config = self.scratch.root / "user-gitconfig"
+        config.write_text(f"[gpg]\n\tprogram = {fake}\n")
+        saved = os.environ.get("GIT_CONFIG_GLOBAL")
+        os.environ["GIT_CONFIG_GLOBAL"] = str(config)
+        self.addCleanup(lambda: os.environ.__setitem__("GIT_CONFIG_GLOBAL", saved)
+                        if saved is not None else os.environ.pop("GIT_CONFIG_GLOBAL", None))
+        with self.assertRaises(SigningError):
+            self.signer().verify(self.repo, commit)
+
+    def test_the_pinned_fingerprint_is_the_key_s(self) -> None:
+        listed = subprocess.run([SSH_KEYGEN, "-lf", f"{self.key}.pub"], capture_output=True,
+                                text=True, check=True).stdout.split()[1]
+        self.assertEqual(self.signer().fingerprint(), listed)
+
+
+class SignatureIsPinnedTest(unittest.TestCase):
+    """Each condition of the judgement, broken alone, refuses."""
+
+    PINNED = "SHA256:pinned"
+
+    def test_a_good_ssh_signature_by_the_pinned_key(self) -> None:
+        self.assertTrue(signature_is_pinned("G", self.PINNED, True, self.PINNED))
+
+    def test_each_condition_alone_refuses(self) -> None:
+        for status, found, ssh in (("U", self.PINNED, True), ("B", self.PINNED, True),
+                                   ("G", "SHA256:other", True), ("G", "", True),
+                                   ("G", self.PINNED, False)):
+            with self.subTest(status=status, found=found, ssh=ssh):
+                self.assertFalse(signature_is_pinned(status, found, ssh, self.PINNED))
 
 
 if __name__ == "__main__":

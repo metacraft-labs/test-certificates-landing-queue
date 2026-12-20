@@ -19,6 +19,7 @@ https://git-scm.com/docs/git-config#Documentation/git-config.txt-gpgformat).
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import os
@@ -31,6 +32,13 @@ from landing_queue import gitcmd
 
 class SigningError(Exception):
     """A commit could not be signed, or does not verify against the pinned key."""
+
+
+def signature_is_pinned(status: str, fingerprint: str, ssh_signed: bool, pinned: str) -> bool:
+    """Whether a commit's signature, as git reports it, is the pinned SSH
+    key's: good (``%G?`` is ``G``), in SSH form, and by exactly the pinned
+    fingerprint (``%GF``)."""
+    return status == "G" and ssh_signed and hmac.compare_digest(fingerprint, pinned)
 
 
 @dataclass(frozen=True)
@@ -83,6 +91,17 @@ class Signer:
             raise SigningError("the signing key's public half does not hash to the pinned sha256")
         return public
 
+    def fingerprint(self) -> str:
+        """The pinned key's fingerprint as git and ssh-keygen print it
+        (``SHA256:<base64, unpadded>``), after checking the key is pinned.
+
+        Raises:
+            SigningError: the key file is not the pinned key.
+        """
+        blob = base64.b64decode(self.check_key().split()[1])
+        digest = base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+        return f"SHA256:{digest}"
+
     def _config(self) -> list[str]:
         return ["-c", "gpg.format=ssh", "-c", f"user.signingkey={self.key}",
                 "-c", f"gpg.ssh.program={self.program}"]
@@ -124,6 +143,26 @@ class Signer:
         if done.returncode != 0:
             raise SigningError(f"{commit[:12]} is not signed by the queue's pinned key: "
                                f"{gitcmd.text(done.stderr)}")
+        # verify-commit trusts whichever verifier the signature's own form
+        # picks (a PGP signature goes to gpg, which may be anything): the
+        # signature must also be SSH, good (G), and by exactly the pinned
+        # key's fingerprint (git-log(1), %G? and %GF).
+        with tempfile.NamedTemporaryFile("w", prefix="landing-queue-signers-",
+                                         delete=False) as signers:
+            signers.write(f"{self.email} {self.check_key()}\n")
+        try:
+            shown = gitcmd.run(cwd, "-c", f"gpg.ssh.allowedSignersFile={signers.name}",
+                               *self._config(), "log", "-1", "--format=%G?%x00%GF", commit,
+                               extra_env={**self._env(), "GIT_CONFIG_GLOBAL": os.devnull})
+        finally:
+            os.unlink(signers.name)
+        status, _, found = gitcmd.text(shown.stdout).partition("\0")
+        raw = gitcmd.run(cwd, "cat-file", "commit", commit)
+        ssh_signed = b"-----BEGIN SSH SIGNATURE-----" in raw.stdout
+        if shown.returncode != 0 or not signature_is_pinned(status, found, ssh_signed,
+                                                            self.fingerprint()):
+            raise SigningError(f"{commit[:12]} is not signed by the queue's pinned SSH key "
+                               f"(status {status or '?'}, key {found or 'none'})")
 
 
-__all__ = ["Signer", "SigningError"]
+__all__ = ["Signer", "SigningError", "signature_is_pinned"]
