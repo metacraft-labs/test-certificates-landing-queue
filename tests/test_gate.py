@@ -1339,3 +1339,17 @@ class RefMoveGuardTest(GateFixture):
         self.assertEqual(outcome.kind, gate.QUEUE_ERROR, outcome)
         self.assertTrue(any("post-update" in line for line in outcome.lines), outcome)
         self.assertEqual(self.origin_main(), base)
+
+
+class RemoteStateGuardTest(GateFixture):
+    """remote_state reads nothing through a checkout that fails the check
+    before a ref move: it answers unknown (None)."""
+
+    def test_a_planted_key_gives_no_answer(self) -> None:
+        tip, base = self.batch_tip()
+        self.assertEqual(gate.remote_state(self.gate_dir, str(self.origin), "main", tip, base),
+                         "base")
+        with open(self.gate_dir / ".git" / "config", "a") as config:
+            # ls-remote itself ignores it, so only the guard can say None.
+            config.write("[core]\n\tfsmonitor = /bin/true\n")
+        self.assertIsNone(gate.remote_state(self.gate_dir, str(self.origin), "main", tip, base))

@@ -1058,7 +1058,8 @@ def _push_once(
     # The remote's state decides first: git's exit status is 1 for every
     # kind of failure, and a push that timed out may have landed.
     state = remote_state(request.checkout, request.url, request.branch, request.tip,
-                         request.base, min(REMOTE_TIMEOUT, max(1.0, remaining())))
+                         request.base, min(REMOTE_TIMEOUT, max(1.0, remaining())),
+                         managed_hooks=request.managed_hooks)
     if state == "landed":
         return GateOutcome(LANDED, "", f"landed {request.tip[:12]}; the push's reply was lost")
     if state == "moved":
@@ -1101,14 +1102,19 @@ def _push_once(
 
 
 def remote_state(
-    checkout: Path, url: str, branch: str, tip: str, base: str, timeout: float = REMOTE_TIMEOUT
+    checkout: Path, url: str, branch: str, tip: str, base: str, timeout: float = REMOTE_TIMEOUT,
+    managed_hooks: hookset.Manifest | None = None,
 ) -> str | None:
     """Where the landing branch is on the remote, relative to a gate.
 
     Returns ``"landed"`` when it is at ``tip`` or contains it, ``"base"``
     when it is still at ``base``, ``"moved"`` when it is anywhere else
-    (including nowhere), and ``None`` when the remote cannot be read.
+    (including nowhere), and ``None`` when the remote cannot be read,
+    including through a checkout that fails the check before a ref move
+    (it may fetch into the checkout).
     """
+    if guard_ref_move(checkout, managed_hooks):
+        return None
     target = f"refs/heads/{branch}"
     try:
         done = gitcmd.run(checkout, "ls-remote", url, target, timeout=timeout)
