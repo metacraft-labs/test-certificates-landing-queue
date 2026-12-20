@@ -69,7 +69,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from landing_queue import gitcmd, keystore
+from landing_queue import gitcmd, keystore, localconfig
 from landing_queue.batch import Postponed
 from landing_queue.bounces import BounceRecord, from_postponed
 from landing_queue.checks import CandidateChecks
@@ -500,6 +500,7 @@ class Queue:
     def start(self) -> None:
         """Load the state, count the restart, tell systemd it is ready, and
         take the lease (settling any batch in flight)."""
+        self._check_remote()
         self.config.state_dir.mkdir(parents=True, exist_ok=True)
         now = int(self._clock())
         try:
@@ -1095,6 +1096,31 @@ class Queue:
         self.plugin = plugin
         self._plugin_revision = landing_tip
         return plugin
+
+    def _check_remote(self) -> None:
+        """Refuse to start on a gate remote that breaks the remote rule:
+        ``https://`` or ``file://``, without user information.
+
+        A relative submodule url inherits this remote's scheme, so a
+        break here would otherwise reach the batch as the queue's own
+        fault. The configuration is read as data, before git runs in the
+        checkout.
+
+        Raises:
+            ConfigError: the remote is missing or breaks the rule.
+        """
+        name = f"remote.{self.config.remote}.url".lower()
+        try:
+            pairs = localconfig.read_config(
+                localconfig.find_git_dir(self.config.checkout) / "config")
+        except localconfig.LocalConfigError as error:
+            raise ConfigError(f"cannot read the gate checkout's remote: {error}") from error
+        urls = [value for key, value in pairs if key.lower() == name]
+        if len(urls) != 1:
+            raise ConfigError(f"the gate checkout has no single remote {self.config.remote!r}")
+        problem = localconfig.url_problem(urls[0])
+        if problem is not None:
+            raise ConfigError(f"the gate checkout's remote {self.config.remote!r} {problem}")
 
     def _read_plugin_at_start(self) -> None:
         """At start, the landing tip's plug-in (or, when the forge cannot be

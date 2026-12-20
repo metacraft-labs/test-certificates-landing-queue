@@ -1219,3 +1219,19 @@ class UnitWhitespaceTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StartCheckTest(LoopFixture):
+    """The queue refuses to start on a gate remote that breaks the remote
+    rule: relative submodule urls inherit its scheme, so a break there
+    would otherwise surface only at batch time."""
+
+    def test_a_non_conforming_remote_refuses_the_start(self) -> None:
+        for url in ("ssh://h.example/org/proj.git", "git://h.example/org/proj.git",
+                    "https://user:pw@h.example/org/proj.git"):
+            with self.subTest(url=url):
+                git(self.gate, "remote", "set-url", "origin", url)
+                with self.assertRaises(ConfigError) as caught:
+                    self.queue().start()
+                self.assertIn("remote", str(caught.exception))
+                self.assertNotIn("pw", str(caught.exception))

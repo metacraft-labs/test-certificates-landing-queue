@@ -103,7 +103,8 @@ def read_config(path: Path) -> list[tuple[str, str]]:
     return pairs
 
 
-def _url_problem(value: str) -> str | None:
+def url_problem(value: str) -> str | None:
+    """Why ``value`` breaks the remote url rule, or ``None``."""
     parts = urlsplit(value)
     if parts.scheme not in ("https", "file"):
         return "is not an https:// or file:// URL"
@@ -140,7 +141,7 @@ def check_pairs(pairs: list[tuple[str, str]], *, submodule_git_dir: Path | None 
             problems.append(f"{key} is not on the allow-list")
             continue
         if section in ("remote", "submodule") and sub == "url":
-            problem = _url_problem(value)
+            problem = url_problem(value)
             if problem:
                 problems.append(f"{key} = {value} {problem}")
         if section == "submodule" and sub == "update" and value != "checkout":
@@ -239,4 +240,4 @@ def check_checkout(checkout: Path) -> list[str]:
 
 
 __all__ = ["LocalConfigError", "MAX_BYTES", "check_checkout", "check_pairs", "find_git_dir",
-           "read_config"]
+           "read_config", "url_problem"]
