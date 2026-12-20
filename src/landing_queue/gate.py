@@ -1064,6 +1064,19 @@ _GATE_GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0",
                  "GIT_TERMINAL_PROMPT": "0"}
 
 
+#: Variables that reach a credential: an ssh agent, a forge token, an
+#: askpass helper. Any name holding one of the words below is treated alike.
+_CREDENTIAL_VARIABLES = frozenset({"SSH_AUTH_SOCK", "SSH_AGENT_PID", "SSH_ASKPASS",
+                                   "SSH_ASKPASS_REQUIRE", "GH_TOKEN", "GITHUB_TOKEN",
+                                   "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"})
+_CREDENTIAL_WORDS = ("TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "ASKPASS", "AUTH_SOCK")
+
+
+def _is_credential_variable(name: str) -> bool:
+    upper = name.upper()
+    return upper in _CREDENTIAL_VARIABLES or any(word in upper for word in _CREDENTIAL_WORDS)
+
+
 def gate_step_env(env: Mapping[str, str], global_config: Path) -> dict[str, str]:
     """The environment for the gate step, from the queue's ``env``.
 
@@ -1075,11 +1088,15 @@ def gate_step_env(env: Mapping[str, str], global_config: Path) -> dict[str, str]
     ``GIT_CONFIG_KEY_*`` among them, which can carry hooks or a helper)
     except those the design names: the system configuration off, a global
     configuration of the gate's own (``global_config``, made empty here),
-    no optional locks and no prompt.
+    no optional locks and no prompt. No variable that reaches a credential
+    gets through either: an ssh agent's socket or pid, a forge token, an
+    askpass helper, or any name holding TOKEN, SECRET, PASSWORD,
+    CREDENTIAL, ASKPASS or AUTH_SOCK.
     """
     global_config.parent.mkdir(parents=True, exist_ok=True)
     global_config.write_text("")
-    kept = {key: value for key, value in env.items() if not key.startswith("GIT_")}
+    kept = {key: value for key, value in env.items()
+            if not key.startswith("GIT_") and not _is_credential_variable(key)}
     return {**kept, **_GATE_GIT_ENV, "GIT_CONFIG_GLOBAL": str(global_config)}
 
 

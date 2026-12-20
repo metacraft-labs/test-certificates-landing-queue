@@ -1438,3 +1438,16 @@ class GateStepEnvTest(unittest.TestCase):
                           "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"})
         self.assertEqual((directory / "gate-gitconfig").read_text(), "")
         self.assertEqual((env["PATH"], env["HOME"]), ("/bin", "/home/q"))
+
+    def test_no_credential_reaches_the_step(self) -> None:
+        directory = Path(tempfile.mkdtemp(prefix="landing-queue-stepenv-"))
+        self.addCleanup(shutil.rmtree, directory, True)
+        secrets = {"SSH_AUTH_SOCK": "/run/user/1/ssh", "SSH_AGENT_PID": "42",
+                   "GH_TOKEN": "x", "GITHUB_TOKEN": "x", "GH_ENTERPRISE_TOKEN": "x",
+                   "GITHUB_ENTERPRISE_TOKEN": "x", "SSH_ASKPASS": "/bin/x",
+                   "ACTIONS_RUNTIME_TOKEN": "x", "SOME_API_SECRET": "x", "DB_PASSWORD": "x",
+                   "AWS_SECRET_ACCESS_KEY": "x", "NPM_CONFIG_CREDENTIALS": "x"}
+        env = gate.gate_step_env({**secrets, "PATH": "/bin", "LANG": "C.UTF-8"},
+                                 directory / "gate-gitconfig")
+        self.assertEqual([name for name in secrets if name in env], [])
+        self.assertEqual((env["PATH"], env["LANG"]), ("/bin", "C.UTF-8"))
