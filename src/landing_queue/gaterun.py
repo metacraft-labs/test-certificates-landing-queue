@@ -1,0 +1,975 @@
+"""The root runner: runs one command of a gate attempt as the gate user.
+
+This file is self-contained: it imports nothing of ``landing_queue``, only
+Python's standard library. Root runs a root-owned copy of it with a Python
+pinned by its store path and ``-I`` (no user site, no working directory on
+``sys.path``, no ``PYTHON*`` variables), so root never runs the queue's
+module code. It is the one program the queue's user may run as root, and
+it takes nothing from its caller but its arguments, which it validates
+itself.
+
+Usage, through its root-owned launcher (the one path the sudo rule names,
+which adds the first four words)::
+
+    gaterun.py --config <file> --config-sha256 <hex> run <id>
+
+The sudo rule allows exactly ``<launcher> run <id>``, the id matching
+``^[0-9a-f]{40}-[0-9a-f]{32}$``; the runner refuses any other shape
+itself as well. ``<id>`` is ``<40-hex tip>-<32-hex nonce>``, fresh for
+each command. What to run is in ``<state dir>/commands/<id>.json``, which
+the queue writes and root reads only after checking that the queue's user
+alone can change it: exactly one command, of a **kind** the root-owned
+configuration allows (``prepare``, ``pins``, ``regenerate``, ``check``,
+``repair``, ``candidate-check``, ``pre-push``), with its argv. Root never
+parses the plug-in's configuration; the argv is candidate code anyway,
+and runs only as the gate user.
+
+``prepare`` first looks, without following anything, at ``<gate
+root>/attempt`` (an entry there that is not a directory of the gate user's
+is recorded as a security event), runs the reset program as the gate user
+(it makes ``attempt/`` again, empty), looks again, and then runs its argv
+(the attempt's clones). Every other kind runs on what ``prepare`` laid out.
+
+Each command runs in a transient system service of its own, as the gate
+user, in the sandbox the configuration describes (``InaccessiblePaths=``
+for what the queue protects, the signing key always among them,
+``ReadOnlyPaths=`` for its checkouts, writes only under ``<gate
+root>/attempt``, and the hardening listed in :func:`service_argv`), with an
+environment built from nothing. No value from a candidate, a remote or the
+commands file is on systemd's command line: the command is ``env -i
+<allow-list> <python> -I <exec program> <arguments file> <id>``, and the
+root-written arguments file is read by the exec program, which runs exactly
+the words it holds after checking that the file names ``<id>``.
+
+When the service ends, the runner kills whatever is left in its cgroup,
+then checks that no process of the gate user remains (by any of the four
+uids of ``/proc/<pid>/status``), killing any it finds. Its outcome is a
+root-written **verdict file**, ``<exchange>/verdict/<id>``, one line::
+
+    landing-queue.gate-run.verdict.v1 <outcome> <kind> <status> <tip> <tree> <nonce> <args>
+
+``<outcome>`` is ``passed`` (exit 0, nothing left), ``failed`` (another
+exit status), ``leftover-killed`` or ``refused``; ``<status>`` is the exit
+status or ``-``. ``<tip>`` and ``<nonce>`` are the id's, ``<tree>`` the
+tree the commands file names, and ``<args>`` the sha256 of the arguments
+file the command ran from (which names the id), or ``-``. So a verdict
+binds the exact command, tip and tree the queue asked about, and a nonce
+only that command's caller knows. The queue decides only from this file,
+never from the runner's exit status or output, which candidate code can
+shape.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import re
+import signal
+import stat
+import subprocess
+import sys
+import time
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+SCHEMA = "landing-queue.gate-run.v1"
+COMMANDS_SCHEMA = "landing-queue.gate-commands.v1"
+VERDICT_SCHEMA = "landing-queue.gate-run.verdict.v1"
+EVENT_SCHEMA = "landing-queue.gate-run.event.v1"
+_ID = re.compile(r"(?P<tip>[0-9a-f]{40})-(?P<nonce>[0-9a-f]{32})")
+_TREE = re.compile(r"[0-9a-f]{40}")
+#: Every kind of command a gate runs; the configuration allows a subset.
+COMMAND_KINDS = ("prepare", "pins", "regenerate", "check", "repair", "candidate-check",
+                 "pre-push", "probe")
+#: A kind's program: a file in the Nix store, by its absolute path (no
+#: shell, no PATH lookup).
+_STORE_PROGRAM = re.compile(r"/nix/store/[0-9a-z]{32}-[0-9A-Za-z+._-]+(?:/[0-9A-Za-z+._-]+)+")
+#: A character systemd or a line reader would treat specially: whitespace,
+#: ``$``, ``%``, ``"``, ``\\``, a control character.
+_SPECIAL = re.compile(r'[\s$%"\\\x00-\x1f\x7f]')
+_MAX_CONFIG = 64 * 1024
+_MAX_COMMANDS = 1024 * 1024
+_MAX_ARGUMENTS = 1024 * 1024
+#: Output copied from the service, in all; past it the rest is dropped.
+OUTPUT_CAP = 16 * 1024 * 1024
+_OUTCOMES = ("passed", "failed", "leftover-killed", "refused")
+#: The nix daemon's socket: inaccessible unless the configuration says the
+#: gate builds through it (and then the gate user must not be trusted).
+NIX_DAEMON_SOCKET = "/nix/var/nix/daemon-socket"
+_PATH_KEYS = ("gate_root", "exchange", "state_dir", "python", "exec_program", "reset_program",
+              "env_program", "systemd_run", "ssl_cert_file", "signing_key")
+_LIST_KEYS = ("path", "inaccessible", "read_only")
+_KEYS = {"schema": str, "gate_user": str, "gate_group": str, "gate_uid": int, "gate_gid": int,
+         "queue_uid": int, "gate_timeout_seconds": int, "gate_memory_max": str,
+         "nix_daemon": bool, "kinds": dict,
+         **{key: str for key in _PATH_KEYS}, **{key: list for key in _LIST_KEYS}}
+#: The slots a kind's argv template may hold, each a whole word ``{name}``,
+#: and the shape a commands file's value must have. Nothing else of the
+#: queue's reaches an argv: a compromised queue user can pick only these
+#: values, never the program or its other words.
+SLOTS = {
+    "tip": re.compile(r"[0-9a-f]{40}"),
+    "base": re.compile(r"[0-9a-f]{40}"),
+    "tree": re.compile(r"[0-9a-f]{40}"),
+    "index": re.compile(r"(?:0|[1-9][0-9]{0,3})"),
+    "remote_name": re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}"),
+    "remote_url": re.compile(r"https://[a-z0-9.-]+(?:/[A-Za-z0-9._-]+)+"),
+}
+_SLOT_WORD = re.compile(r"\{(?P<name>[a-z_]+)\}")
+
+
+class GateRunError(Exception):
+    """The runner refuses: its arguments, its configuration, the commands
+    file or the host is not as it must be. The message never holds a
+    value from a candidate."""
+
+
+# --- What both sides parse ------------------------------------------------
+# The queue writes the id and the commands file and reads the verdict; the
+# runner reads the first two and writes the third. Each side has its own
+# parser (the runner imports nothing of the queue's); a test holds each
+# pair to the same behaviour on the same inputs.
+
+
+def parse_id(text: str) -> tuple[str, str]:
+    """``(tip, nonce)`` of a command id.
+
+    Raises:
+        GateRunError: it is not ``<40 hex>-<32 hex>``, lower case.
+    """
+    found = _ID.fullmatch(text)
+    if found is None:
+        raise GateRunError("the id must be <40-hex tip>-<32-hex nonce>")
+    return found.group("tip"), found.group("nonce")
+
+
+def verdict_line(outcome: str, kind: str, status: int | None, tip: str, tree: str,
+                 nonce: str, arguments: str = "-") -> str:
+    """The verdict file's one line, newline-ended."""
+    if outcome not in _OUTCOMES or kind not in COMMAND_KINDS \
+            or (arguments != "-" and re.fullmatch(r"[0-9a-f]{64}", arguments) is None):
+        raise GateRunError("not a verdict")
+    shown = "-" if status is None else str(status)
+    return f"{VERDICT_SCHEMA} {outcome} {kind} {shown} {tip} {tree} {nonce} {arguments}\n"
+
+
+# --- Trusted reads --------------------------------------------------------
+
+
+def _chain_problems(path: Path, owners: tuple[int, ...]) -> list[str]:
+    """Every directory above ``path`` is a real directory of a trusted owner
+    that its group and others cannot write, unless it is sticky and the
+    entry below it is a trusted owner's."""
+    problems = []
+    child = Path(os.path.abspath(path))
+    for directory in child.parents:
+        try:
+            info = os.lstat(directory)
+        except OSError as error:
+            problems.append(f"cannot read {directory}: {error}")
+            continue
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            problems.append(f"{directory} is not a real directory")
+        elif info.st_uid not in owners:
+            problems.append(f"{directory} is owned by uid {info.st_uid}, not a trusted owner")
+        elif info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            sticky_safe = False
+            if info.st_mode & stat.S_ISVTX:
+                try:
+                    sticky_safe = os.lstat(child).st_uid in owners
+                except OSError:
+                    sticky_safe = False
+            if not sticky_safe:
+                problems.append(f"{directory} is writable by its group or others")
+        child = directory
+    return problems
+
+
+def read_trusted(path: Path, *, owners: tuple[int, ...], parents: tuple[int, ...],
+                 modes: tuple[int, ...], limit: int, sha256: str | None = None) -> bytes:
+    """A file only a trusted owner can change: a clean parent chain (owned
+    by ``parents``), one no-follow non-blocking open, a regular file of an
+    owner in ``owners`` with one of ``modes`` exactly and one link, the
+    same inode afterwards, not over ``limit`` bytes and (when given) hashing
+    to ``sha256``.
+
+    Raises:
+        GateRunError: any check fails.
+    """
+    problems = _chain_problems(path, parents)
+    if problems:
+        raise GateRunError(f"{path}: " + "; ".join(problems))
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as error:
+        raise GateRunError(f"cannot open {path} without following a link: {error}") from error
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise GateRunError(f"{path} is not a regular file")
+        if before.st_uid not in owners:
+            raise GateRunError(f"{path} is owned by uid {before.st_uid}, not a trusted owner")
+        if stat.S_IMODE(before.st_mode) not in modes:
+            raise GateRunError(f"{path} has mode {stat.S_IMODE(before.st_mode):04o}")
+        if before.st_nlink != 1:
+            raise GateRunError(f"{path} has {before.st_nlink} links")
+        chunks, size = [], 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > limit:
+                raise GateRunError(f"{path} is larger than {limit} bytes")
+            chunks.append(chunk)
+        data = b"".join(chunks)
+        after = os.fstat(fd)
+        named = os.lstat(path)
+    finally:
+        os.close(fd)
+    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns) \
+            or (named.st_ino, named.st_dev) != (before.st_ino, before.st_dev):
+        raise GateRunError(f"{path} changed while it was read")
+    if sha256 is not None and not hmac.compare_digest(hashlib.sha256(data).hexdigest(),
+                                                      sha256.lower()):
+        raise GateRunError(f"{path} does not hash to its pinned sha256")
+    return data
+
+
+# --- The configuration ----------------------------------------------------
+
+
+@dataclass(frozen=True)
+class KindSpec:
+    """What a kind of command may be: its argv template (an absolute
+    program, words and whole-word ``{slot}`` placeholders), the slots its
+    commands file must fill, and the networks it may reach (none: a
+    network namespace of its own)."""
+
+    argv: tuple[str, ...]
+    slots: frozenset[str]
+    network: tuple[str, ...]
+
+
+def _parse_kind(kind: str, table: object) -> KindSpec:
+    import ipaddress
+
+    if kind not in COMMAND_KINDS:
+        raise GateRunError(f"kinds names an unknown kind {kind!r}")
+    if not isinstance(table, dict) or set(table) != {"argv", "network"}:
+        raise GateRunError(f"kinds.{kind} must hold exactly argv and network")
+    argv, network = table["argv"], table["network"]
+    if not isinstance(argv, list) or not argv or not all(isinstance(w, str) for w in argv):
+        raise GateRunError(f"kinds.{kind}.argv must be a list of words")
+    if _STORE_PROGRAM.fullmatch(argv[0]) is None or ".." in argv[0].split("/"):
+        raise GateRunError(f"kinds.{kind}.argv's program must be a /nix/store path")
+    slots = set()
+    for word in argv:
+        if not word or _SPECIAL.search(word):
+            raise GateRunError(f"kinds.{kind}.argv holds an empty word or a special character")
+        if "{" in word or "}" in word:
+            found = _SLOT_WORD.fullmatch(word)
+            if found is None or found.group("name") not in SLOTS:
+                raise GateRunError(f"kinds.{kind}.argv: a slot is a whole word naming one of "
+                                   f"{', '.join(SLOTS)}")
+            slots.add(found.group("name"))
+    if not isinstance(network, list) or not all(isinstance(n, str) for n in network):
+        raise GateRunError(f"kinds.{kind}.network must be a list of address prefixes")
+    for prefix in network:
+        try:
+            parsed = ipaddress.ip_network(prefix, strict=True)
+        except ValueError as error:
+            raise GateRunError(f"kinds.{kind}.network: {prefix!r} is not an address "
+                               "prefix") from error
+        if str(parsed) != prefix or parsed.is_loopback or parsed.prefixlen == 0:
+            raise GateRunError(f"kinds.{kind}.network: {prefix!r} must be a canonical, "
+                               "non-loopback prefix, never all addresses")
+    return KindSpec(tuple(argv), frozenset(slots), tuple(network))
+
+
+@dataclass(frozen=True)
+class Config:
+    gate_user: str
+    gate_group: str
+    gate_uid: int
+    gate_gid: int
+    queue_uid: int
+    gate_root: Path
+    exchange: Path
+    state_dir: Path
+    python: Path
+    exec_program: Path
+    reset_program: Path
+    env_program: Path
+    systemd_run: Path
+    ssl_cert_file: Path
+    signing_key: Path
+    path: tuple[str, ...]
+    inaccessible: tuple[str, ...]
+    read_only: tuple[str, ...]
+    kinds: dict[str, "KindSpec"]
+    nix_daemon: bool
+    gate_timeout_seconds: int
+    gate_memory_max: str
+
+    @property
+    def attempt_dir(self) -> Path:
+        return self.gate_root / "attempt"
+
+
+def _plain_path(value: str, key: str) -> str:
+    """An absolute, normalized path holding nothing systemd, ``env`` or a
+    line reader would treat specially."""
+    if not value.startswith("/") or os.path.normpath(value) != value or "//" in value \
+            or _SPECIAL.search(value) or "=" in value:
+        raise GateRunError(f"{key} must be an absolute, normalized path with no whitespace, "
+                           "'$', '%', '\"', '\\\\', '=' or control character")
+    return value
+
+
+def parse_config(data: bytes) -> Config:
+    """The configuration file, as strict TOML: every key present, none
+    other, each of its type; every path plain; every kind known.
+
+    Raises:
+        GateRunError: naming the key.
+    """
+    try:
+        table = tomllib.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        raise GateRunError(f"the configuration is not TOML: {error}") from error
+    for key in table:
+        if key not in _KEYS:
+            raise GateRunError(f"the configuration has an unknown key {key}")
+    for key, kind in _KEYS.items():
+        if key not in table:
+            raise GateRunError(f"the configuration lacks {key}")
+        value = table[key]
+        if not isinstance(value, kind) or (kind is int and isinstance(value, bool)):
+            raise GateRunError(f"the configuration's {key} must be a {kind.__name__}")
+    if table["schema"] != SCHEMA:
+        raise GateRunError(f"the configuration's schema must be {SCHEMA}")
+    for key in ("gate_user", "gate_group"):
+        if re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", table[key]) is None:
+            raise GateRunError(f"{key} must be a plain user or group name")
+    for key in ("gate_uid", "gate_gid", "queue_uid"):
+        if table[key] <= 0:
+            raise GateRunError(f"{key} must not be root's")
+    if table["gate_uid"] == table["queue_uid"]:
+        raise GateRunError("the gate user must not be the queue's user")
+    if not 0 < table["gate_timeout_seconds"] <= 86400:
+        raise GateRunError("gate_timeout_seconds must be between 1 and 86400")
+    if re.fullmatch(r"[1-9][0-9]{0,12}[KMGT]?", table["gate_memory_max"]) is None:
+        raise GateRunError("gate_memory_max must be a MemoryMax= size such as 8G")
+    for key in _PATH_KEYS:
+        _plain_path(table[key], key)
+    for key in _LIST_KEYS:
+        if not all(isinstance(item, str) for item in table[key]):
+            raise GateRunError(f"{key} must be a list of strings")
+        for item in table[key]:
+            _plain_path(item, key)
+    if not table["path"]:
+        raise GateRunError("path must name at least one directory")
+    if not table["kinds"]:
+        raise GateRunError(f"kinds must define some of {', '.join(COMMAND_KINDS)}")
+    kinds = {kind: _parse_kind(kind, spec) for kind, spec in table["kinds"].items()}
+    return Config(
+        gate_user=table["gate_user"], gate_group=table["gate_group"],
+        gate_uid=table["gate_uid"], gate_gid=table["gate_gid"], queue_uid=table["queue_uid"],
+        **{key: Path(table[key]) for key in _PATH_KEYS},
+        path=tuple(table["path"]), inaccessible=tuple(table["inaccessible"]),
+        read_only=tuple(table["read_only"]), kinds=kinds,
+        nix_daemon=table["nix_daemon"],
+        gate_timeout_seconds=table["gate_timeout_seconds"],
+        gate_memory_max=table["gate_memory_max"])
+
+
+# --- The commands file ----------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Command:
+    id: str
+    kind: str
+    tree: str
+    #: The kind's argv, its slots filled.
+    argv: tuple[str, ...]
+    #: The working directory, relative to the attempt directory.
+    cwd: str
+
+
+def parse_commands(data: bytes, command_id: str, kinds: dict[str, KindSpec]) -> Command:
+    """The commands file, strictly: its schema, this id, one command of a
+    kind the configuration defines, the tree being gated, a value of its
+    shape for exactly each slot of the kind's template, and a working
+    directory relative to the attempt directory. The argv is the
+    configuration's template with those values; nothing else of the
+    file's reaches it.
+
+    Raises:
+        GateRunError: anything else.
+    """
+    try:
+        table = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as error:
+        raise GateRunError(f"the commands file is not JSON: {error}") from error
+    if not isinstance(table, dict) or set(table) != {"schema", "id", "kind", "tree", "slots",
+                                                     "cwd"}:
+        raise GateRunError("the commands file must hold exactly schema, id, kind, tree, slots "
+                           "and cwd")
+    if table["schema"] != COMMANDS_SCHEMA:
+        raise GateRunError(f"the commands file's schema must be {COMMANDS_SCHEMA}")
+    if table["id"] != command_id:
+        raise GateRunError("the commands file is another command's")
+    spec = kinds.get(table["kind"]) if isinstance(table["kind"], str) else None
+    if spec is None:
+        raise GateRunError("the command's kind is not one the configuration defines")
+    if not isinstance(table["tree"], str) or _TREE.fullmatch(table["tree"]) is None:
+        raise GateRunError("the commands file's tree must be 40 lower-case hex digits")
+    slots, cwd = table["slots"], table["cwd"]
+    if not isinstance(slots, dict) or set(slots) != spec.slots:
+        raise GateRunError(f"the command must fill exactly the slots "
+                           f"{', '.join(sorted(spec.slots)) or '(none)'}")
+    for name, value in slots.items():
+        if not isinstance(value, str) or SLOTS[name].fullmatch(value) is None:
+            raise GateRunError(f"the slot {name} does not have its shape")
+    argv = tuple(slots[found.group("name")] if (found := _SLOT_WORD.fullmatch(word)) else word
+                 for word in spec.argv)
+    if not isinstance(cwd, str) or cwd.startswith("/") or _SPECIAL.search(cwd) \
+            or ".." in cwd.split("/") or (cwd and os.path.normpath(cwd) != cwd):
+        raise GateRunError("the command's cwd must be a plain relative path")
+    return Command(command_id, table["kind"], table["tree"], argv, cwd)
+
+
+# --- The host ---------------------------------------------------------------
+
+
+@dataclass
+class Host:
+    """What the runner does to the host, gathered so a test can stand in
+    for root and systemd. The defaults are the real host."""
+
+    #: Owners trusted for root-owned files (root only, really).
+    root_owners: tuple[int, ...] = (0,)
+    #: Runs the service; returns its exit status and copies its output.
+    run_service: Callable[[list[str], int], int] | None = None
+    #: The service's cgroup directory, by unit name.
+    cgroup_root: Path = Path("/sys/fs/cgroup/system.slice")
+    proc: Path = Path("/proc")
+    kill: Callable[[int, int], None] = os.kill
+    sleep: Callable[[float], None] = time.sleep
+    #: The uid that stands on disk for a configured uid (tests only: one
+    #: account plays the queue's and the gate's user). Empty for real.
+    uid_map: dict[int, int] = field(default_factory=dict)
+
+    def on_disk(self, uid: int) -> int:
+        return self.uid_map.get(uid, uid)
+
+
+def _service_runner(argv: list[str], timeout: int) -> int:
+    """Run ``systemd-run`` and copy its output to the runner's, capped."""
+    copied = 0
+    dropped = 0
+    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT) as process:
+        assert process.stdout is not None
+        while True:
+            chunk = process.stdout.read1(65536) if hasattr(process.stdout, "read1") \
+                else process.stdout.read(65536)
+            if not chunk:
+                break
+            if copied + len(chunk) <= OUTPUT_CAP:
+                sys.stdout.buffer.write(chunk)
+                copied += len(chunk)
+            else:
+                dropped += len(chunk)
+        returncode = process.wait(timeout=timeout + 120)
+    if dropped:
+        sys.stdout.buffer.write(f"gaterun: output past {OUTPUT_CAP} bytes dropped "
+                                f"({dropped} bytes)\n".encode())
+    sys.stdout.flush()
+    return returncode
+
+
+def gate_processes(proc: Path, uid: int) -> list[int]:
+    """Every process with ``uid`` as any of its four uids (real, effective,
+    saved, filesystem): a process that kept the gate's uid only as its saved
+    or filesystem uid is still the gate's."""
+    found = []
+    try:
+        names = os.listdir(proc)
+    except OSError as error:
+        raise GateRunError(f"cannot list {proc}: {error}") from error
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            text = (proc / name / "status").read_text()
+        except OSError:
+            continue
+        for line in text.splitlines():
+            if line.startswith("Uid:"):
+                if str(uid) in line.split()[1:5]:
+                    found.append(int(name))
+                break
+    return found
+
+
+def _end(config: Config, unit: str, host: Host) -> bool:
+    """End what the service left: its cgroup killed whole, then no gate-uid
+    process anywhere. Returns whether one had to be killed after the
+    cgroup was gone.
+
+    Raises:
+        GateRunError: the cgroup or a process cannot be ended.
+    """
+    cgroup = host.cgroup_root / unit
+    if cgroup.exists():
+        try:
+            (cgroup / "cgroup.kill").write_text("1")
+        except OSError as error:
+            raise GateRunError(f"cannot kill the service's cgroup: {error}") from error
+        for _ in range(200):
+            if not cgroup.exists():
+                break
+            host.sleep(0.05)
+        else:
+            raise GateRunError(f"the service's cgroup {cgroup} did not go")
+    left = gate_processes(host.proc, config.gate_uid)
+    for pid in left:
+        try:
+            host.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    if left:
+        for _ in range(100):
+            if not gate_processes(host.proc, config.gate_uid):
+                break
+            host.sleep(0.05)
+        else:
+            raise GateRunError("a process of the gate user would not end")
+    return bool(left)
+
+
+# --- Root-written files ---------------------------------------------------
+
+
+def _root_dir(path: Path, host: Host) -> int:
+    """A descriptor on a root-owned directory nobody else can write, below a
+    clean chain."""
+    problems = _chain_problems(path, host.root_owners)
+    if problems:
+        raise GateRunError(f"{path}: " + "; ".join(problems))
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise GateRunError(f"cannot open {path}: {error}") from error
+    info = os.fstat(fd)
+    if info.st_uid not in host.root_owners or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        os.close(fd)
+        raise GateRunError(f"{path} must be root's, with no group or other write")
+    return fd
+
+
+def write_root_file(directory: Path, name: str, data: bytes, host: Host) -> Path:
+    """Create ``directory/name`` (``O_CREAT|O_EXCL|O_NOFOLLOW`` from a
+    descriptor on the root-owned directory), mode 0444, holding ``data``."""
+    dirfd = _root_dir(directory, host)
+    try:
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o444, dir_fd=dirfd)
+        try:
+            os.fchmod(fd, 0o444)
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as error:
+        raise GateRunError(f"cannot write {directory / name}: {error}") from error
+    finally:
+        os.close(dirfd)
+    return directory / name
+
+
+def _remove_root_file(directory: Path, name: str, host: Host) -> None:
+    try:
+        dirfd = _root_dir(directory, host)
+    except GateRunError:
+        return
+    try:
+        os.unlink(name, dir_fd=dirfd)
+    except OSError:
+        pass
+    finally:
+        os.close(dirfd)
+
+
+def prune(directory: Path, older_than: float, host: Host, now: float | None = None) -> None:
+    """Delete root-written files whose change time is older than
+    ``older_than`` seconds: never a verdict a concurrent attempt has yet to
+    read, since no runner outlives the gate timeout."""
+    now = time.time() if now is None else now
+    dirfd = _root_dir(directory, host)
+    try:
+        for name in os.listdir(dirfd):
+            try:
+                info = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+                if now - info.st_ctime > older_than:
+                    os.unlink(name, dir_fd=dirfd)
+            except OSError:
+                continue
+    finally:
+        os.close(dirfd)
+
+
+# --- The service ------------------------------------------------------------
+
+
+def allow_list(config: Config) -> list[str]:
+    """The service's whole environment, as ``env`` assignments: the gate's
+    own home, temporary directory and git configuration under the attempt
+    directory, a ``PATH`` of the configured directories, and nothing of the
+    caller's."""
+    attempt = config.attempt_dir
+    home = attempt / "home"
+    return [
+        f"PATH={':'.join(config.path)}",
+        f"HOME={home}",
+        f"XDG_CONFIG_HOME={home}/.config",
+        f"XDG_CACHE_HOME={home}/.cache",
+        f"XDG_DATA_HOME={home}/.local/share",
+        f"XDG_STATE_HOME={home}/.local/state",
+        f"TMPDIR={attempt}/tmp",
+        "LANG=C.UTF-8",
+        f"USER={config.gate_user}",
+        f"LOGNAME={config.gate_user}",
+        f"SSL_CERT_FILE={config.ssl_cert_file}",
+        f"NIX_SSL_CERT_FILE={config.ssl_cert_file}",
+        "PYTHONNOUSERSITE=1",
+        "GIT_CONFIG_NOSYSTEM=1",
+        f"GIT_CONFIG_GLOBAL={home}/.gitconfig",
+        "GIT_OPTIONAL_LOCKS=0",
+        "GIT_TERMINAL_PROMPT=0",
+    ]
+
+
+def arguments_file(command: Command, config: Config) -> bytes:
+    """What the exec program reads: the command's id (it refuses a file for
+    another), the working directory, then the program and its arguments,
+    each ended by NUL. The probe's arguments end with every protected path
+    (:func:`inaccessible_paths`), which it must find closed to the gate
+    user."""
+    attempt_dir = config.attempt_dir
+    cwd = str(attempt_dir / command.cwd) if command.cwd else str(attempt_dir)
+    argv = list(command.argv)
+    if command.kind == "probe":
+        cwd = "/"
+        argv += inaccessible_paths(config)
+    data = "".join(word + "\0" for word in (command.id, cwd, *argv)).encode("utf-8")
+    if len(data) > _MAX_ARGUMENTS:
+        raise GateRunError("the command is larger than the arguments file allows")
+    return data
+
+
+def unit_name(command_id: str, reset: bool = False) -> str:
+    return f"lq-gate-{command_id}{'-reset' if reset else ''}.service"
+
+
+def inaccessible_paths(config: Config) -> list[str]:
+    """What the gate may neither read nor write: the configured list, the
+    signing key always, and the nix daemon's socket unless the gate builds
+    through it."""
+    paths = list(config.inaccessible)
+    for path in (str(config.signing_key),
+                 *(() if config.nix_daemon else (NIX_DAEMON_SOCKET,))):
+        if path not in paths:
+            paths.append(path)
+    return paths
+
+
+def service_argv(config: Config, command_id: str, arguments: Path | None,
+                 kind: str | None = None) -> list[str]:
+    """``systemd-run``'s command line, for the command of ``kind``
+    (``arguments``) or, with ``None``, for the reset. Every token is fixed,
+    chosen here from the configuration and the id; one holding a character
+    systemd would treat specially refuses.
+
+    The network: a kind whose configuration names no prefix (and the reset)
+    gets a network namespace of its own (``PrivateNetwork=yes``: no LAN, no
+    tailnet, no loopback, no abstract socket of the host); one that names
+    some gets ``IPAddressDeny=any`` with exactly those allowed.
+
+    Namespaces: ``RestrictNamespaces=yes`` allows the gate to create none
+    (no user, mount, network, PID, IPC, UTS or cgroup namespace); a check
+    that needs a sandbox of its own builds through the nix daemon instead.
+
+    The probe is the one kind run without the sandbox's file-system
+    narrowing (no ``InaccessiblePaths=``, ``ReadOnlyPaths=``,
+    ``ProtectSystem=`` or ``ProtectHome=``): it asks whether the plain
+    permissions keep the gate user out, which that narrowing would hide.
+    """
+    reset = arguments is None
+    spec = None if reset else config.kinds[kind]
+    probe = kind == "probe"
+    network = spec.network if spec is not None else ()
+    properties = [
+        f"User={config.gate_user}",
+        f"Group={config.gate_group}",
+        "KillMode=control-group",
+        "KillSignal=SIGKILL",
+        f"RuntimeMaxSec={config.gate_timeout_seconds}",
+        f"MemoryMax={config.gate_memory_max}",
+        "PrivateTmp=yes",
+        "PrivateDevices=yes",
+        "NoNewPrivileges=yes",
+        None if probe else "ProtectSystem=strict",
+        None if probe else "ProtectHome=read-only",
+        "ProtectProc=invisible",
+        "CapabilityBoundingSet=",
+        "RestrictSUIDSGID=yes",
+        "LockPersonality=yes",
+        "RestrictNamespaces=yes",
+        "PrivateNetwork=yes" if not network else "IPAddressDeny=any",
+        f"IPAddressAllow={' '.join(network)}" if network else None,
+        # Unix sockets stay (git and builds use them); which are reachable
+        # is the file system's answer, narrowed by InaccessiblePaths= and
+        # ProtectSystem=strict. No netlink, no packet sockets.
+        "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6" if network
+        else "RestrictAddressFamilies=AF_UNIX",
+        None if probe else f"InaccessiblePaths={' '.join(inaccessible_paths(config))}",
+        f"ReadOnlyPaths={' '.join(config.read_only)}" if config.read_only and not probe
+        else None,
+        None if probe else
+        f"ReadWritePaths={config.gate_root if reset else config.attempt_dir}",
+        "WorkingDirectory=/",
+    ]
+    argv = [str(config.systemd_run), "--wait", "--pipe", "--collect", "--quiet",
+            f"--unit={unit_name(command_id, reset)}"]
+    for prop in properties:
+        if prop is not None:
+            argv += ["-p", prop]
+    argv += ["--", str(config.env_program), "-i", *allow_list(config), str(config.python), "-I"]
+    if reset:
+        # The queue's checkouts, which the attempt clones from, are another
+        # user's: the reset writes them into home/.gitconfig as safe.directory.
+        argv += [str(config.reset_program), str(config.gate_root), *config.read_only]
+    else:
+        argv += [str(config.exec_program), str(arguments), command_id]
+    lists = ("InaccessiblePaths=", "ReadOnlyPaths=", "RestrictAddressFamilies=",
+             "IPAddressAllow=")
+    for token in argv:
+        # A list property is space-separated on purpose; everything else is
+        # one plain word (CapabilityBoundingSet= is empty on purpose).
+        words = token.split(" ") if token.startswith(lists) else [token]
+        for word in words:
+            if not word or _SPECIAL.search(word):
+                raise GateRunError("a token of the service's command line holds a character "
+                                   "systemd treats specially")
+    return argv
+
+
+# --- The planted-entry lookup ----------------------------------------------
+
+
+def attempt_entry(config: Config, host: Host) -> str | None:
+    """Looks (one no-follow ``fstatat`` from a descriptor on the gate root,
+    nothing else) at ``<gate root>/attempt``: ``None`` when it is absent or
+    a directory of the gate user's, else the kind of the planted entry."""
+    gate_uid = host.on_disk(config.gate_uid)
+    try:
+        dirfd = os.open(config.gate_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                        | os.O_CLOEXEC)
+    except OSError as error:
+        raise GateRunError(f"cannot open the gate root without following a link: "
+                           f"{error}") from error
+    try:
+        if os.fstat(dirfd).st_uid != gate_uid:
+            raise GateRunError("the gate root is not the gate user's")
+        try:
+            info = os.stat("attempt", dir_fd=dirfd, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+    finally:
+        os.close(dirfd)
+    if stat.S_ISDIR(info.st_mode) and info.st_uid == gate_uid:
+        return None
+    if stat.S_ISLNK(info.st_mode):
+        return "symlink"
+    if stat.S_ISREG(info.st_mode):
+        return "file"
+    if stat.S_ISFIFO(info.st_mode):
+        return "fifo"
+    if stat.S_ISSOCK(info.st_mode):
+        return "socket"
+    if stat.S_ISDIR(info.st_mode):
+        return "foreign-dir"
+    return "device"
+
+
+def check_cwd(config: Config, cwd: str, host: Host) -> None:
+    """The working directory, resolved without following a link: every
+    component below the gate root a real directory of the gate user's, the
+    gate root the gate user's below a root-owned chain. Reads only; root
+    does no file-system work in the gate's directories.
+
+    Raises:
+        GateRunError: a link, another owner, or anything not a directory.
+    """
+    problems = _chain_problems(config.gate_root, host.root_owners)
+    if problems:
+        raise GateRunError(f"{config.gate_root}: " + "; ".join(problems))
+    gate_uid = host.on_disk(config.gate_uid)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        fd = os.open(config.gate_root, flags)
+    except OSError as error:
+        raise GateRunError(f"cannot open the gate root without following a link: "
+                           f"{error}") from error
+    try:
+        for name in ["attempt", *(cwd.split("/") if cwd else [])]:
+            if os.fstat(fd).st_uid != gate_uid:
+                raise GateRunError("the working directory's chain is not the gate user's")
+            try:
+                child = os.open(name, flags, dir_fd=fd)
+            except OSError as error:
+                raise GateRunError(f"the working directory is not a real directory inside "
+                                   f"the attempt: {error.strerror}") from error
+            os.close(fd)
+            fd = child
+        if os.fstat(fd).st_uid != gate_uid:
+            raise GateRunError("the working directory is not the gate user's")
+    finally:
+        os.close(fd)
+
+
+# --- Running ----------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Outcome:
+    outcome: str
+    status: int | None
+    #: The sha256 of the arguments file the command ran from, or "-".
+    arguments: str = "-"
+
+
+def _service(config: Config, command: Command | None, command_id: str, host: Host) -> Outcome:
+    """One service: the command (or, with ``None``, the reset), then the
+    ending checks."""
+    args_dir = config.exchange / "args"
+    arguments = None
+    digest = "-"
+    if command is not None:
+        data = arguments_file(command, config)
+        digest = hashlib.sha256(data).hexdigest()
+        _remove_root_file(args_dir, command_id, host)
+        arguments = write_root_file(args_dir, command_id, data, host)
+    try:
+        argv = service_argv(config, command_id, arguments,
+                            None if command is None else command.kind)
+        status = (host.run_service or _service_runner)(argv, config.gate_timeout_seconds)
+    finally:
+        if command is not None:
+            _remove_root_file(args_dir, command_id, host)
+    if _end(config, unit_name(command_id, command is None), host):
+        return Outcome("leftover-killed", status, digest)
+    return Outcome("passed" if status == 0 else "failed", status, digest)
+
+
+def _ptrace_scope(host: Host) -> None:
+    try:
+        scope = int((host.proc / "sys/kernel/yama/ptrace_scope").read_text().strip())
+    except (OSError, ValueError) as error:
+        raise GateRunError(f"cannot read kernel.yama.ptrace_scope: {error}") from error
+    if scope < 1:
+        # A leftover of one command could trace the next one's processes.
+        raise GateRunError("kernel.yama.ptrace_scope must be at least 1")
+
+
+def execute(config: Config, command_id: str, host: Host) -> Outcome:
+    """Run the command ``command_id`` names and write its verdict, on every
+    path once the commands file has been read.
+
+    Raises:
+        GateRunError: before the verdict could be bound to anything (the
+            id, the configuration, the host or the commands file); no
+            verdict is written then, and the queue treats its absence as a
+            queue error.
+    """
+    tip, nonce = parse_id(command_id)
+    _ptrace_scope(host)
+    queue_uid = host.on_disk(config.queue_uid)
+    command = parse_commands(
+        read_trusted(config.state_dir / "commands" / f"{command_id}.json", owners=(queue_uid,),
+                     parents=(*host.root_owners, queue_uid), modes=(0o600, 0o400),
+                     limit=_MAX_COMMANDS),
+        command_id, config.kinds)
+    verdict_dir = config.exchange / "verdict"
+    events_dir = config.exchange / "events"
+    for directory in (verdict_dir, events_dir):
+        # Root's, 0755 exactly: the queue reads them, nobody else writes.
+        dirfd = _root_dir(directory, host)
+        try:
+            if stat.S_IMODE(os.fstat(dirfd).st_mode) != 0o755:
+                raise GateRunError(f"{directory} must have mode 0755")
+        finally:
+            os.close(dirfd)
+        prune(directory, 2 * config.gate_timeout_seconds, host)
+    result = Outcome("refused", None)
+    try:
+        if gate_processes(host.proc, config.gate_uid):
+            # A leftover of an earlier command: end it, and go on only if
+            # none remains (_end refuses otherwise).
+            _end(config, unit_name(command_id), host)
+        if command.kind == "prepare":
+            planted = attempt_entry(config, host)
+            if planted is not None:
+                write_root_file(events_dir, command_id,
+                                f"{EVENT_SCHEMA} planted-entry {planted}\n".encode(), host)
+            reset = _service(config, None, command_id, host)
+            if reset.outcome != "passed" or attempt_entry(config, host) is not None:
+                return result
+        if command.kind != "probe":
+            check_cwd(config, command.cwd, host)
+        result = _service(config, command, command_id, host)
+        return result
+    except GateRunError as error:
+        print(f"gaterun: {error}", file=sys.stderr)
+        result = Outcome("refused", None)
+        return result
+    finally:
+        write_root_file(verdict_dir, command_id,
+                        verdict_line(result.outcome, command.kind, result.status, tip,
+                                     command.tree, nonce, result.arguments).encode(), host)
+
+
+def main(argv: list[str] | None = None, host: Host | None = None) -> int:
+    """``gaterun.py --config <file> --config-sha256 <hex> run <id>``, that
+    shape exactly; exits 0 only for a ``passed`` verdict. The exit status
+    is for people; the queue reads the verdict file."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    host = Host() if host is None else host
+    try:
+        if len(args) != 6 or args[0] != "--config" or args[2] != "--config-sha256" \
+                or args[4] != "run" or re.fullmatch(r"[0-9a-f]{64}", args[3]) is None:
+            raise GateRunError("usage: gaterun.py --config <file> --config-sha256 <64 hex> "
+                               "run <id>")
+        parse_id(args[5])
+        config = parse_config(read_trusted(Path(args[1]), owners=host.root_owners,
+                                           parents=host.root_owners, modes=(0o444,),
+                                           limit=_MAX_CONFIG, sha256=args[3]))
+        outcome = execute(config, args[5], host)
+    except GateRunError as error:
+        print(f"gaterun: {error}", file=sys.stderr)
+        return 2
+    return 0 if outcome.outcome == "passed" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

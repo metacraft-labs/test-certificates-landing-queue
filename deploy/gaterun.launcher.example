@@ -1,0 +1,9 @@
+#!/run/current-system/sw/bin/bash
+# The root runner's launcher, root:root 0555: the only path the sudo rule
+# names. It pins the interpreter, the runner and its configuration; the
+# caller supplies only "run <id>", which the runner checks again.
+exec /run/current-system/sw/bin/env -i \
+  /nix/store/<hash>-python3-<version>/bin/python3 -I \
+  /var/lib/landing-queue-root/bin/gaterun.py \
+  --config /var/lib/landing-queue-root/main/gate-run.toml \
+  --config-sha256 <the configuration's sha256> "$@"
