@@ -1,0 +1,123 @@
+"""The queue signs its own commits (the gate-user switch on).
+
+With the switch on, every commit the queue makes (the batch merge, the
+regeneration amend, its record commits) is signed with the queue's
+dedicated SSH ed25519 key, by git directly from the key file: no agent and
+no gpg keyring (``gpg.format = ssh``; git-config(1), "gpg.format",
+https://git-scm.com/docs/git-config#Documentation/git-config.txt-gpgformat).
+
+* **Signing never falls back.** A commit that cannot be signed is an error
+  (:class:`SigningError`); it is never made unsigned, and ``--no-gpg-sign``
+  is never passed on this path.
+* **The key is the pinned one.** Its public half, derived from the key file
+  with ``ssh-keygen -y`` (no agent), must hash to the recorded sha256
+  (``--signing-key-sha256``).
+* **Each commit is verified against exactly that key** before it is pushed:
+  ``git verify-commit`` with an allowed-signers file naming only the pinned
+  public key (ssh-keygen(1), "ALLOWED SIGNERS").
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import os
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+from landing_queue import gitcmd
+
+
+class SigningError(Exception):
+    """A commit could not be signed, or does not verify against the pinned key."""
+
+
+@dataclass(frozen=True)
+class Signer:
+    """The queue's signing key and the program git signs with.
+
+    Attributes:
+        key: The private key file (the queue user's, mode 0600).
+        program: The pinned ``ssh-keygen``.
+        email: The principal the allowed-signers file names (``user.email``).
+        public_sha256: The recorded sha256 of the public key's base64 blob.
+    """
+
+    key: Path
+    program: Path
+    email: str
+    public_sha256: str
+
+    def _env(self) -> dict[str, str]:
+        # No agent: git signs from the key file alone.
+        return {"SSH_AUTH_SOCK": ""}
+
+    def public_key(self) -> str:
+        """The public key, ``<type> <base64>``, derived from the key file.
+
+        Raises:
+            SigningError: it cannot be derived.
+        """
+        try:
+            done = gitcmd.run_command([str(self.program), "-y", "-f", str(self.key)], Path("/"),
+                                      timeout=30, extra_env=self._env())
+        except (OSError, gitcmd.CommandTimeout) as error:
+            raise SigningError(f"cannot read the signing key {self.key}: {error}") from error
+        words = gitcmd.text(done.stdout).split()
+        if done.returncode != 0 or len(words) < 2:
+            raise SigningError(f"cannot read the signing key {self.key}: "
+                               f"{gitcmd.text(done.stderr)}")
+        return f"{words[0]} {words[1]}"
+
+    def check_key(self) -> None:
+        """Refuse a key whose public half is not the pinned one.
+
+        Raises:
+            SigningError: it is not, or cannot be read.
+        """
+        blob = self.public_key().split()[1].encode()
+        actual = hashlib.sha256(blob).hexdigest()
+        if not hmac.compare_digest(actual, self.public_sha256.lower()):
+            raise SigningError("the signing key's public half does not hash to the pinned sha256")
+
+    def _config(self) -> list[str]:
+        return ["-c", "gpg.format=ssh", "-c", f"user.signingkey={self.key}",
+                "-c", f"gpg.ssh.program={self.program}"]
+
+    def commit_tree(self, cwd: Path, tree: str, args: list[str],
+                    extra_env: dict[str, str] | None = None) -> str:
+        """``git commit-tree -S <tree> <args>``, signed; return the commit.
+
+        Raises:
+            SigningError: git could not sign or make it. Never unsigned.
+        """
+        done = gitcmd.run(cwd, *self._config(), "commit-tree", "-S", tree, *args,
+                          extra_env={**(extra_env or {}), **self._env()})
+        commit = gitcmd.text(done.stdout)
+        if done.returncode != 0 or not commit:
+            raise SigningError(f"cannot sign the queue's commit: {gitcmd.text(done.stderr)}")
+        return commit
+
+    def verify(self, cwd: Path, commit: str) -> None:
+        """Refuse unless ``commit`` is signed by exactly the pinned key.
+
+        Raises:
+            SigningError: it is unsigned, signed by another key, or the
+                signature does not verify.
+        """
+        with tempfile.NamedTemporaryFile("w", prefix="landing-queue-signers-",
+                                         delete=False) as signers:
+            signers.write(f"{self.email} {self.public_key()}\n")
+        try:
+            done = gitcmd.run(cwd, "-c", f"gpg.ssh.allowedSignersFile={signers.name}",
+                              *self._config(), "verify-commit", commit,
+                              extra_env=self._env())
+        finally:
+            os.unlink(signers.name)
+        if done.returncode != 0:
+            raise SigningError(f"{commit[:12]} is not signed by the queue's pinned key: "
+                               f"{gitcmd.text(done.stderr)}")
+
+
+__all__ = ["Signer", "SigningError"]
