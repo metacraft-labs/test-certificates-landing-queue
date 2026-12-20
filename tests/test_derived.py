@@ -21,7 +21,7 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
-from gitfixture import Scratch, git, pin_git_environment
+from gitfixture import TEST_GATE_IDENTITY, Scratch, git, pin_git_environment
 
 from landing_queue.batch import build_batch
 from landing_queue.collect import Candidate
@@ -315,7 +315,7 @@ class QueueTest(DerivedFixture):
             "LANDING_STORE": str(self.records), "LANDING_STORE_BRANCH": "main",
             "LANDING_BRANCH": "main", "LANDING_INSTANCE": "gate@test",
             "LANDING_STATE_DIR": str(self.root / "state")})
-        queue = Queue(config, log=lambda line: None, poll=0.05)
+        queue = Queue(config, log=lambda line: None, poll=0.05, gate_identity=TEST_GATE_IDENTITY)
         self.addCleanup(queue.stop)
         queue.start()
         return queue
@@ -560,7 +560,7 @@ class LandingFailureTest(LandingTest):
                "LANDING_STORE": str(records), "LANDING_STORE_BRANCH": "main",
                "LANDING_BRANCH": "main", "LANDING_INSTANCE": "gate@test",
                "LANDING_STATE_DIR": str(self.root / "state")}
-        queue = Queue(InstanceConfig.from_env(env), log=lambda line: None, poll=0.05)
+        queue = Queue(InstanceConfig.from_env(env), log=lambda line: None, poll=0.05, gate_identity=TEST_GATE_IDENTITY)
         queue.start()
         with mock.patch.object(run_module, "report_round", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
@@ -568,7 +568,7 @@ class LandingFailureTest(LandingTest):
         landed = git(self.origin, "rev-parse", "main")
         self.assertEqual([batch["tip"] for batch in queue.state.in_flight], [landed])
         queue.stop()
-        again = Queue(InstanceConfig.from_env(env), log=lambda line: None, poll=0.05)
+        again = Queue(InstanceConfig.from_env(env), log=lambda line: None, poll=0.05, gate_identity=TEST_GATE_IDENTITY)
         self.addCleanup(again.stop)
         again.start()
         # a's landing merge is its own, the amended tip's first parent; b's

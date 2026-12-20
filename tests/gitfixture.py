@@ -43,6 +43,12 @@ GIT_ENV = {
 }
 
 
+#: The gate user the tests judge writability for: a uid that owns none of
+#: the scratch repositories, in no group, so it stands for a gate user
+#: separate from the test user (who owns, and can write, all of them).
+TEST_GATE_IDENTITY = (65534, ())
+
+
 def pin_git_environment() -> None:
     """Make every git process in this test run ignore the user's config,
     and run no automatic gc."""
