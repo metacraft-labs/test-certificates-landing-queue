@@ -245,6 +245,31 @@ def install_listing(install: Path) -> dict[str, tuple[str, str]]:
     return listing
 
 
+def _require_root_owned(path: Path, what: str, owners: tuple[int, ...], *,
+                        directory: bool) -> None:
+    """Refuse ``path`` unless a trusted owner alone can change it: a real
+    directory or regular file, a trusted owner's, with no group or other
+    write, below a clean parent chain.
+
+    Raises:
+        InstallCheckError: naming ``what``.
+    """
+    problems = _chain_problems(path, owners)
+    try:
+        info = os.lstat(path)
+    except OSError as error:
+        raise InstallCheckError(f"{what} {path} cannot be read: {error}") from error
+    kind_ok = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
+    if not kind_ok:
+        problems.append(f"{path} is not a real {'directory' if directory else 'file'}")
+    elif info.st_uid not in owners:
+        problems.append(f"{path} is owned by uid {info.st_uid}")
+    elif info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        problems.append(f"{path} is writable by its group or others")
+    if problems:
+        raise InstallCheckError(f"{what} can be changed by others: " + "; ".join(problems))
+
+
 def ownership_problems(install: Path, owners: tuple[int, ...], group: int) -> list[str]:
     """What others could change in ``install`` (all but its top-level
     ``.git``): every entry, the top included, must be a trusted owner's, in
@@ -310,6 +335,10 @@ def verify_install(install: Path, record_path: Path, record_sha256: str, work_ro
     """
     if not git.is_absolute():
         raise InstallCheckError("git must be named by an absolute path")
+    # Root writes under the work root and runs this git: neither may be
+    # anyone else's to change.
+    _require_root_owned(Path(work_root), "the work root", owners, directory=True)
+    _require_root_owned(Path(os.path.realpath(git)), "git", owners, directory=False)
     try:
         record = parse_record(_read_root_file(record_path, record_sha256, owners=owners,
                                               group=group, mode=0o644), allow_file_remote)

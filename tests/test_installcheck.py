@@ -146,6 +146,22 @@ class VerifyInstallTest(unittest.TestCase):
                     self.verify()
                 self.assertIn("install", str(caught.exception))
 
+    def test_a_work_root_others_can_write_refuses(self) -> None:
+        self.work.chmod(0o777)
+        with self.assertRaises(InstallCheckError) as caught:
+            self.verify()
+        self.assertIn("work root", str(caught.exception))
+
+    def test_a_git_others_can_change_refuses(self) -> None:
+        planted = self.scratch.root / "bin" / "git"
+        planted.parent.mkdir()
+        shutil.copy2(os.path.realpath(shutil.which("git")), planted)
+        planted.chmod(0o777)
+        with self.assertRaises(InstallCheckError) as caught:
+            verify_install(self.install, self.record, self.digest, self.work, planted,
+                           owners=(0, os.getuid()), group=os.getgid(), allow_file_remote=True)
+        self.assertIn("git", str(caught.exception))
+
     def test_the_clone_reads_no_queue_configuration(self) -> None:
         # A planted replace ref in the install's own repository cannot make
         # the check read a candidate's bytes: it never reads that repository.
@@ -214,8 +230,10 @@ class StandaloneTest(unittest.TestCase):
              "--record", str(record), "--install-record-sha256", "0" * 64,
              "--work-root", str(directory), "--git", shutil.which("git")],
             capture_output=True, text=True, cwd="/")
+        # Refused (only root is trusted there), with the reason and no
+        # traceback; which check speaks first is not the point.
         self.assertNotEqual(done.returncode, 0)
-        self.assertIn("install record", done.stderr)
+        self.assertIn("landing-queue verify-install:", done.stderr)
         self.assertNotIn("Traceback", done.stderr)
 
 
