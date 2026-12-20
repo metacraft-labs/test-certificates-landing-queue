@@ -290,8 +290,9 @@ pkgs.testers.runNixOSTest {
 
     with subtest("1. sudo shape: sudo itself allows exactly 'run <id>'"):
         version = machine.succeed("sudo --version | head -1")
-        found = re.search(r"(\d+)\.(\d+)\.(\d+)", version)
-        expect("sudo is 1.9.10 or later", tuple(int(x) for x in found.groups()) >= (1, 9, 10),
+        release = re.search(r"(\d+)\.(\d+)\.(\d+)", version)
+        assert release is not None, f"no sudo version in {version!r}"
+        expect("sudo is 1.9.10 or later", tuple(int(x) for x in release.groups()) >= (1, 9, 10),
                True, version)
         good = f"{ID_TIP}-{'c' * 32}"
         listing = machine.succeed("sudo -l -U landing-queue")
@@ -373,7 +374,9 @@ pkgs.testers.runNixOSTest {
 
     with subtest("2b. the queue's own start refuses on the probe, before the not-yet refusal"):
         # The real switch-on start: root's install check against an https
-        # remote, then the queue's run with every pin flag, as a system unit.
+        # remote, in a root unit of its own with no environment, which the
+        # queue's unit requires; then the queue's run with every pin flag,
+        # as a system unit.
         install = "/opt/lq-install"
         machine.succeed(
             f"mkdir -p {install} && cp -r ${src} {install}/src",
@@ -389,8 +392,6 @@ pkgs.testers.runNixOSTest {
             "printf 'commit=%s\\nremote=https://git.test/org/landing-queue\\nref=refs/heads/main\\n' "
             f"{commit} > /etc/landing-queue/install.record",
             "chmod 0644 /etc/landing-queue/install.record",
-            "install -o root -g root -m 0444 ${src}/landing_queue/installcheck.py "
-            "/var/lib/landing-queue-root/installcheck.py",
         )
         record_sha = machine.succeed(
             "sha256sum /etc/landing-queue/install.record | cut -d' ' -f1").strip()
@@ -445,50 +446,73 @@ pkgs.testers.runNixOSTest {
         machine.succeed(f"cat > ${instanceFile} <<'EOF'\n{environment}EOF",
                         "chown root:landing-queue ${instanceFile}",
                         "chmod 0640 ${instanceFile}")
-        unit_text = (
-            "[Service]\nType=oneshot\nUser=landing-queue\nGroup=landing-queue\n"
-            "Environment=PATH=/run/current-system/sw/bin\n"
-            "EnvironmentFile=${instanceFile}\nWorkingDirectory=" + install + "/src\n"
-            "ExecStartPre=+${pythonBin} -I -S /var/lib/landing-queue-root/installcheck.py "
+        check_name = "landing-queue-vm-check.service"
+        check_unit = f"/run/systemd/system/{check_name}"
+        # The install check from the store, as the package ships it: the
+        # same bytes as the install's own.
+        check_text = (
+            "[Service]\nType=oneshot\nRemainAfterExit=no\nWorkingDirectory=/\n"
+            "ExecStart=${pythonBin} -I -S ${src}/landing_queue/installcheck.py "
             f"verify-install --install {install} --record /etc/landing-queue/install.record "
             f"--install-record-sha256 {record_sha} --work-root /var/lib/landing-queue-root/work "
-            "--git ${pkgs.git}/bin/git\n"
-            "ExecStart=${pythonBin} -s -m landing_queue.cli run "
+            "--git ${pkgs.git}/bin/git --instance-file ${instanceFile}\n"
+        )
+        unit_text = (
+            f"[Unit]\nRequires={check_name}\nAfter={check_name}\n"
+            "[Service]\nType=oneshot\nUser=landing-queue\nGroup=landing-queue\n"
+            "Environment=PATH=/run/current-system/sw/bin\n"
+            f"Environment=PYTHONPATH={install}/src\n"
+            "EnvironmentFile=${instanceFile}\nWorkingDirectory=/\n"
+            "ExecStart=${pythonBin} -s -P -m landing_queue.cli run "
             f"--pinned-git-config /etc/landing-queue/gitconfig --pinned-git-config-sha256 {config_sha} "
             f"--signing-key-sha256 {key_sha} --gate-runner ${launcherPath} "
-            "--gate-exchange ${exchange}\n"
+            f"--gate-exchange ${exchange} --install-check-unit {check_name}\n"
         )
-        machine.succeed(f"cat > {unit} <<'EOF'\n{unit_text}EOF", f"chmod 0644 {unit}",
+        machine.succeed(f"cat > {check_unit} <<'EOF'\n{check_text}EOF", f"chmod 0644 {check_unit}",
+                        f"cat > {unit} <<'EOF'\n{unit_text}EOF", f"chmod 0644 {unit}",
                         "systemctl daemon-reload")
 
         def start_queue():
             since = machine.succeed("date '+%Y-%m-%d %H:%M:%S'").strip()
             status, _ = machine.execute("systemctl start landing-queue-vm.service")
-            log = machine.succeed(
-                f"journalctl -u landing-queue-vm.service --since '{since}' --no-pager -o cat")
-            return status, log
+            journal = machine.succeed(
+                f"journalctl -u {check_name} -u landing-queue-vm.service --since '{since}' "
+                "--no-pager -o cat")
+            return status, journal
+
+        # The check unit with an environment refuses the queue's start: an
+        # instance file's variables would reach root (negative control).
+        dropin = f"/run/systemd/system/{check_name}.d"
+        machine.succeed(f"mkdir -p {dropin}",
+                        f"printf '[Service]\\nEnvironmentFile=${instanceFile}\\n' > {dropin}/env.conf",
+                        f"chmod 0644 {dropin}/env.conf", "systemctl daemon-reload")
+        status, journal = start_queue()
+        print(journal)
+        expect("a check unit with an environment refuses the start", status != 0, True, journal)
+        expect("for that reason", "no environment" in journal, True, journal)
+        machine.succeed(f"rm -r {dropin}", "systemctl daemon-reload")
 
         # Open the signing key to the gate: the start refuses on the probe.
         machine.succeed("chmod o+r ${signingKey}")
-        status, log = start_queue()
-        print(log)
+        status, journal = start_queue()
+        print(journal)
         expect("root's install check passed first (anti-vacuity)",
-               "the install is the recorded commit" in log, True, log)
-        expect("the queue's start refuses", status != 0, True, log)
+               "the install is the recorded commit" in journal, True, journal)
+        expect("the queue's start refuses", status != 0, True, journal)
         expect("it refuses for the probe's reason",
-               "the gate user can reach what the queue protects" in log, True, log)
-        expect("it never reaches the not-yet refusal", "does not yet run the gate" in log,
-               False, log)
-        expect("nor the canary", "the canary passed" in log, False, log)
+               "the gate user can reach what the queue protects" in journal, True, journal)
+        expect("it never reaches the not-yet refusal", "does not yet run the gate" in journal,
+               False, journal)
+        expect("nor the canary", "the canary passed" in journal, False, journal)
         # Close it again: the start gets past the probe to the not-yet refusal.
         machine.succeed("chmod o-r ${signingKey}")
-        status, log = start_queue()
-        print(log)
-        expect("the probe passes at start", "the access probe passed" in log, True, log)
-        expect("then the canary passes at start", "the canary passed" in log, True, log)
+        status, journal = start_queue()
+        print(journal)
+        expect("the probe passes at start", "the access probe passed" in journal, True, journal)
+        expect("then the canary passes at start", "the canary passed" in journal, True, journal)
         expect("the start then refuses as not yet supported",
-               "does not yet run the gate through the root runner" in log, True, log)
-        expect("the queue's start still refuses", status != 0, True, log)
+               "does not yet run the gate through the root runner" in journal, True, journal)
+        expect("the queue's start still refuses", status != 0, True, journal)
 
     with subtest("3. sandbox: a check reaches nothing the queue protects"):
         outcome, out = call("prepare")
