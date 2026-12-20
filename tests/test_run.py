@@ -1469,9 +1469,17 @@ class PinnedGitConfigStartTest(LoopFixture):
         import dataclasses
 
         queue = self.queue()
+        # The switch on needs its installed unit: one giving these flags.
+        unit = self.pinned_dir / "installed-landing-queue@.service"
+        unit.write_text("[Service]\nExecStart=/usr/bin/env /p/python -m landing_queue.cli run "
+                        f"--pinned-git-config {path or self.pinned} "
+                        f"--pinned-git-config-sha256 {digest or self.digest} "
+                        f"--signing-key-sha256 {self.key_sha}\n")
+        unit.chmod(0o644)
         queue.config = dataclasses.replace(
             queue.config, pinned_git_config=path or self.pinned,
-            pinned_git_config_sha256=digest or self.digest, signing_key_sha256=self.key_sha)
+            pinned_git_config_sha256=digest or self.digest, signing_key_sha256=self.key_sha,
+            unit_file=unit)
         queue.trusted_owners = (0, os.getuid())
         queue.trusted_group = os.getgid()
         # The switch's parts are tested before the queue-side push exists.
@@ -1996,3 +2004,36 @@ class InstallOwnershipTest(PinnedGitConfigStartTest):
         queue = self.queue()
         queue.install_dir = install
         queue.start()
+
+
+class InstanceFileTest(UnitShapesTest):
+    """With the switch on, the instance file the unit names (its
+    EnvironmentFile=) is checked like the unit: root's, no group or other
+    write, a clean parent chain; and the switch needs the unit to check."""
+
+    def unit_with_instance(self, mode: int = 0o644) -> Path:
+        instance = self.pinned_dir / "gate.env"
+        instance.write_text("LANDING_REPO=proj\n")
+        instance.chmod(mode)
+        unit = self.pinned_dir / "landing-queue@.service"
+        unit.write_text(f"[Service]\nEnvironmentFile={instance}\n"
+                        "ExecStart=/usr/bin/env /p/python -m landing_queue.cli run "
+                        f"{self.full_flags()}\n")
+        return unit
+
+    def test_a_trusted_instance_file_passes(self) -> None:
+        self.drift_queue(self.unit_with_instance()).start()
+
+    def test_a_writable_instance_file_refuses(self) -> None:
+        with self.assertRaises(ConfigError) as caught:
+            self.drift_queue(self.unit_with_instance(0o666)).start()
+        self.assertIn("gate.env", str(caught.exception))
+
+    def test_the_switch_on_needs_the_unit_to_check(self) -> None:
+        import dataclasses
+
+        queue = self.pinned_queue()
+        queue.config = dataclasses.replace(queue.config, unit_file=None)
+        with self.assertRaises(ConfigError) as caught:
+            queue.start()
+        self.assertIn("LANDING_UNIT_FILE", str(caught.exception))

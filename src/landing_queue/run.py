@@ -1288,6 +1288,10 @@ class Queue:
         """
         unit = self.config.unit_file
         if unit is None:
+            if self.signer is not None:
+                # The switch on needs its unit and instance file checked.
+                raise ConfigError("the gate-user switch is on, but LANDING_UNIT_FILE does not "
+                                  "name the installed unit, so it cannot be checked")
             return
         owners = self.trusted_owners
         if self.config.pinned_git_config is None:
@@ -1300,15 +1304,27 @@ class Queue:
         if dropins.is_dir():
             files += sorted(path for path in dropins.iterdir() if path.name.endswith(".conf"))
         commands: list[str] = []
+        instance_files: list[Path] = []
         for path in files:
             # A line ending in a backslash continues on the next
             # (systemd.syntax(7)).
             text = re.sub(r"\\\n[ \t]*", " ", _trusted_unit_text(path, owners))
             for line in text.splitlines():
                 line = line.strip()
+                if line.startswith("EnvironmentFile="):
+                    # A leading "-" only makes a missing file not an error.
+                    named = line[len("EnvironmentFile="):].strip().lstrip("-")
+                    if named:
+                        instance_files.append(Path(named))
                 if line.startswith("ExecStart="):
                     value = line[len("ExecStart="):].strip()
                     commands = [] if not value else commands + [value]
+        if self.signer is not None:
+            # With the switch on, the instance file is root's like the unit
+            # (D2): candidate code must not be able to rewrite what the next
+            # start loads.
+            for instance in instance_files:
+                _trusted_unit_text(instance, owners)
         installed = _run_flags(commands[-1] if commands else "", self.PINNED_FLAGS)
         if installed is None:
             raise ConfigError(f"the installed unit {unit} (with its drop-ins) does not run "
