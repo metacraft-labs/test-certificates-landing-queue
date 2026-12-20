@@ -23,6 +23,13 @@ form), each once, with the values described, and nothing else:
     ``commit.gpgsign = true``, ``gpg.program`` (the pinned ``gpg``, by
     store path) and, optionally, ``gpg.format = openpgp``.
 
+  This module checks either form is well formed. This queue signs with its
+  dedicated SSH key only, so its start refuses a pinned configuration in
+  the OpenPGP form, saying so.
+
+The file never holds a credential: a value shaped like a token, a URL with
+user information, or an authorization header refuses it.
+
 Everything else refuses, naming the key: any other ``filter.*`` driver,
 ``core.fsmonitor``, ``core.hooksPath``, ``include*``, a merge or diff
 driver, a ``url.*`` rewrite, and the rest. The bytes are parsed by git as

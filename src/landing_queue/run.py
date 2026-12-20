@@ -1319,9 +1319,13 @@ class Queue:
         pinned configuration and refuse a key that is not the pinned one;
         hand it to the store (the batch and the step get it per round).
 
+        The pinned configuration may be in the SSH or the OpenPGP form;
+        this queue's signer is SSH only, so the OpenPGP form refuses here.
+
         Raises:
             ConfigError: the pin is given without --signing-key-sha256 or
-                the other way round, or the key is not the pinned one.
+                the other way round, the pin is in the OpenPGP form, or the
+                key is not the pinned one.
         """
         pinned = self.config.pinned_git_config is not None
         if pinned != (self.config.signing_key_sha256 is not None):
