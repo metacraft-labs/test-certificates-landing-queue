@@ -2,7 +2,7 @@
 # its sha256 in the runner's launcher. Every key is required; an unknown key
 # refuses. Paths are absolute and normalized, with no whitespace, '$', '%',
 # '"', '\', '=' or control character.
-schema = "landing-queue.gate-run.v1"
+schema = "test-certificates-landing-queue.gate-run.v1"
 gate_user = "landing-gate"
 gate_group = "landing-gate"
 gate_uid = 990

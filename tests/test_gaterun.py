@@ -161,6 +161,34 @@ class IdTest(unittest.TestCase):
                 gaterun.parse_id(bad)
 
 
+class ConfigFormatTest(unittest.TestCase):
+    """The configuration format is specified outside this code: its key
+    table (each key and its type) is the authority, and the parser mirrors
+    it. This pins the parser to that table, so a key added to, dropped from
+    or retyped in either one fails here until both agree."""
+
+    #: The documented table, key by key, as of this format's version.
+    DOCUMENTED = {
+        "schema": str, "gate_user": str, "gate_group": str, "gate_uid": int,
+        "gate_gid": int, "queue_uid": int, "gate_timeout_seconds": int,
+        "gate_memory_max": str, "nix_daemon": bool, "gate_root": str, "exchange": str,
+        "state_dir": str, "python": str, "exec_program": str, "reset_program": str,
+        "env_program": str, "systemd_run": str, "ssl_cert_file": str, "signing_key": str,
+        "path": list, "inaccessible": list, "read_only": list, "kinds": dict,
+    }
+    #: A kind's own table.
+    DOCUMENTED_KIND = {"argv", "network"}
+
+    def test_the_schema_names_the_implementation_that_parses_it(self) -> None:
+        self.assertEqual(gaterun.SCHEMA, "test-certificates-landing-queue.gate-run.v1")
+
+    def test_the_parser_reads_exactly_the_documented_keys(self) -> None:
+        self.assertEqual(gaterun._KEYS, self.DOCUMENTED)
+
+    def test_a_kind_holds_exactly_the_documented_keys(self) -> None:
+        self.assertEqual(set(gaterun._KIND_KEYS), self.DOCUMENTED_KIND)
+
+
 class ConfigTest(unittest.TestCase):
     root = Path("/var/lib/lq")
 
@@ -260,7 +288,13 @@ class ConfigTest(unittest.TestCase):
 
 
 class CommandsTest(unittest.TestCase):
-    kinds = gaterun.parse_config(config_text(Path("/var/lib/lq")).encode()).kinds
+    kinds: dict
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        # Parsed here, not at import, so a parser change fails these tests
+        # rather than the whole module's import.
+        cls.kinds = gaterun.parse_config(config_text(Path("/var/lib/lq")).encode()).kinds
 
     def parse(self, kinds=None, command_id=ID, **changes):
         table = {"schema": gaterun.COMMANDS_SCHEMA, "id": ID, "kind": "check", "tree": TREE,
@@ -1048,6 +1082,19 @@ class ExampleTest(unittest.TestCase):
         # The launcher is pinned by its digest, right before its path.
         self.assertIn("NOPASSWD: sha256:<the launcher's sha256> "
                       "/var/lib/landing-queue-root/bin/gaterun ^run ", rule)
+
+    def test_the_sudo_rule_passes_none_of_the_caller_s_environment(self) -> None:
+        # env_reset alone still keeps the distribution's env_keep list (a
+        # terminal database path, say) and lets env_check pass TZ, LANG and
+        # LC_* from the caller; !env_keep and !env_check clear both lists
+        # (sudoers(5), "Command environment").
+        defaults = [line for line in (self.deploy / "sudoers.example").read_text().splitlines()
+                    if line.startswith("Defaults!")]
+        self.assertEqual(len(defaults), 1, defaults)
+        command, _, flags = defaults[0][len("Defaults!"):].partition(" ")
+        self.assertEqual(command, "/var/lib/landing-queue-root/bin/gaterun")
+        self.assertEqual([flag.strip() for flag in flags.split(",")],
+                         ["env_reset", "!env_keep", "!env_check", "!setenv"])
 
     def test_the_launcher_runs_only_store_programs_isolated(self) -> None:
         import shlex

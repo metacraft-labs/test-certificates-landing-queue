@@ -82,7 +82,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-SCHEMA = "landing-queue.gate-run.v1"
+#: The configuration's schema: it names the implementation that parses the
+#: file. The format's key table is specified outside this code; the parser
+#: mirrors it (_KEYS, _KIND_KEYS), and a test pins the two together.
+SCHEMA = "test-certificates-landing-queue.gate-run.v1"
 COMMANDS_SCHEMA = "landing-queue.gate-commands.v1"
 VERDICT_SCHEMA = "landing-queue.gate-run.verdict.v1"
 EVENT_SCHEMA = "landing-queue.gate-run.event.v1"
@@ -126,6 +129,8 @@ _STORE_KEYS = ("python", "exec_program", "reset_program", "env_program", "system
 _PATH_KEYS = ("gate_root", "exchange", "state_dir", "python", "exec_program", "reset_program",
               "env_program", "systemd_run", "ssl_cert_file", "signing_key")
 _LIST_KEYS = ("path", "inaccessible", "read_only")
+#: A kind's own table: its keys, exactly.
+_KIND_KEYS = ("argv", "network")
 _KEYS = {"schema": str, "gate_user": str, "gate_group": str, "gate_uid": int, "gate_gid": int,
          "queue_uid": int, "gate_timeout_seconds": int, "gate_memory_max": str,
          "nix_daemon": bool, "kinds": dict,
@@ -301,8 +306,8 @@ def _parse_kind(kind: str, table: object) -> KindSpec:
         raise GateRunError(f"kinds names an unknown kind {kind!r}")
     if kind in BUILT_IN_KINDS:
         raise GateRunError(f"kinds.{kind} is the runner's own: a configuration cannot define it")
-    if not isinstance(table, dict) or set(table) != {"argv", "network"}:
-        raise GateRunError(f"kinds.{kind} must hold exactly argv and network")
+    if not isinstance(table, dict) or set(table) != set(_KIND_KEYS):
+        raise GateRunError(f"kinds.{kind} must hold exactly {' and '.join(_KIND_KEYS)}")
     argv, network = table["argv"], table["network"]
     if not isinstance(argv, list) or not argv or not all(isinstance(w, str) for w in argv):
         raise GateRunError(f"kinds.{kind}.argv must be a list of words")

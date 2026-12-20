@@ -64,7 +64,7 @@ let
   readOnlyCheckout = "/srv/landing-queue/checkout";
 
   configText = ''
-    schema = "landing-queue.gate-run.v1"
+    schema = "test-certificates-landing-queue.gate-run.v1"
     gate_user = "landing-gate"
     gate_group = "landing-gate"
     gate_uid = 990
@@ -123,6 +123,20 @@ let
       --config-sha256 ${configSha} "$@"
   '';
   launcherFile = pkgs.writeText "gaterun" launcherText;
+
+  # The sudo rule's Defaults, as deploy/sudoers.example has them; case 1
+  # checks the two agree.
+  sudoDefaults = "env_reset, !env_keep, !env_check, !setenv";
+  # Root commands that record the environment sudo hands them, one under
+  # the rule's Defaults and one under env_reset alone (the negative
+  # control: it shows the check can see a variable get through).
+  envRecorder = "/var/lib/landing-queue-root/bin/envrecord";
+  envRecorderOld = "/var/lib/landing-queue-root/bin/envrecord-old";
+  envRecorderFile = pkgs.writeText "envrecord" ''
+    #!${pkgs.bash}/bin/bash
+    exec ${pkgs.coreutils}/bin/env -0 > "/var/lib/landing-queue-root/''${0##*/}.out"
+  '';
+  sudoersExample = ../../deploy/sudoers.example;
   launcherSha = builtins.hashString "sha256" launcherText;
 
   # A local https remote for the root install check: a CA the guest trusts
@@ -216,8 +230,11 @@ pkgs.testers.runNixOSTest {
 
     # The deployed rule, as deploy/sudoers.example has it.
     security.sudo.extraConfig = ''
-      Defaults!${launcherPath} env_reset, !setenv
+      Defaults!${launcherPath} ${sudoDefaults}
       landing-queue ALL=(root) NOPASSWD: sha256:${launcherSha} ${launcherPath} ^run [0-9a-f]{40}-[0-9a-f]{32}$
+      Defaults!${envRecorder} ${sudoDefaults}
+      Defaults!${envRecorderOld} env_reset, !setenv
+      landing-queue ALL=(root) NOPASSWD: ${envRecorder} "", ${envRecorderOld} ""
     '';
 
     # A local listener the network cases must not reach.
@@ -251,7 +268,7 @@ pkgs.testers.runNixOSTest {
   };
 
   testScript = ''
-    import json, re
+    import json, re, shlex
 
     ID_TIP = "a" * 40
     TREE = "b" * 40
@@ -281,6 +298,8 @@ pkgs.testers.runNixOSTest {
     # Root's files, as a deployment installs them.
     machine.succeed(
         "install -o root -g root -m 0555 ${launcherFile} ${launcherPath}",
+        "install -o root -g root -m 0555 ${envRecorderFile} ${envRecorder}",
+        "install -o root -g root -m 0555 ${envRecorderFile} ${envRecorderOld}",
         "install -o root -g root -m 0444 ${configFile} ${configPath}",
         "install -o landing-queue -g landing-queue -m 0600 /dev/null ${signingKey}",
         "echo 'secret-key-material' > ${signingKey}",
@@ -337,6 +356,49 @@ pkgs.testers.runNixOSTest {
         expect("sudo refuses a launcher whose digest changed", status != 0 and
                "gaterun:" not in out, True, out)
         machine.succeed("install -o root -g root -m 0555 /root/launcher.saved ${launcherPath}")
+
+        # What sudo hands the runner: nothing of the caller's but TERM, which
+        # env_reset copies (and the launcher's env -i then drops).
+        example = [line for line in open("${sudoersExample}").read().splitlines()
+                   if line.startswith("Defaults!")]
+        expect("the VM's Defaults are deploy/sudoers.example's",
+               [line.split(" ", 1)[1] for line in example], ["${sudoDefaults}"], str(example))
+        hostile = {"TZ": "Pacific/Kiritimati", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+                   "TERMINFO": "/tmp/terminfo", "NIXOS_NO_CHECK": "1",
+                   "SSH_AUTH_SOCK": "/tmp/agent.sock", "GIT_CONFIG_PARAMETERS": "'core.x'='y'",
+                   "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.extraHeader",
+                   "GIT_CONFIG_VALUE_0": "AUTHORIZATION: bearer marker-token",
+                   "LQ_MARKER": "marker-value", "TERM": "xterm-marker"}
+        allowed = {"PATH", "HOME", "MAIL", "SHELL", "LOGNAME", "USER", "TERM"}
+
+        def received(recorder, env):
+            name = recorder.rsplit("/", 1)[1]
+            machine.succeed(f"rm -f /var/lib/landing-queue-root/{name}.out")
+            words = " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items())
+            status, out = as_queue(f"env -i {words} /run/wrappers/bin/sudo -n {recorder}")
+            expect(f"sudo runs {name}", status, 0, out)
+            data = machine.succeed(f"cat /var/lib/landing-queue-root/{name}.out")
+            return dict(item.split("=", 1) for item in data.split("\0") if item)
+
+        # As the queue's caller calls sudo (gatecall: PATH and LC_ALL only).
+        got = received("${envRecorder}", {"PATH": "/run/wrappers/bin:/usr/bin:/bin",
+                                          "LC_ALL": "C"})
+        names = {k for k in got if not k.startswith("SUDO_")}
+        expect("through the caller, sudo hands only env_reset's variables",
+               names <= allowed and "LC_ALL" not in got, True, str(sorted(got)))
+        # Directly, with every variable that must not get through.
+        got = received("${envRecorder}", hostile)
+        names = {k for k in got if not k.startswith("SUDO_")}
+        leaked = sorted(k for k, v in got.items() if k != "TERM" and v in hostile.values())
+        expect("directly, sudo hands only env_reset's variables",
+               (sorted(names - allowed), leaked), ([], []), str(sorted(got)))
+        expect("directly, env_reset's own variables are there (positive control)",
+               {"PATH", "HOME", "USER"} <= names, True, str(sorted(got)))
+        # Negative control: env_reset alone lets some of them through.
+        got = received("${envRecorderOld}", hostile)
+        expect("under env_reset alone a caller's variable gets through (negative control)",
+               bool({"TZ", "LANG", "LC_ALL", "TERMINFO", "NIXOS_NO_CHECK"} & set(got)), True,
+               str(sorted(got)))
 
     with subtest("2. probe: every protected class, opened three ways"):
         outcome, out = call("probe")
