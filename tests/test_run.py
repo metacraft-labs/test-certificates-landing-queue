@@ -1235,3 +1235,37 @@ class StartCheckTest(LoopFixture):
                     self.queue().start()
                 self.assertIn("remote", str(caught.exception))
                 self.assertNotIn("pw", str(caught.exception))
+
+
+class HooksCheckSwitchTest(LoopFixture):
+    """Without a managed-hooks manifest the hooks check is off, and the
+    queue says so at start and in its status; a bad manifest refuses."""
+
+    def test_off_is_announced_at_start_and_in_status(self) -> None:
+        queue = self.queue()
+        queue.start()
+        self.assertTrue(any("hooks-directory check is OFF" in line for line in self.logged),
+                        self.logged)
+        self.assertIn("OFF", queue._status["hooks_check"])
+
+    def test_a_manifest_turns_it_on_and_reaches_the_step(self) -> None:
+        manifest = self.root / "managed-hooks"
+        manifest.write_text("product pre-push " + "a" * 64 + "\n")
+        queue = self.queue(LANDING_MANAGED_HOOKS=str(manifest))
+        queue.start()
+        self.assertEqual(queue._status["hooks_check"], f"on: {manifest}")
+        self.assertFalse(any("check is OFF" in line for line in self.logged))
+        self.assertEqual(queue.store.managed_hooks, queue.manifest)
+        from landing_queue.plugin import load_plugin
+        git(self.gate, "fetch", "--quiet", "origin")
+        plugin = load_plugin(self.gate, git(self.gate, "rev-parse", "origin/main"))
+        runner = queue._runner(plugin)
+        runner._scratch = self.root / "scratch"  # set by a run; the argv names it
+        argv = runner._step_argv("a" * 40, "b" * 40, "u", self.root / "s", self.root / "l")
+        self.assertEqual(argv[argv.index("--managed-hooks") + 1], str(manifest))
+
+    def test_a_malformed_manifest_refuses(self) -> None:
+        manifest = self.root / "managed-hooks"
+        manifest.write_text("product evil-hook " + "a" * 64 + "\n")
+        with self.assertRaises(ConfigError):
+            self.queue(LANDING_MANAGED_HOOKS=str(manifest))

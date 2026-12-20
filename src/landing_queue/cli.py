@@ -60,6 +60,22 @@ class CliError(Exception):
     """A problem the user can fix, reported as one line."""
 
 
+def _manifest(path: Path | None):
+    """The managed-hooks manifest at ``path``, or None when not given.
+
+    Raises:
+        CliError: it cannot be read or is malformed.
+    """
+    from landing_queue import hookset
+
+    if path is None:
+        return None
+    try:
+        return hookset.parse_manifest(path)
+    except hookset.HookSetError as error:
+        raise CliError(str(error)) from error
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the command; return its exit status (0 success, 1 error, 2 usage)."""
     parser = _parser()
@@ -109,6 +125,8 @@ def _parser() -> argparse.ArgumentParser:
     step.add_argument("--protect", type=Path, action="append", default=[],
                       help="a path no sibling pin may name (repeatable)")
     step.add_argument("--allow-file-urls", action="store_true", help=argparse.SUPPRESS)
+    step.add_argument("--managed-hooks", type=Path,
+                      help="the managed-hooks manifest; without it the hooks check is off")
     step.add_argument("--ack", type=Path, help="wait for this file before checking (the hold)")
     step.add_argument("--scratch", type=Path, help="this gate's own scratch directory")
     step.add_argument("--plugin-revision",
@@ -350,6 +368,7 @@ def _step(args: argparse.Namespace) -> None:
         scratch=args.scratch, plugin_revision=args.plugin_revision,
         regenerate_only=args.regenerate_only, repair_index=args.repair_index,
         mode=args.mode,
+        managed_hooks=_manifest(args.managed_hooks),
     )
     status = StatusWriter(args.status)
     try:

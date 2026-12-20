@@ -69,7 +69,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from landing_queue import gitcmd, keystore, localconfig
+from landing_queue import gitcmd, hookset, keystore, localconfig
 from landing_queue.batch import Postponed
 from landing_queue.bounces import BounceRecord, from_postponed
 from landing_queue.checks import CandidateChecks
@@ -176,6 +176,10 @@ class InstanceConfig:
             most every 10 minutes.
         max_staleness: R3's limit (``LANDING_MAX_STALENESS_HOURS``, 24).
         unit_file: The installed unit, for Q7's check (``LANDING_UNIT_FILE``).
+        managed_hooks: The managed-hooks manifest (``LANDING_MANAGED_HOOKS``):
+            with it, each repository's hooks directory must hold exactly
+            its managed set before every ref move; without it that check is
+            off, and the queue says so at start and in its status.
         keys: The queue's registered-key store for the certificate fast path
             (``LANDING_KEYS``; ``registered-keys.toml`` in the state
             directory). It must lie outside the gate checkout and the
@@ -199,6 +203,7 @@ class InstanceConfig:
     max_staleness: timedelta = timedelta(hours=24)
     unit_file: Path | None = None
     keys: Path | None = None
+    managed_hooks: Path | None = None
 
     @property
     def keys_path(self) -> Path:
@@ -279,6 +284,7 @@ class InstanceConfig:
             lease_ttl=number("LANDING_LEASE_TTL", 1800, MIN_LEASE_TTL),
             max_staleness=timedelta(hours=number("LANDING_MAX_STALENESS_HOURS", 24, 1)),
             unit_file=path("LANDING_UNIT_FILE"),
+            managed_hooks=path("LANDING_MANAGED_HOOKS"),
             keys=_outside("LANDING_KEYS", path("LANDING_KEYS"),
                           Path(os.path.expanduser(required("LANDING_CHECKOUT"))),
                           path("LANDING_WORKSPACE_ROOT")),
@@ -474,7 +480,13 @@ class Queue:
             found = gitcmd.try_git(config.store, "symbolic-ref", "--quiet", "--short",
                                    "refs/remotes/origin/HEAD")
             branch = found[len("origin/"):] if found and found.startswith("origin/") else "latest"
-        self.store = RecordStore(config.store, branch=branch)
+        self.manifest = None
+        if config.managed_hooks is not None:
+            try:
+                self.manifest = hookset.parse_manifest(config.managed_hooks)
+            except hookset.HookSetError as error:
+                raise ConfigError(str(error)) from error
+        self.store = RecordStore(config.store, branch=branch, managed_hooks=self.manifest)
         self.state_path = config.state_dir / "state.json"
         self.state = QueueState()
         self.identity = local_identity()
@@ -501,6 +513,11 @@ class Queue:
         """Load the state, count the restart, tell systemd it is ready, and
         take the lease (settling any batch in flight)."""
         self._check_remote()
+        self._status["hooks_check"] = (
+            f"on: {self.config.managed_hooks}" if self.manifest is not None
+            else hookset.off_message())
+        if self.manifest is None:
+            self._log(hookset.off_message())
         self.config.state_dir.mkdir(parents=True, exist_ok=True)
         now = int(self._clock())
         try:
@@ -862,11 +879,13 @@ class Queue:
         self._prune(entries)
         sessions = {item.branch: item.session for item in entries}
         now_dt = datetime.fromtimestamp(now, timezone.utc)
-        tips = fetch_tips(config.checkout, [item.branch for item in entries], config.remote)
+        tips = fetch_tips(config.checkout, [item.branch for item in entries], config.remote,
+                          managed_hooks=self.manifest)
         collected = collect(config.checkout, entries, tips, landing_tip, self.state.previous,
                             self.state.arrivals, now_dt, config.max_staleness)
         if collected.missing:
-            fetch_commits(config.checkout, list(collected.missing.values()), config.remote)
+            fetch_commits(config.checkout, list(collected.missing.values()), config.remote,
+                          managed_hooks=self.manifest)
             collected = collect(config.checkout, entries, tips, landing_tip,
                                 self.state.previous, self.state.arrivals, now_dt,
                                 config.max_staleness)
@@ -1183,6 +1202,7 @@ class Queue:
                 config.checkout, config.remote, config.landing_branch, plugin.gate, self.keeper,
                 config.state_dir / "work", self._log, workspace_root=config.workspace_root,
                 tick=self.tick, poll=self._poll)
+            self.runner.managed_hooks = config.managed_hooks
         self.runner.plugin_revision = self._plugin_revision
         self.runner.derived = plugin.derived
         return self.runner

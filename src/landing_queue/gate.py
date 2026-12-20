@@ -1915,6 +1915,8 @@ class GateRunner:
         self.workspace_root = workspace_root
         self.protected = protected
         self.allow_file_urls = allow_file_urls
+        # The managed-hooks manifest the step checks hooks against; None: off.
+        self.managed_hooks: Path | None = None
         self._tick = tick or (lambda: None)
         self._clock = clock
         self._wait_report = wait_report
@@ -2472,6 +2474,8 @@ class GateRunner:
             argv += ["--protect", str(path)]
         if self.allow_file_urls:
             argv.append("--allow-file-urls")
+        if self.managed_hooks is not None:
+            argv += ["--managed-hooks", str(self.managed_hooks)]
         argv += ["--scratch", str(self._scratch)]
         if self.plugin_revision is not None:
             argv += ["--plugin-revision", self.plugin_revision]
