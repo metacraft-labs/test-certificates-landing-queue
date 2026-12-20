@@ -1908,8 +1908,8 @@ class PinnedGitRunsTest(PinnedGitConfigStartTest):
         seen = []
         real = gate_module.gate_step_env
 
-        def spy(env, global_config):
-            result = real(env, global_config)
+        def spy(env, global_config, **kwargs):
+            result = real(env, global_config, **kwargs)
             seen.append(result)
             return result
 
@@ -1922,6 +1922,10 @@ class PinnedGitRunsTest(PinnedGitConfigStartTest):
         for env in seen:
             self.assertNotEqual(env["GIT_CONFIG_GLOBAL"], str(self.pinned))
             self.assertNotIn("GIT_CONFIG_PARAMETERS", env)
+            # The switch on: the design's full list, a fixed PATH and the
+            # attempt's own home.
+            self.assertEqual(env["PATH"], gate_module.GATE_PATH)
+            self.assertNotEqual(env["HOME"], os.environ.get("HOME"))
 
 
 

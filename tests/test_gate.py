@@ -1439,6 +1439,27 @@ class GateStepEnvTest(unittest.TestCase):
         self.assertEqual((directory / "gate-gitconfig").read_text(), "")
         self.assertEqual((env["PATH"], env["HOME"]), ("/bin", "/home/q"))
 
+    def test_with_the_switch_on_the_step_gets_exactly_the_allow_list(self) -> None:
+        directory = Path(tempfile.mkdtemp(prefix="landing-queue-stepenv-"))
+        self.addCleanup(shutil.rmtree, directory, True)
+        parent = {"PATH": "/home/q/bin:/usr/bin", "HOME": "/home/q", "LANG": "C.UTF-8",
+                  "USER": "queue", "LOGNAME": "queue", "TERM": "xterm", "NIX_PATH": "x",
+                  "TZ": "UTC", "SOME_VARIABLE": "kept-only-with-the-switch-off",
+                  "XDG_CONFIG_HOME": "/home/q/.config"}
+        home = directory / "home"
+        env = gate.gate_step_env(parent, directory / "gate-gitconfig", full_allow_list=True,
+                                 home=home)
+        self.assertEqual(env["PATH"], gate.GATE_PATH)
+        self.assertEqual(env["HOME"], str(home))
+        self.assertTrue(env["XDG_CONFIG_HOME"].startswith(str(home)))
+        self.assertTrue(env["XDG_CACHE_HOME"].startswith(str(home)))
+        self.assertEqual((env["LANG"], env["USER"], env["LOGNAME"]), ("C.UTF-8", "queue", "queue"))
+        self.assertEqual(env["PYTHONNOUSERSITE"], "1")
+        self.assertEqual(env["SSL_CERT_FILE"], gate.GATE_CA_FILE)
+        for absent in ("TERM", "NIX_PATH", "TZ", "SOME_VARIABLE"):
+            self.assertNotIn(absent, env)
+        self.assertTrue(set(env) <= set(gate.GATE_ALLOW_LIST), set(env) - set(gate.GATE_ALLOW_LIST))
+
     def test_no_credential_reaches_the_step(self) -> None:
         directory = Path(tempfile.mkdtemp(prefix="landing-queue-stepenv-"))
         self.addCleanup(shutil.rmtree, directory, True)

@@ -1077,7 +1077,19 @@ def _is_credential_variable(name: str) -> bool:
     return upper in _CREDENTIAL_VARIABLES or any(word in upper for word in _CREDENTIAL_WORDS)
 
 
-def gate_step_env(env: Mapping[str, str], global_config: Path) -> dict[str, str]:
+#: With the switch on, the gate step's environment is exactly these, as the
+#: gate-user design lists them (env -i): a fixed PATH, a home of the
+#: attempt's own, and nothing else of the queue's.
+GATE_PATH = "/run/current-system/sw/bin"
+GATE_CA_FILE = "/etc/ssl/certs/ca-certificates.crt"
+GATE_ALLOW_LIST = ("PATH", "HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+                   "XDG_STATE_HOME", "LANG", "USER", "LOGNAME", "SSL_CERT_FILE",
+                   "NIX_SSL_CERT_FILE", "PYTHONNOUSERSITE", "GIT_CONFIG_NOSYSTEM",
+                   "GIT_CONFIG_GLOBAL", "GIT_OPTIONAL_LOCKS", "GIT_TERMINAL_PROMPT")
+
+
+def gate_step_env(env: Mapping[str, str], global_config: Path, *,
+                  full_allow_list: bool = False, home: Path | None = None) -> dict[str, str]:
     """The environment for the gate step, from the queue's ``env``.
 
     The step runs candidate code, so it never inherits the queue's
@@ -1095,6 +1107,23 @@ def gate_step_env(env: Mapping[str, str], global_config: Path) -> dict[str, str]
     """
     global_config.parent.mkdir(parents=True, exist_ok=True)
     global_config.write_text("")
+    if full_allow_list:
+        # The switch on: exactly the design's list, nothing of the queue's
+        # environment but the user's names and language.
+        if home is None:
+            raise ValueError("the full allow-list needs the attempt's home")
+        home.mkdir(parents=True, exist_ok=True)
+        allowed = {"PATH": GATE_PATH, "HOME": str(home),
+                   "XDG_CONFIG_HOME": str(home / ".config"),
+                   "XDG_CACHE_HOME": str(home / ".cache"),
+                   "XDG_DATA_HOME": str(home / ".local" / "share"),
+                   "XDG_STATE_HOME": str(home / ".local" / "state"),
+                   "LANG": "C.UTF-8", "SSL_CERT_FILE": GATE_CA_FILE,
+                   "NIX_SSL_CERT_FILE": GATE_CA_FILE, "PYTHONNOUSERSITE": "1"}
+        for name in ("USER", "LOGNAME"):
+            if name in env:
+                allowed[name] = env[name]
+        return {**allowed, **_GATE_GIT_ENV, "GIT_CONFIG_GLOBAL": str(global_config)}
     kept = {key: value for key, value in env.items()
             if not key.startswith("GIT_") and not _is_credential_variable(key)}
     return {**kept, **_GATE_GIT_ENV, "GIT_CONFIG_GLOBAL": str(global_config)}
@@ -2218,7 +2247,9 @@ class GateRunner:
             argv += ["--ack", str(ack_path)]
         # Never the queue's pinned global configuration (it holds the queue's
         # credential helper) nor any other git variable but the design's.
-        env = gate_step_env(gitcmd.git_env(self.checkout), self.work_dir / "gate-gitconfig")
+        env = gate_step_env(gitcmd.git_env(self.checkout), self.work_dir / "gate-gitconfig",
+                            full_allow_list=self.signer is not None,
+                            home=self.work_dir / "gate-home")
         # Inherited from a queue that itself runs under a lease, it would
         # make an unleased step look leased.
         env.pop(LEASE_VARIABLE, None)
