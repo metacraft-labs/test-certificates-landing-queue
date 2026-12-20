@@ -66,6 +66,7 @@ import shlex
 import signal
 import site
 import socket
+import subprocess
 import stat
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -198,21 +199,12 @@ def _names_install_check(command: str) -> bool:
     return "verify-install" in command or "installcheck" in command
 
 
-def _runs_install_check(command: str) -> bool:
-    """Whether an ExecStartPre= command runs the install check as it must:
-    as root with exactly the ``+`` prefix (``-`` would let a failed check
-    start the queue), by a Python pinned by its store path, isolated (``-I``:
-    no user site, no working directory, no environment's PYTHON*), on a
-    script named by its absolute path (a root-owned copy of
-    ``installcheck.py``, never imported from the install), with the record's
-    sha256."""
-    prefix = command[:len(command) - len(command.lstrip("-@:+!|"))]
-    if prefix != "+":
-        return False
-    try:
-        words = shlex.split(command[len(prefix):])
-    except ValueError:
-        return False
+def _argv_runs_install_check(words: list[str]) -> bool:
+    """Whether a command's argv runs the install check as it must: by a
+    Python pinned by its store path, isolated (``-I``: no user site, no
+    working directory, no environment's PYTHON*), on a script named by its
+    absolute path (a root-owned copy of ``installcheck.py``, never imported
+    from the install), with the record's sha256."""
     if len(words) < 4 or _PINNED_PYTHON.fullmatch(words[0]) is None or words[1] != "-I":
         return False
     script = words[2]
@@ -226,6 +218,62 @@ def _runs_install_check(command: str) -> bool:
             given = given if equals else (rest[position + 1] if position + 1 < len(rest) else "")
             return re.fullmatch(r"[0-9a-f]{64}", given) is not None
     return False
+
+
+_EXEC_ENTRY = re.compile(r"\{ path=([^;]*) ; argv\[\]=([^;]*) ; flags=([^;]*) ;")
+
+
+def _exec_entries(shown: str) -> list[tuple[set[str], list[str]]]:
+    """systemctl show's ExecStartPreEx value as ``(flags, argv)`` pairs: the
+    commands systemd will run, every unit file and drop-in applied, with
+    their real prefix flags (``privileged`` for ``+``, ``ignore-failure``
+    for ``-``)."""
+    entries = []
+    for _, argv, flags in _EXEC_ENTRY.findall(shown):
+        try:
+            words = shlex.split(argv.strip())
+        except ValueError:
+            words = [argv.strip()]
+        entries.append(({flag for flag in flags.strip().split("|") if flag}, words))
+    return entries
+
+
+def _own_unit() -> tuple[str, bool]:
+    """The systemd unit this process runs in, from its cgroup, and whether a
+    user manager runs it.
+
+    Raises:
+        ConfigError: it runs in no service unit.
+    """
+    try:
+        cgroup = Path("/proc/self/cgroup").read_text()
+    except OSError as error:
+        raise ConfigError(f"cannot tell this queue's unit: {error}") from error
+    parts = cgroup.strip().split("\n")[-1].split(":", 2)[-1].split("/")
+    units = [part for part in parts if part.endswith(".service")]
+    if not units:
+        raise ConfigError("the gate-user switch is on, but this queue runs in no service unit")
+    return units[-1], any(part.startswith("user@") for part in parts)
+
+
+def _systemd_exec_start_pre() -> str:
+    """What systemd will run before this queue: ``systemctl show -p
+    ExecStartPreEx --value`` of its own unit.
+
+    Raises:
+        ConfigError: systemd cannot say.
+    """
+    unit, user = _own_unit()
+    argv = ["systemctl", *(["--user"] if user else []), "show", "-p", "ExecStartPreEx",
+            "--value", unit]
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=30,
+                              stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ConfigError(f"cannot ask systemd about {unit}: {error}") from error
+    if done.returncode != 0:
+        raise ConfigError(f"cannot ask systemd about {unit}: {done.stderr.strip()}")
+    return done.stdout
 
 
 def _run_flags(command: str, flags: tuple[str, ...]) -> dict[str, str] | None:
@@ -613,6 +661,9 @@ class Queue:
         self.switch_on_supported = False
         # Whether this process loads the user site (no python -s or -I).
         self.user_site_enabled = bool(site.ENABLE_USER_SITE)
+        # What systemd will run before the queue (ExecStartPreEx of the
+        # queue's own unit); tests give it.
+        self.systemd_exec_start_pre: Callable[[], str] = _systemd_exec_start_pre
         # The installed program: the checkout this package runs from.
         self.install_dir = Path(__file__).resolve().parents[2]
         self.pinned_settings: dict[str, str] | None = None
@@ -1392,7 +1443,11 @@ class Queue:
                 raise ConfigError(f"{flag} is {running[flag]!r} here but "
                                   f"{installed.get(flag)!r} in the installed unit {unit}: the "
                                   "queue runs only with the flags its unit gives")
-        if self.signer is not None and (len(checks) != 1 or not _runs_install_check(checks[0])):
+        entries = ([entry for entry in _exec_entries(self.systemd_exec_start_pre())
+                    if _names_install_check(" ".join(entry[1]))]
+                   if self.signer is not None else [])
+        if self.signer is not None and (len(entries) != 1 or entries[0][0] != {"privileged"}
+                                        or not _argv_runs_install_check(entries[0][1])):
             # D1: with the switch on, root checks the install against a
             # fresh clone before every start.
             raise ConfigError(f"the gate-user switch is on, but the installed unit {unit} does "

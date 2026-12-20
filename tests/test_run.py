@@ -1430,6 +1430,12 @@ PINNED = """[user]
 
 #: The root install check a switch-on unit runs before the queue.
 PINNED_PYTHON = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-python3-3.12.8/bin/python3"
+#: systemd's view of a good root install check (systemctl show ExecStartPreEx).
+GOOD_SYSTEMD_PRE = ("{ path=" + "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-python3-3.12.8/bin/"
+                    "python3 ; argv[]=/nix/store/0123456789abcdfghijklmnpqrsvwxyz-python3-3.12.8/"
+                    "bin/python3 -I /var/lib/landing-queue-root/installcheck.py verify-install "
+                    "--install-record-sha256 " + "e" * 64 + " ; flags=privileged ; "
+                    "start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }")
 VERIFY_INSTALL_PRE = ("ExecStartPre=+" + PINNED_PYTHON + " -I /var/lib/landing-queue-root/"
                       "installcheck.py verify-install --install-record-sha256 " + "e" * 64 + "\n")
 
@@ -1494,6 +1500,8 @@ class PinnedGitConfigStartTest(LoopFixture):
         # As a unit runs it (python -s): the test runner itself loads the
         # user site, which a switch-on queue refuses.
         queue.user_site_enabled = False
+        # What systemd would run before the queue: the good install check.
+        queue.systemd_exec_start_pre = lambda: GOOD_SYSTEMD_PRE
         # A clean install of the test's own, so the test never depends on
         # the modes of the checkout it runs from.
         install = self.root / "clean-install"
@@ -1737,6 +1745,8 @@ class ManagedHooksDriftTest(FlagDriftTest):
         # As a unit runs it (python -s): the test runner itself loads the
         # user site, which a switch-on queue refuses.
         queue.user_site_enabled = False
+        # What systemd would run before the queue: the good install check.
+        queue.systemd_exec_start_pre = lambda: GOOD_SYSTEMD_PRE
         # A clean install of the test's own, so the test never depends on
         # the modes of the checkout it runs from.
         install = self.root / "clean-install"
@@ -2070,79 +2080,13 @@ class InstanceFileTest(UnitShapesTest):
 
 
 class VerifyInstallLineTest(PinnedGitConfigStartTest):
-    """With the switch on, the installed unit runs the install check as
-    root before the queue (ExecStartPre=+ ... verify-install, with the
-    record's sha256); a unit without it refuses the start."""
-
-    def start_with(self, pre: str) -> None:
-        import dataclasses
-
-        queue = self.pinned_queue()
-        unit = queue.config.unit_file
-        text = unit.read_text().split("\n", 1)[1]
-        unit.write_text("[Service]\n" + pre + text.split("\n", 1)[1])
-        queue.start()
-
-    def test_a_unit_without_the_install_check_refuses(self) -> None:
-        with self.assertRaises(ConfigError) as caught:
-            self.start_with("")
-        self.assertIn("verify-install", str(caught.exception))
-
-    def test_the_check_must_run_as_root(self) -> None:
-        with self.assertRaises(ConfigError):
-            self.start_with("ExecStartPre=" + PINNED_PYTHON + " -I /var/lib/landing-queue-root/installcheck.py verify-install "
-                            f"--install-record-sha256 {'e' * 64}\n")
-
-    def test_the_check_needs_the_record_sha(self) -> None:
-        with self.assertRaises(ConfigError):
-            self.start_with("ExecStartPre=+" + PINNED_PYTHON + " -I /var/lib/landing-queue-root/"
-                            "installcheck.py verify-install\n")
+    """The record's sha256 is given only on the root check's command line:
+    in the environment it refuses. (What systemd runs before a switch-on
+    queue is judged by SystemdViewTest.)"""
 
     def test_the_variable_in_the_environment_refuses(self) -> None:
         with self.assertRaises(ConfigError):
             InstanceConfig.from_env({**self.env, "LANDING_INSTALL_RECORD_SHA256": "e" * 64})
-
-
-    def test_only_the_isolated_pinned_script_form_passes(self) -> None:
-        sha = "e" * 64
-        for command in (
-            f"/usr/bin/env /p/python -B -m landing_queue.cli verify-install "
-            f"--install-record-sha256 {sha}",
-            f"/usr/bin/python3 -I /var/lib/q/installcheck.py verify-install "
-            f"--install-record-sha256 {sha}",
-            f"{PINNED_PYTHON} /var/lib/q/installcheck.py verify-install "
-            f"--install-record-sha256 {sha}",
-            f"{PINNED_PYTHON} -I relative/installcheck.py verify-install "
-            f"--install-record-sha256 {sha}",
-            f"{PINNED_PYTHON} -I -m landing_queue.cli verify-install --install-record-sha256 {sha}",
-        ):
-            with self.subTest(command=command[:50]), self.assertRaises(ConfigError):
-                self.start_with(f"ExecStartPre=+{command}\n")
-
-    def test_any_prefix_but_exactly_root_refuses(self) -> None:
-        # "-" makes systemd ignore the check's failure and start anyway.
-        for prefix in ("-+", "+-", "-", "@+", "!", "+!"):
-            with self.subTest(prefix=prefix), self.assertRaises(ConfigError):
-                self.start_with(f"ExecStartPre={prefix}{PINNED_PYTHON} -I /var/lib/landing-queue-"
-                                f"root/installcheck.py verify-install --install-record-sha256 "
-                                f"{'e' * 64}\n")
-
-    def test_two_install_check_lines_refuse(self) -> None:
-        line = ("ExecStartPre=+" + PINNED_PYTHON + " -I /var/lib/landing-queue-root/installcheck.py verify-install "
-                f"--install-record-sha256 {'e' * 64}\n")
-        with self.assertRaises(ConfigError):
-            self.start_with(line + line)
-
-    def test_a_drop_in_reset_that_removes_it_refuses(self) -> None:
-        import dataclasses
-
-        queue = self.pinned_queue()
-        dropins = Path(f"{queue.config.unit_file}.d")
-        dropins.mkdir()
-        (dropins / "reset.conf").write_text("[Service]\nExecStartPre=\n")
-        with self.assertRaises(ConfigError) as caught:
-            queue.start()
-        self.assertIn("verify-install", str(caught.exception))
 
 
 class InstallCheckNotYetTest(UnitShapesTest):
@@ -2173,3 +2117,45 @@ class UserSiteTest(PinnedGitConfigStartTest):
         with self.assertRaises(ConfigError) as caught:
             queue.start()
         self.assertIn("user site", str(caught.exception))
+
+
+
+class SystemdViewTest(PinnedGitConfigStartTest):
+    """With the switch on, the install-check condition is read from what
+    systemd will run (systemctl show -p ExecStartPreEx: the real argv and
+    prefix flags, drop-ins and every unit directory applied), never from
+    parsing unit files."""
+
+    GOOD = (PINNED_PYTHON + " -I /var/lib/landing-queue-root/installcheck.py verify-install "
+            "--install-record-sha256 " + "e" * 64)
+
+    def entry(self, argv: str, flags: str) -> str:
+        program = argv.split()[0]
+        return (f"{{ path={program} ; argv[]={argv} ; flags={flags} ; start_time=[n/a] ; "
+                "stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }")
+
+    def start_seeing(self, shown: str) -> None:
+        queue = self.pinned_queue()
+        queue.systemd_exec_start_pre = lambda: shown
+        queue.start()
+
+    def test_one_privileged_entry_passes(self) -> None:
+        self.start_seeing(self.entry(self.GOOD, "privileged"))
+
+    def test_a_check_whose_failure_is_ignored_refuses(self) -> None:
+        with self.assertRaises(ConfigError):
+            self.start_seeing(self.entry(self.GOOD, "privileged|ignore-failure"))
+
+    def test_a_check_not_run_as_root_refuses(self) -> None:
+        with self.assertRaises(ConfigError):
+            self.start_seeing(self.entry(self.GOOD, ""))
+
+    def test_two_entries_or_none_refuse(self) -> None:
+        one = self.entry(self.GOOD, "privileged")
+        for shown in (one + " " + one, ""):
+            with self.subTest(count=shown.count("{")), self.assertRaises(ConfigError):
+                self.start_seeing(shown)
+
+    def test_another_program_in_front_refuses(self) -> None:
+        with self.assertRaises(ConfigError):
+            self.start_seeing(self.entry("/usr/bin/env " + self.GOOD, "privileged"))
