@@ -68,6 +68,13 @@ generated from the rest of the tree and are regenerated rather than merged,
 which changes count as documentation-only, and how to notify people. The
 queue reads that file from the landing branch, never from a candidate branch.
 
+The check command runs candidate code, so it gets no git configuration of
+the queue's user: neither the system configuration nor the user's global
+one (which could carry a credential helper, conditional includes, URL
+rewrites or hooks) reaches it, only an empty global configuration of its
+own. A check that needs a git setting takes it from the repository's own
+configuration or sets it in the environment of the command it runs.
+
 The queue alerts its operator when a candidate has waited too long with no
 landing at all. A candidate that arrives just after a landing waits for the
 gate already running, and a batch that fails costs at least two gates before

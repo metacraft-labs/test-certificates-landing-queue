@@ -563,6 +563,10 @@ class Queue:
         # id; tests replace both, since they cannot make root-owned files.
         self.trusted_owners: tuple[int, ...] = (0,)
         self.trusted_group: int = 0
+        # Whether a start with the switch on may go ahead: not until the
+        # queue makes the landing push itself. Tests of the switch's parts
+        # set it, since they exercise those parts before that lands.
+        self.switch_on_supported = False
         self.pinned_settings: dict[str, str] | None = None
         # The queue's signer: built at start only when the pin flags are
         # given (the switch on), never because a file is there.
@@ -616,6 +620,7 @@ class Queue:
         self._check_pinned_git_config()
         self._make_signer()
         self._check_flag_drift()
+        self._refuse_switch_on_without_queue_push()
         self._status["hooks_check"] = (
             f"on: {self.config.managed_hooks}" if self.manifest is not None
             else hookset.off_message())
@@ -1313,6 +1318,20 @@ class Queue:
                 raise ConfigError(f"{flag} is {running[flag]!r} here but "
                                   f"{installed.get(flag)!r} in the installed unit {unit}: the "
                                   "queue runs only with the flags its unit gives")
+
+    def _refuse_switch_on_without_queue_push(self) -> None:
+        """With the switch on, the gate runs with none of the queue's
+        credentials, so the landing push must be the queue's own; until the
+        queue makes it, a start with the switch on refuses, saying why,
+        rather than starting and failing at the first landing.
+
+        Raises:
+            ConfigError: the switch is on.
+        """
+        if self.signer is not None and not self.switch_on_supported:
+            raise ConfigError("the gate-user switch is on (--pinned-git-config is given), but "
+                              "this queue does not yet make the landing push itself, which the "
+                              "switch needs: start it without the pin flags")
 
     def _make_signer(self) -> None:
         """With the pin flags given, build the queue's signer from the

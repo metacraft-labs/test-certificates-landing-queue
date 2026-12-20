@@ -1474,6 +1474,8 @@ class PinnedGitConfigStartTest(LoopFixture):
             pinned_git_config_sha256=digest or self.digest, signing_key_sha256=self.key_sha)
         queue.trusted_owners = (0, os.getuid())
         queue.trusted_group = os.getgid()
+        # The switch's parts are tested before the queue-side push exists.
+        queue.switch_on_supported = True
         return queue
 
     def test_the_pinned_config_passes(self) -> None:
@@ -1702,6 +1704,8 @@ class ManagedHooksDriftTest(FlagDriftTest):
                                            signing_key_sha256=self.key_sha)
         queue.trusted_owners = (0, os.getuid())
         queue.trusted_group = os.getgid()
+        # The switch's parts are tested before the queue-side push exists.
+        queue.switch_on_supported = True
         return queue
 
     def pin_flags(self) -> str:
@@ -1884,3 +1888,19 @@ class PinnedGitRunsTest(PinnedGitConfigStartTest):
         for env in seen:
             self.assertNotEqual(env["GIT_CONFIG_GLOBAL"], str(self.pinned))
             self.assertNotIn("GIT_CONFIG_PARAMETERS", env)
+
+
+
+class SwitchOnRefusedTest(PinnedGitConfigStartTest):
+    """Until the queue makes the landing push itself, a start with the
+    switch on refuses, saying why, rather than failing at the first push."""
+
+    def test_a_start_with_the_switch_on_refuses(self) -> None:
+        queue = self.pinned_queue()
+        queue.switch_on_supported = False
+        with self.assertRaises(ConfigError) as caught:
+            queue.start()
+        self.assertIn("does not yet make the landing push", str(caught.exception))
+
+    def test_a_start_with_the_switch_off_is_unaffected(self) -> None:
+        self.queue().start()
