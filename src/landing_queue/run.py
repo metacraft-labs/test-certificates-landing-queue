@@ -767,6 +767,8 @@ class Queue:
         # The access probe through the root runner (switch on); tests give
         # it. None: the real one, through sudo.
         self.gate_probe: Callable[[], tuple[gatecall.Verdict, str]] | None = None
+        # The canary through the root runner (switch on), likewise.
+        self.gate_canary: Callable[[], tuple[gatecall.Verdict, str]] | None = None
         # The installed program: the checkout this package runs from.
         self.install_dir = Path(__file__).resolve().parents[2]
         self.pinned_settings: dict[str, str] | None = None
@@ -1620,6 +1622,27 @@ class Queue:
         if problems:
             raise ConfigError("the install cannot be trusted: " + "; ".join(problems[:10]))
 
+    def _gate_caller(self) -> gatecall.Caller:
+        """The caller of the root runner, from run's --gate-runner and
+        --gate-exchange, with the queue's 0700 commands directory made.
+
+        Raises:
+            ConfigError: the flags are missing, or the directory cannot be
+                made.
+        """
+        if self.config.gate_runner is None or self.config.gate_exchange is None:
+            raise ConfigError("the gate-user switch is on, but run is not given "
+                              "--gate-runner and --gate-exchange: the access probe and the "
+                              "gate run only through the root runner")
+        commands = self.config.state_dir / "commands"
+        try:
+            self.config.state_dir.mkdir(parents=True, exist_ok=True)
+            commands.mkdir(mode=0o700, exist_ok=True)
+        except OSError as error:
+            raise ConfigError(f"cannot make {commands}: {error}") from error
+        return gatecall.Caller(self.config.gate_runner, self.config.state_dir,
+                               self.config.gate_exchange)
+
     def _probe_gate_access(self) -> None:
         """With the switch on, ask the root runner for the access probe
         before anything else is trusted to it: as the gate user, it tries
@@ -1627,29 +1650,24 @@ class Queue:
         signing key, the queue's home, state, record store, instance file,
         pinned configuration). The start refuses unless its verdict, read
         and bound to this call as any gate verdict is, says every one is
-        closed. It runs before the start's other refusals that concern the
-        runner, so that a host whose permissions are wrong says so first.
+        closed. Then the canary: the start refuses unless a service's
+        ``ExecStartPre=`` and main command both delivered words a
+        command-line parser would change (``$HOME``, ``%n``, a space,
+        quotes) unchanged. Both run before the start's other refusals that
+        concern the runner, so that a host that is wrong says so first.
 
         Raises:
-            ConfigError: the runner is not configured, gave no verdict, or
-                the probe found a path open to the gate user.
+            ConfigError: the runner is not configured, gave no verdict, the
+                probe found a path open to the gate user, or the canary
+                failed.
         """
         if self.signer is None:
             return
-        probe = self.gate_probe
-        if probe is None:
-            if self.config.gate_runner is None or self.config.gate_exchange is None:
-                raise ConfigError("the gate-user switch is on, but run is not given "
-                                  "--gate-runner and --gate-exchange: the access probe and the "
-                                  "gate run only through the root runner")
-            commands = self.config.state_dir / "commands"
-            try:
-                self.config.state_dir.mkdir(parents=True, exist_ok=True)
-                commands.mkdir(mode=0o700, exist_ok=True)
-            except OSError as error:
-                raise ConfigError(f"cannot make {commands}: {error}") from error
-            probe = gatecall.Caller(self.config.gate_runner, self.config.state_dir,
-                                    self.config.gate_exchange).probe
+        probe, canary = self.gate_probe, self.gate_canary
+        if probe is None or canary is None:
+            caller = self._gate_caller()
+            probe = probe or caller.probe
+            canary = canary or caller.canary
         try:
             verdict, said = probe()
         except gatecall.GateCallError as error:
@@ -1661,6 +1679,17 @@ class Queue:
                               f"probe's verdict is {verdict.outcome}"
                               + (f" (it said: {shown})" if shown else ""))
         self._log("the access probe passed: the gate user can reach none of the protected paths")
+        try:
+            verdict, said = canary()
+        except gatecall.GateCallError as error:
+            raise ConfigError(f"the gate-user switch is on, but the root runner's canary gave "
+                              f"no verdict: {error}") from error
+        if verdict.outcome != "passed":
+            shown = "; ".join(line.strip() for line in said.splitlines()[-10:] if line.strip())
+            raise ConfigError(f"the root runner's canary failed: this host's systemd or the "
+                              f"exec program changes a command's words (its verdict is "
+                              f"{verdict.outcome})" + (f" (it said: {shown})" if shown else ""))
+        self._log("the canary passed: both service stages got their words unchanged")
 
     def _refuse_switch_on_without_runner(self) -> None:
         """With the switch on, the queue makes the landing push on the

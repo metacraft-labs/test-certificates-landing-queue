@@ -159,6 +159,8 @@ let
     try:
         if kind == "probe":
             verdict, said = caller.probe()
+        elif kind == "canary":
+            verdict, said = caller.canary()
         else:
             verdict, said = caller.call(kind, tip, tree, {}, cwd)
     except gatecall.GateCallError as error:
@@ -477,11 +479,13 @@ pkgs.testers.runNixOSTest {
                "the gate user can reach what the queue protects" in log, True, log)
         expect("it never reaches the not-yet refusal", "does not yet run the gate" in log,
                False, log)
+        expect("nor the canary", "the canary passed" in log, False, log)
         # Close it again: the start gets past the probe to the not-yet refusal.
         machine.succeed("chmod o-r ${signingKey}")
         status, log = start_queue()
         print(log)
         expect("the probe passes at start", "the access probe passed" in log, True, log)
+        expect("then the canary passes at start", "the canary passed" in log, True, log)
         expect("the start then refuses as not yet supported",
                "does not yet run the gate through the root runner" in log, True, log)
         expect("the queue's start still refuses", status != 0, True, log)
@@ -591,5 +595,13 @@ pkgs.testers.runNixOSTest {
         expect("the runner refuses with ptrace_scope 0, writing no verdict", outcome, None, out)
         expect("it says why", "ptrace_scope" in out, True, out)
         machine.succeed("sysctl -w kernel.yama.ptrace_scope=1")
+
+    with subtest("11. the canary: the host's systemd passes every word through both stages"):
+        outcome, out = call("canary")
+        expect("the canary passes on this systemd", outcome, "passed", out)
+        verdicts = machine.succeed("ls ${exchange}/verdict")
+        line = machine.succeed("cat ${exchange}/verdict/$(ls -t ${exchange}/verdict | head -1)")
+        expect("its verdict is the canary's", " passed canary 0 " in line, True, line + verdicts)
+        expect("no arguments file stays", machine.succeed("ls -A ${exchange}/args").strip(), "")
   '';
 }

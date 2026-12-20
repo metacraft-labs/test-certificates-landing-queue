@@ -242,6 +242,16 @@ class Caller:
         """
         return self.call("probe", NO_COMMIT, NO_COMMIT, {}, "", run)
 
+    def canary(self, run: "subprocess.run | None" = None) -> tuple[Verdict, str]:
+        """The canary: a service that prints fixed words a command-line
+        parser would change, from its ``ExecStartPre=`` and its main
+        command. Passes only when both delivered every word unchanged.
+
+        Raises:
+            GateCallError: no trusted verdict.
+        """
+        return self.call("canary", NO_COMMIT, NO_COMMIT, {}, "", run)
+
 
 __all__ = ["COMMANDS_SCHEMA", "Caller", "GateCallError", "NO_COMMIT", "OUTCOMES",
            "VERDICT_SCHEMA", "Verdict", "new_id", "parse_verdict", "read_verdict",

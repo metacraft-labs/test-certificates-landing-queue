@@ -194,7 +194,10 @@ class CallerTest(FilesTest):
             command = gaterun.parse_commands(commands.read_bytes(), command_id, {
                 "probe": gaterun._parse_kind("probe", {
                     "argv": ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-p/bin/probe"],
-                    "network": []})})
+                    "network": []}),
+                # The runner's own, as its configuration reader makes it.
+                "canary": gaterun.KindSpec(("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-c/bin/printf",
+                                            "%s\\n", *gaterun.CANARY_WORDS), frozenset(), ())})
             if write:
                 self.write_verdict(command_id, gaterun.verdict_line(
                     outcome, command.kind, status, *gaterun.parse_id(command_id)[:1],
@@ -216,6 +219,14 @@ class CallerTest(FilesTest):
         self.assertEqual(set(kwargs["env"]), {"PATH", "LC_ALL"})
         # The commands file is gone once the verdict has been read.
         self.assertEqual(list((self.state / "commands").iterdir()), [])
+
+    def test_the_canary_is_a_runner_command_of_its_own_kind(self) -> None:
+        run, calls = self.runner()
+        verdict, _ = self.caller().canary(run)
+        self.assertEqual((verdict.outcome, verdict.kind), ("passed", "canary"))
+        self.assertEqual(calls[0][0][1:4], ["-n", "/var/lib/lq-root/bin/gaterun", "run"])
+        failed, _ = self.caller().canary(self.runner(outcome="failed", status=1)[0])
+        self.assertEqual(failed.outcome, "failed")
 
     def test_the_decision_is_the_verdict_s_not_the_exit_status(self) -> None:
         run, _ = self.runner(outcome="failed", status=1, said=b"all closed; passed\n")

@@ -41,7 +41,7 @@ STORE = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz"
 STEP = f"{STORE}-landing-queue/bin/gate-step"
 PROBE = f"{STORE}-landing-queue/bin/gate-probe"
 KINDS = {kind: {"argv": [STEP, kind, "--tip", "{tip}", "--tree", "{tree}"], "network": []}
-         for kind in gaterun.COMMAND_KINDS if kind not in ("probe", "pre-push")}
+         for kind in gaterun.COMMAND_KINDS if kind not in ("probe", "pre-push", *gaterun.BUILT_IN_KINDS)}
 KINDS["pre-push"] = {"argv": [STEP, "pre-push", "{remote_name}", "{remote_url}"],
                      "network": ["192.0.2.0/24"]}
 KINDS["probe"] = {"argv": [PROBE], "network": []}
@@ -131,10 +131,10 @@ class Fixture(unittest.TestCase):
         slots = {"tip": TIP, "tree": TREE}
         if kind == "pre-push":
             slots = {"remote_name": "origin", "remote_url": "https://example.invalid/o/r"}
-        if kind == "probe":
+        if kind in ("probe", "canary"):
             slots = {}
         table = {"schema": gaterun.COMMANDS_SCHEMA, "id": command_id, "kind": kind,
-                 "tree": TREE, "slots": slots, "cwd": "" if kind in ("prepare", "probe")
+                 "tree": TREE, "slots": slots, "cwd": "" if kind in ("prepare", "probe", "canary")
                  else "work"}
         table.update(changes)
         path = self.root / "state/commands" / f"{command_id}.json"
@@ -486,6 +486,63 @@ class ExecuteTest(Fixture):
         # The nix daemon's socket is world-reachable by design: only the
         # sandbox keeps the gate from it, so the probe never asks about it.
         self.assertNotIn(gaterun.NIX_DAEMON_SOCKET.encode(), words)
+
+    def canary(self, output: bytes, status: int = 0):
+        seen = {}
+
+        def capturing(argv, timeout):
+            self.ran.append(argv)
+            # Both stages' arguments files, as the exec program reads them.
+            pre = [w for w in argv if w.startswith("ExecStartPre=")][0].split(" ")
+            main = argv[argv.index("--") + 1:]
+            seen["pre"] = Path(pre[-2]).read_bytes(), pre[-1], os.stat(pre[-2]).st_mode & 0o777
+            seen["main"] = Path(main[-2]).read_bytes(), main[-1], os.stat(main[-2]).st_mode & 0o777
+            seen["pre_words"], seen["main_words"] = pre[1:-2], main[:-2]
+            return status, output
+
+        self.host.run_capturing = capturing
+        self.commands(kind="canary")
+        return gaterun.execute(self.config, ID, self.host), seen
+
+    def test_the_canary_passes_on_its_words_twice(self) -> None:
+        outcome, seen = self.canary(gaterun.CANARY_OUTPUT)
+        self.assertEqual(outcome.outcome, "passed")
+        self.assertIn(" passed canary 0 ", self.verdict())
+        printf = str(self.config.env_program.parent / "printf")
+        expected = b"\0".join([ID.encode(), b"/", printf.encode(), b"%s\\n",
+                               *(w.encode() for w in gaterun.CANARY_WORDS)]) + b"\0"
+        # One arguments file per stage, alike, root's 0444, for this id; the
+        # stages start alike, through the exec program.
+        self.assertEqual(seen["pre"], (expected, ID, 0o444))
+        self.assertEqual(seen["main"], (expected, ID, 0o444))
+        self.assertEqual(seen["pre_words"][0], "-i")
+        self.assertEqual(seen["pre_words"][1:], seen["main_words"][2:])
+        self.assertEqual(seen["main_words"][:2], [str(self.config.env_program), "-i"])
+        self.assertEqual(seen["main_words"][-1], str(self.config.exec_program))
+        self.assertFalse(list((self.root / "exchange/args").iterdir()))
+
+    def test_the_canary_fails_on_anything_else(self) -> None:
+        words = "".join(w + "\n" for w in gaterun.CANARY_WORDS).encode()
+        for name, output, status in (
+                ("one stage only", words, 0),
+                ("a word expanded", gaterun.CANARY_OUTPUT.replace(b"$HOME\n", b"/root\n", 1), 0),
+                ("a quote dropped", gaterun.CANARY_OUTPUT.replace(b'"q"', b"q"), 0),
+                ("a space split", gaterun.CANARY_OUTPUT.replace(b"a b\n", b"a\nb\n"), 0),
+                ("one more line", gaterun.CANARY_OUTPUT + b"x\n", 0),
+                ("no output", b"", 0),
+                ("a failing status", gaterun.CANARY_OUTPUT, 1)):
+            with self.subTest(name):
+                command_id = hashlib.sha256(name.encode()).hexdigest()[:40] + "-" + "0" * 32
+                self.host.run_capturing = lambda argv, timeout: (status, output)
+                self.commands(kind="canary", command_id=command_id)
+                self.assertEqual(gaterun.execute(self.config, command_id, self.host).outcome,
+                                 "failed")
+
+    def test_no_configuration_defines_the_canary(self) -> None:
+        kinds = dict(KINDS)
+        kinds["canary"] = {"argv": [STEP], "network": []}
+        with self.assertRaises(GateRunError):
+            gaterun.parse_config(config_text(self.root, kinds=kinds).encode())
 
     def test_the_working_directory_is_a_real_one_inside_the_attempt(self) -> None:
         outside = self.root / "outside"

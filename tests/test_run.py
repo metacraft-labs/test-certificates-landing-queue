@@ -1517,6 +1517,7 @@ class PinnedGitConfigStartTest(LoopFixture):
         queue.systemd_environment_files = lambda: NO_ENVIRONMENT_FILES
         # The access probe, through the root runner: every path closed.
         queue.gate_probe = lambda: (probe_verdict("passed"), "")
+        queue.gate_canary = lambda: (probe_verdict("passed", "canary"), "")
         # A clean install of the test's own, so the test never depends on
         # the modes of the checkout it runs from.
         install = self.root / "clean-install"
@@ -1766,6 +1767,7 @@ class ManagedHooksDriftTest(FlagDriftTest):
         queue.systemd_environment_files = lambda: NO_ENVIRONMENT_FILES
         # The access probe, through the root runner: every path closed.
         queue.gate_probe = lambda: (probe_verdict("passed"), "")
+        queue.gate_canary = lambda: (probe_verdict("passed", "canary"), "")
         # A clean install of the test's own, so the test never depends on
         # the modes of the checkout it runs from.
         install = self.root / "clean-install"
@@ -1969,10 +1971,10 @@ class PinnedGitRunsTest(PinnedGitConfigStartTest):
 
 
 
-def probe_verdict(outcome: str):
+def probe_verdict(outcome: str, kind: str = "probe"):
     from landing_queue import gatecall
 
-    return gatecall.Verdict(outcome, "probe", 0 if outcome == "passed" else 1,
+    return gatecall.Verdict(outcome, kind, 0 if outcome == "passed" else 1,
                             gatecall.NO_COMMIT, gatecall.NO_COMMIT, "c" * 32, "d" * 64)
 
 
@@ -2061,7 +2063,82 @@ class SwitchOnRefusedTest(PinnedGitConfigStartTest):
     def test_the_switch_off_never_probes(self) -> None:
         queue = self.queue()
         queue.gate_probe = lambda: self.fail("probed with the switch off")
+        queue.gate_canary = lambda: self.fail("ran the canary with the switch off")
         queue.start()
+
+    def test_a_failing_canary_refuses_for_that_reason(self) -> None:
+        for outcome in ("failed", "leftover-killed", "refused"):
+            with self.subTest(outcome=outcome):
+                queue = self.pinned_queue()
+                queue.switch_on_supported = False
+                order = []
+                queue.gate_probe = lambda: (order.append("probe"), (probe_verdict("passed"), ""))[1]
+                queue.gate_canary = lambda outcome=outcome: (
+                    order.append("canary"),
+                    (probe_verdict(outcome, "canary"), "gaterun: the canary printed b'x'\n"))[1]
+                with self.assertRaises(ConfigError) as caught:
+                    queue.start()
+                message = str(caught.exception)
+                self.assertEqual(order, ["probe", "canary"])
+                self.assertIn("the root runner's canary failed", message)
+                self.assertIn(f"verdict is {outcome}", message)
+                self.assertIn("the canary printed", message)
+                self.assertNotIn("does not yet run the gate", message)
+
+    def test_no_canary_verdict_refuses(self) -> None:
+        from landing_queue import gatecall
+
+        def no_verdict():
+            raise gatecall.GateCallError("the runner wrote no verdict for x")
+
+        queue = self.pinned_queue()
+        queue.gate_canary = no_verdict
+        with self.assertRaises(ConfigError) as caught:
+            queue.start()
+        self.assertIn("the root runner's canary gave no verdict", str(caught.exception))
+
+    def test_a_failing_probe_runs_no_canary(self) -> None:
+        queue = self.pinned_queue()
+        queue.gate_probe = lambda: (probe_verdict("failed"), "")
+        queue.gate_canary = lambda: self.fail("the canary ran after a failing probe")
+        with self.assertRaises(ConfigError):
+            queue.start()
+
+    def test_a_passing_canary_reaches_the_not_yet_refusal(self) -> None:
+        queue = self.pinned_queue()
+        queue.switch_on_supported = False
+        asked = []
+        queue.gate_canary = lambda: (asked.append(1), (probe_verdict("passed", "canary"), ""))[1]
+        with self.assertRaises(ConfigError) as caught:
+            queue.start()
+        self.assertEqual(asked, [1])
+        self.assertIn("does not yet run the gate through the root runner", str(caught.exception))
+
+    def test_the_real_canary_goes_through_the_runner_s_caller(self) -> None:
+        import dataclasses
+        from landing_queue import gatecall
+
+        queue = self.pinned_queue()
+        queue.gate_probe = None
+        queue.gate_canary = None
+        launcher, exchange = Path("/var/lib/lq-root/bin/gaterun"), self.root / "exchange"
+        queue.config = dataclasses.replace(queue.config, gate_runner=launcher,
+                                           gate_exchange=exchange)
+        seen = []
+
+        def canary(caller):
+            seen.append(caller)
+            return probe_verdict("failed", "canary"), ""
+
+        with mock.patch.object(gatecall.Caller, "probe",
+                               lambda caller: (probe_verdict("passed"), "")), \
+                mock.patch.object(gatecall.Caller, "canary", canary), \
+                mock.patch.object(Queue, "_check_flag_drift", lambda self: None):
+            with self.assertRaises(ConfigError) as caught:
+                queue.start()
+        self.assertTrue(seen, str(caught.exception))
+        self.assertEqual((seen[0].launcher, seen[0].exchange), (launcher, exchange))
+        self.assertIn("canary failed", str(caught.exception))
 
     def test_a_start_with_the_switch_on_refuses(self) -> None:
         queue = self.pinned_queue()

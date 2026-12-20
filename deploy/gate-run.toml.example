@@ -22,6 +22,7 @@ state_dir = "/var/lib/landing-queue/main"
 python = "/nix/store/<hash>-python3-<version>/bin/python3"
 exec_program = "/nix/store/<hash>-landing-queue-root/lib/gateexec.py"
 reset_program = "/nix/store/<hash>-landing-queue-root/lib/gatereset.py"
+# The canary runs printf from this same directory.
 env_program = "/nix/store/<hash>-coreutils-<version>/bin/env"
 systemd_run = "/nix/store/<hash>-systemd-<version>/bin/systemd-run"
 ssl_cert_file = "/etc/ssl/certs/ca-certificates.crt"

@@ -90,7 +90,15 @@ _ID = re.compile(r"(?P<tip>[0-9a-f]{40})-(?P<nonce>[0-9a-f]{32})")
 _TREE = re.compile(r"[0-9a-f]{40}")
 #: Every kind of command a gate runs; the configuration allows a subset.
 COMMAND_KINDS = ("prepare", "pins", "regenerate", "check", "repair", "candidate-check",
-                 "pre-push", "probe")
+                 "pre-push", "probe", "canary")
+#: The kinds the runner defines itself; a configuration may not.
+BUILT_IN_KINDS = ("canary",)
+#: The canary's words: what a parser of command lines would change (a
+#: variable, a specifier, a space, quotes). printf prints each on its line.
+CANARY_WORDS = ("${HOME}", "$HOME", "%n", "a b", '"q"')
+#: What the canary's service must print, byte for byte: the words once
+#: from its ExecStartPre= and once from its main command.
+CANARY_OUTPUT = ("".join(word + "\n" for word in CANARY_WORDS) * 2).encode()
 #: A kind's program: a file in the Nix store, by its absolute path (no
 #: shell, no PATH lookup).
 _STORE_PROGRAM = re.compile(r"/nix/store/[0-9a-z]{32}-[0-9A-Za-z+._-]+(?:/[0-9A-Za-z+._-]+)+")
@@ -291,6 +299,8 @@ def _parse_kind(kind: str, table: object) -> KindSpec:
 
     if kind not in COMMAND_KINDS:
         raise GateRunError(f"kinds names an unknown kind {kind!r}")
+    if kind in BUILT_IN_KINDS:
+        raise GateRunError(f"kinds.{kind} is the runner's own: a configuration cannot define it")
     if not isinstance(table, dict) or set(table) != {"argv", "network"}:
         raise GateRunError(f"kinds.{kind} must hold exactly argv and network")
     argv, network = table["argv"], table["network"]
@@ -419,6 +429,10 @@ def parse_config(data: bytes) -> Config:
     if not table["kinds"]:
         raise GateRunError(f"kinds must define some of {', '.join(COMMAND_KINDS)}")
     kinds = {kind: _parse_kind(kind, spec) for kind, spec in table["kinds"].items()}
+    # The canary runs printf from the pinned coreutils that gives env.
+    kinds["canary"] = KindSpec(
+        (str(Path(table["env_program"]).parent / "printf"), "%s\\n", *CANARY_WORDS),
+        frozenset(), ())
     return Config(
         gate_user=table["gate_user"], gate_group=table["gate_group"],
         gate_uid=table["gate_uid"], gate_gid=table["gate_gid"], queue_uid=table["queue_uid"],
@@ -508,6 +522,9 @@ class Host:
     #: The uid that stands on disk for a configured uid (tests only: one
     #: account plays the queue's and the gate's user). Empty for real.
     uid_map: dict[int, int] = field(default_factory=dict)
+    #: Runs the service and returns its exit status and its output (the
+    #: canary's, which the runner compares); None is the real one.
+    run_capturing: Callable[[list[str], int], tuple[int, bytes]] | None = None
     #: Where systemd-logind records the users that linger.
     linger_dir: Path = Path("/var/lib/systemd/linger")
 
@@ -567,6 +584,26 @@ def _service_runner(argv: list[str], timeout: int) -> int:
             # wait the service out.
             process.kill()
             raise
+
+
+def _service_capture(argv: list[str], timeout: int) -> tuple[int, bytes]:
+    """Run ``systemd-run`` and return its exit status and its output, of
+    which the runner keeps no more than :data:`_MAX_CANARY_OUTPUT` bytes."""
+    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as process:
+        try:
+            assert process.stdout is not None
+            kept = bytearray()
+            while chunk := process.stdout.read1(65536):
+                if len(kept) <= _MAX_CANARY_OUTPUT:
+                    kept += chunk
+            return process.wait(timeout=timeout + 120), bytes(kept[:_MAX_CANARY_OUTPUT + 1])
+        except BaseException:
+            process.kill()
+            raise
+
+
+_MAX_CANARY_OUTPUT = 4096
 
 
 def _copy_output(process: subprocess.Popen) -> None:
@@ -757,8 +794,9 @@ def arguments_file(command: Command, config: Config) -> bytes:
     attempt_dir = config.attempt_dir
     cwd = str(attempt_dir / command.cwd) if command.cwd else str(attempt_dir)
     argv = list(command.argv)
-    if command.kind == "probe":
+    if command.kind in ("probe", "canary"):
         cwd = "/"
+    if command.kind == "probe":
         argv += protected_paths(config)
     data = "".join(word + "\0" for word in (command.id, cwd, *argv)).encode("utf-8")
     if len(data) > _MAX_ARGUMENTS:
@@ -795,7 +833,7 @@ def inaccessible_paths(config: Config) -> list[str]:
 
 
 def service_argv(config: Config, command_id: str, arguments: Path | None,
-                 kind: str | None = None) -> list[str]:
+                 kind: str | None = None, pre: Path | None = None) -> list[str]:
     """``systemd-run``'s command line, for the command of ``kind``
     (``arguments``) or, with ``None``, for the reset. Every token is fixed,
     chosen here from the configuration and the id; one holding a character
@@ -814,6 +852,9 @@ def service_argv(config: Config, command_id: str, arguments: Path | None,
     narrowing (no ``InaccessiblePaths=``, ``ReadOnlyPaths=``,
     ``ProtectSystem=`` or ``ProtectHome=``): it asks whether the plain
     permissions keep the gate user out, which that narrowing would hide.
+
+    ``pre`` (the canary's) is a second arguments file, run as the
+    service's ``ExecStartPre=`` through the same exec program.
     """
     reset = arguments is None
     spec = None if reset else config.kinds[kind]
@@ -871,7 +912,10 @@ def service_argv(config: Config, command_id: str, arguments: Path | None,
     for prop in properties:
         if prop is not None:
             argv += ["-p", prop]
-    argv += ["--", str(config.env_program), "-i", *allow_list(config), str(config.python), "-I", "-S"]
+    if pre is not None:
+        argv += ["-p", "ExecStartPre=" + " ".join(
+            [*_exec_words(config), str(config.exec_program), str(pre), command_id])]
+    argv += ["--", *_exec_words(config)]
     if reset:
         # The queue's checkouts, which the attempt clones from, are another
         # user's: the reset writes them into home/.gitconfig as safe.directory.
@@ -879,7 +923,7 @@ def service_argv(config: Config, command_id: str, arguments: Path | None,
     else:
         argv += [str(config.exec_program), str(arguments), command_id]
     lists = ("InaccessiblePaths=", "ReadOnlyPaths=", "RestrictAddressFamilies=",
-             "IPAddressAllow=")
+             "IPAddressAllow=", "ExecStartPre=")
     for token in argv:
         # A list property is space-separated on purpose; everything else is
         # one plain word (CapabilityBoundingSet= is empty on purpose).
@@ -889,6 +933,12 @@ def service_argv(config: Config, command_id: str, arguments: Path | None,
                 raise GateRunError("a token of the service's command line holds a character "
                                    "systemd treats specially")
     return argv
+
+
+def _exec_words(config: Config) -> list[str]:
+    """The start of every service command: an environment built from
+    nothing, then the pinned python, isolated."""
+    return [str(config.env_program), "-i", *allow_list(config), str(config.python), "-I", "-S"]
 
 
 # --- The planted-entry lookup ----------------------------------------------
@@ -982,16 +1032,27 @@ def _service(config: Config, command: Command | None, command_id: str, host: Hos
     args_dir = config.exchange / "args"
     arguments = None
     digest = "-"
+    canary = command is not None and command.kind == "canary"
+    pre_name = f"{command_id}-pre"
+    pre = None
+    output = None
     if command is not None:
         data = arguments_file(command, config)
         digest = hashlib.sha256(data).hexdigest()
         _remove_root_file(args_dir, command_id, host)
         arguments = write_root_file(args_dir, command_id, data, host)
     try:
+        if canary:
+            _remove_root_file(args_dir, pre_name, host)
+            pre = write_root_file(args_dir, pre_name, data, host)
         argv = service_argv(config, command_id, arguments,
-                            None if command is None else command.kind)
+                            None if command is None else command.kind, pre)
         try:
-            status = (host.run_service or _service_runner)(argv, config.gate_timeout_seconds)
+            if canary:
+                status, output = (host.run_capturing or _service_capture)(
+                    argv, config.gate_timeout_seconds)
+            else:
+                status = (host.run_service or _service_runner)(argv, config.gate_timeout_seconds)
         except BaseException:
             # Interrupted, or systemd-run failed: whatever the service
             # started still ends before the runner goes.
@@ -1003,8 +1064,15 @@ def _service(config: Config, command: Command | None, command_id: str, host: Hos
     finally:
         if command is not None:
             _remove_root_file(args_dir, command_id, host)
+        if canary:
+            _remove_root_file(args_dir, pre_name, host)
     if _end(config, unit_name(command_id, command is None), host):
         return Outcome("leftover-killed", status, digest)
+    if canary and output != CANARY_OUTPUT:
+        # A systemd or an exec program that changed a word, or ran one
+        # stage only: the canary's words did not arrive as they were sent.
+        print(f"gaterun: the canary printed {output!r}, not its words twice", file=sys.stderr)
+        return Outcome("failed", status, digest)
     return Outcome("passed" if status == 0 else "failed", status, digest)
 
 
@@ -1127,7 +1195,7 @@ def _execute(config: Config, command_id: str, tip: str, nonce: str, host: Host) 
             reset = _service(config, None, command_id, host)
             if reset.outcome != "passed" or attempt_entry(config, host) is not None:
                 return result
-        if command.kind != "probe":
+        if command.kind not in ("probe", "canary"):
             check_cwd(config, command.cwd, host)
         result = _service(config, command, command_id, host)
         return result
