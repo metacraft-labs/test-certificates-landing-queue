@@ -113,6 +113,18 @@ class LoopFixture(unittest.TestCase):
         self.addCleanup(queue.stop)
         return queue
 
+    def queue_with(self, **changes) -> Queue:
+        """A queue whose configuration carries ``changes``, as the unit's
+        argv would give them (security flags never come from the
+        environment)."""
+        import dataclasses
+
+        config = dataclasses.replace(InstanceConfig.from_env(self.env), **changes)
+        queue = Queue(config, clock=self.clock, log=self.logged.append, poll=0.05,
+                      gate_identity=TEST_GATE_IDENTITY)
+        self.addCleanup(queue.stop)
+        return queue
+
     def branch(self, name: str, files: dict[str, str] | None = None) -> str:
         git(self.seed, "switch", "--quiet", "-C", name, "main")
         for path, text in (files or {f"{name}.txt": name}).items():
@@ -1316,7 +1328,7 @@ class HooksCheckSwitchTest(LoopFixture):
     def test_a_manifest_turns_it_on_and_reaches_the_step(self) -> None:
         manifest = self.root / "managed-hooks"
         manifest.write_text("product pre-push " + "a" * 64 + "\n")
-        queue = self.queue(LANDING_MANAGED_HOOKS=str(manifest))
+        queue = self.queue_with(managed_hooks=manifest)
         queue.start()
         self.assertEqual(queue._status["hooks_check"], f"on: {manifest}")
         self.assertFalse(any("check is OFF" in line for line in self.logged))
@@ -1352,7 +1364,7 @@ class HooksCheckSwitchTest(LoopFixture):
                  if path.is_file() and os.access(path, os.X_OK)]
         manifest = self.root / "managed-hooks"
         manifest.write_text("".join(lines) + "product pre-push " + "a" * 64 + "\n")
-        queue = self.queue(LANDING_MANAGED_HOOKS=str(manifest))
+        queue = self.queue_with(managed_hooks=manifest)
         queue.start()
         before = self.origin_main()
         logged = len(self.logged)
@@ -1367,7 +1379,7 @@ class HooksCheckSwitchTest(LoopFixture):
         manifest = self.root / "managed-hooks"
         manifest.write_text("product evil-hook " + "a" * 64 + "\n")
         with self.assertRaises(ConfigError):
-            self.queue(LANDING_MANAGED_HOOKS=str(manifest))
+            self.queue_with(managed_hooks=manifest)
 
 
 class HoldPushNamesTheStoreTest(LoopFixture):
@@ -1506,10 +1518,11 @@ class RunFlagsTest(unittest.TestCase):
         self.assertEqual((config.pinned_git_config, config.pinned_git_config_sha256),
                          (Path("/etc/q/gitconfig"), "a" * 64))
 
-    def test_the_environment_is_never_read_for_it(self) -> None:
-        config = InstanceConfig.from_env({**self.env_minimal(),
-                                          "LANDING_PINNED_GIT_CONFIG": "/etc/q/gitconfig"})
-        self.assertIsNone(config.pinned_git_config)
+    def test_the_environment_refuses_it(self) -> None:
+        # Never read from the environment, and never ignored there either.
+        with self.assertRaises(ConfigError):
+            InstanceConfig.from_env({**self.env_minimal(),
+                                     "LANDING_PINNED_GIT_CONFIG": "/etc/q/gitconfig"})
 
     def env_minimal(self) -> dict[str, str]:
         return {"LANDING_CHECKOUT": "/c", "LANDING_STORE": "/s", "LANDING_STATE_DIR": "/d",
@@ -1568,3 +1581,57 @@ class FlagDriftTest(PinnedGitConfigStartTest):
         with self.assertRaises(ConfigError) as caught:
             self.drift_queue(unit).start()
         self.assertIn("writable", str(caught.exception))
+
+
+class SecurityFlagSourceTest(LoopFixture):
+    """Security flags come only from the unit's argv: one found in the
+    instance file or the environment refuses the start, never ignored."""
+
+    def test_each_security_flag_in_the_environment_refuses(self) -> None:
+        for name in ("LANDING_MANAGED_HOOKS", "LANDING_PINNED_GIT_CONFIG",
+                     "LANDING_PINNED_GIT_CONFIG_SHA256"):
+            with self.subTest(variable=name), self.assertRaises(ConfigError) as caught:
+                InstanceConfig.from_env({**self.env, name: "/etc/q/x"})
+            self.assertIn(name, str(caught.exception))
+
+    def test_managed_hooks_comes_from_run_s_argv(self) -> None:
+        from landing_queue import cli
+
+        args = cli._parser().parse_args(["run", "--managed-hooks", "/etc/q/hooks"])
+        self.assertEqual(cli.run_config(args, self.env).managed_hooks, Path("/etc/q/hooks"))
+
+
+class ManagedHooksDriftTest(FlagDriftTest):
+    """--managed-hooks is drift-checked against the installed unit like the
+    pin flags."""
+
+    def hooks_queue(self, unit: Path) -> Queue:
+        import dataclasses
+
+        manifest = self.pinned_dir / "managed-hooks"
+        manifest.write_text("product pre-push " + "a" * 64 + "\n")
+        self.manifest = manifest
+        queue = self.queue_with(managed_hooks=manifest, unit_file=unit)
+        queue.config = dataclasses.replace(queue.config, pinned_git_config=self.pinned,
+                                           pinned_git_config_sha256=self.digest)
+        queue.trusted_owners = (0, os.getuid())
+        queue.group_members = lambda gid: set(self.members)
+        return queue
+
+    def pin_flags(self) -> str:
+        return f"--pinned-git-config {self.pinned} --pinned-git-config-sha256 {self.digest}"
+
+    def test_a_unit_without_managed_hooks_refuses(self) -> None:
+        with self.assertRaises(ConfigError) as caught:
+            self.hooks_queue(self.unit(self.pin_flags())).start()
+        self.assertIn("--managed-hooks", str(caught.exception))
+
+    def test_a_different_manifest_in_the_unit_refuses(self) -> None:
+        unit = self.unit(self.pin_flags() + " --managed-hooks /etc/q/other")
+        with self.assertRaises(ConfigError) as caught:
+            self.hooks_queue(unit).start()
+        self.assertIn("--managed-hooks", str(caught.exception))
+
+    def test_the_same_manifest_passes(self) -> None:
+        unit = self.unit(self.pin_flags() + f" --managed-hooks {self.pinned_dir / 'managed-hooks'}")
+        self.hooks_queue(unit).start()

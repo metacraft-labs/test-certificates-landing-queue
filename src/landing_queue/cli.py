@@ -167,6 +167,8 @@ def _parser() -> argparse.ArgumentParser:
 
     run = commands.add_parser("run", help="run the queue (the unit's command)")
     run.add_argument("--once", action="store_true", help="run one round and stop")
+    run.add_argument("--managed-hooks", type=Path,
+                     help="the managed-hooks manifest; without it the hooks check is off")
     run.add_argument("--pinned-git-config", type=Path,
                      help="the pinned global git configuration (with its sha256)")
     run.add_argument("--pinned-git-config-sha256",
@@ -276,7 +278,8 @@ def run_config(args: argparse.Namespace, environ):
     except ConfigError as error:
         raise CliError(str(error)) from error
     path, digest = _pinned(args)
-    return dataclasses.replace(config, pinned_git_config=path, pinned_git_config_sha256=digest)
+    return dataclasses.replace(config, pinned_git_config=path, pinned_git_config_sha256=digest,
+                               managed_hooks=args.managed_hooks)
 
 
 def _run(args: argparse.Namespace) -> int:

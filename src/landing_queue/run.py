@@ -151,6 +151,11 @@ ROLES = ("primary", "standby")
 _INSTANCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9@:._-]*")
 
 
+#: Environment names of the security flags, which are refused if set.
+_ARGV_ONLY = ("LANDING_MANAGED_HOOKS", "LANDING_PINNED_GIT_CONFIG",
+              "LANDING_PINNED_GIT_CONFIG_SHA256")
+
+
 def _run_flags(unit_text: str, flags: tuple[str, ...]) -> dict[str, str]:
     """The values ``flags`` have on the unit's ``run`` command line
     (``ExecStart=``), as ``--flag value`` or ``--flag=value``."""
@@ -218,7 +223,7 @@ class InstanceConfig:
         pinned_git_config_sha256: its recorded digest. Both come only from
             the unit's argv (``run --pinned-git-config``), never from the
             environment, which a hand-started session could have set.
-        managed_hooks: The managed-hooks manifest (``LANDING_MANAGED_HOOKS``):
+        managed_hooks: The managed-hooks manifest (``run --managed-hooks``):
             with it, each repository's hooks directory must hold exactly
             its managed set before every ref move; without it that check is
             off, and the queue says so at start and in its status.
@@ -264,6 +269,14 @@ class InstanceConfig:
         Raises:
             ConfigError: naming the variable at fault.
         """
+        # Security flags come only from the unit's argv. One set in the
+        # instance file or the environment refuses, so a stale instance
+        # file can never silently disagree with the unit.
+        for name in _ARGV_ONLY:
+            if env.get(name):
+                raise ConfigError(f"{name} is set, but it is given only on the unit's run "
+                                  "command line, never in the instance file or environment")
+
         def required(name: str) -> str:
             value = env.get(name, "").strip()
             if not value:
@@ -328,7 +341,6 @@ class InstanceConfig:
             lease_ttl=number("LANDING_LEASE_TTL", 1800, MIN_LEASE_TTL),
             max_staleness=timedelta(hours=number("LANDING_MAX_STALENESS_HOURS", 24, 1)),
             unit_file=path("LANDING_UNIT_FILE"),
-            managed_hooks=path("LANDING_MANAGED_HOOKS"),
             keys=_outside("LANDING_KEYS", path("LANDING_KEYS"),
                           Path(os.path.expanduser(required("LANDING_CHECKOUT"))),
                           path("LANDING_WORKSPACE_ROOT")),
@@ -1222,7 +1234,7 @@ class Queue:
 
     #: The security flags of ``run`` whose running values must be the
     #: installed unit's.
-    PINNED_FLAGS = ("--pinned-git-config", "--pinned-git-config-sha256")
+    PINNED_FLAGS = ("--pinned-git-config", "--pinned-git-config-sha256", "--managed-hooks")
 
     def _check_flag_drift(self) -> None:
         """Refuse to start when the running pin differs from the installed
@@ -1256,7 +1268,9 @@ class Queue:
         installed = _run_flags(text, self.PINNED_FLAGS)
         running = {"--pinned-git-config": (str(self.config.pinned_git_config)
                                            if self.config.pinned_git_config else None),
-                   "--pinned-git-config-sha256": self.config.pinned_git_config_sha256}
+                   "--pinned-git-config-sha256": self.config.pinned_git_config_sha256,
+                   "--managed-hooks": (str(self.config.managed_hooks)
+                                       if self.config.managed_hooks else None)}
         for flag in self.PINNED_FLAGS:
             if installed.get(flag) != running[flag]:
                 raise ConfigError(f"{flag} is {running[flag]!r} here but "
