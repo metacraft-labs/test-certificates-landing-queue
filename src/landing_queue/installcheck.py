@@ -47,8 +47,21 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from landing_queue.pinnedconfig import _CREDENTIAL_SHAPE
-from landing_queue.trusted import TrustedFileError, read_pinned_file, read_trusted_file
+import hmac
+import sys
+
+# This module is one self-contained file of the standard library alone:
+# root copies it out of the commit to a root-owned place and runs it with
+# python -I, so the check never loads code from the tree it checks. It
+# therefore carries its own copies of the trusted read (landing_queue.trusted)
+# and the credential shapes (landing_queue.pinnedconfig).
+
+#: Values the record never holds (as landing_queue.pinnedconfig).
+_CREDENTIAL_SHAPE = re.compile(
+    r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]|github_pat_|x-access-token"
+    r"|[A-Za-z][A-Za-z0-9+.-]*://[^/\s@]+@|authorization\s*:|\bbearer\s",
+    re.IGNORECASE)
+_MAX_BYTES = 64 * 1024
 
 _KEYS = ("commit", "remote", "ref")
 _REF = re.compile(r"refs/(?:heads|tags)/[A-Za-z0-9._/-]+")
@@ -58,6 +71,80 @@ TIMEOUT = 600
 
 class InstallCheckError(Exception):
     """The install is not the recorded commit, or cannot be checked."""
+
+
+def _chain_problems(path: Path, owners: tuple[int, ...]) -> list[str]:
+    """As landing_queue.trusted.parent_chain_problems: every directory above
+    ``path`` is a real directory of a trusted owner that its group and
+    others cannot write, unless it is sticky and the entry below it is a
+    trusted owner's."""
+    problems = []
+    child = Path(os.path.abspath(path))
+    for directory in child.parents:
+        try:
+            info = os.lstat(directory)
+        except OSError as error:
+            problems.append(f"cannot read {directory}: {error}")
+            continue
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            problems.append(f"{directory} is not a real directory")
+        elif info.st_uid not in owners:
+            problems.append(f"{directory} is owned by uid {info.st_uid}, not a trusted owner")
+        elif info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            sticky_safe = False
+            if info.st_mode & stat.S_ISVTX:
+                try:
+                    sticky_safe = os.lstat(child).st_uid in owners
+                except OSError:
+                    sticky_safe = False
+            if not sticky_safe:
+                problems.append(f"{directory} is writable by its group or others")
+        child = directory
+    return problems
+
+
+def _read_root_file(path: Path, sha256: str | None, *, owners: tuple[int, ...], group: int,
+                    mode: int) -> bytes:
+    """As landing_queue.trusted.read_pinned_file: a clean parent chain, a
+    no-follow non-blocking open, a regular file of a trusted owner, the
+    group and exactly the mode, the same inode afterwards, and (when given)
+    the bytes hashing to ``sha256``.
+
+    Raises:
+        InstallCheckError: any check fails.
+    """
+    problems = _chain_problems(path, owners)
+    if problems:
+        raise InstallCheckError(f"{path}: " + "; ".join(problems))
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as error:
+        raise InstallCheckError(f"cannot open {path} without following a link: {error}") from error
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise InstallCheckError(f"{path} is not a regular file")
+        if before.st_uid not in owners:
+            raise InstallCheckError(f"{path} is owned by uid {before.st_uid}, not a trusted owner")
+        if before.st_gid != group:
+            raise InstallCheckError(f"{path} has group {before.st_gid}, not {group}")
+        if stat.S_IMODE(before.st_mode) != mode:
+            raise InstallCheckError(f"{path} has mode {stat.S_IMODE(before.st_mode):04o}, "
+                                    f"not {mode:04o}")
+        data = os.read(fd, _MAX_BYTES + 1)
+        if len(data) > _MAX_BYTES:
+            raise InstallCheckError(f"{path} is larger than {_MAX_BYTES} bytes")
+        after = os.fstat(fd)
+        named = os.lstat(path)
+    finally:
+        os.close(fd)
+    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns) \
+            or (named.st_ino, named.st_dev) != (before.st_ino, before.st_dev):
+        raise InstallCheckError(f"{path} changed while it was read")
+    if sha256 is not None and not hmac.compare_digest(hashlib.sha256(data).hexdigest(),
+                                                      sha256.lower()):
+        raise InstallCheckError(f"{path} does not hash to its recorded sha256")
+    return data
 
 
 @dataclass(frozen=True)
@@ -185,13 +272,13 @@ def verify_install(install: Path, record_path: Path, record_sha256: str, work_ro
     if not git.is_absolute():
         raise InstallCheckError("git must be named by an absolute path")
     try:
-        record = parse_record(read_pinned_file(record_path, record_sha256, owners=owners,
-                                               group=group, mode=0o644), allow_file_remote)
+        record = parse_record(_read_root_file(record_path, record_sha256, owners=owners,
+                                              group=group, mode=0o644), allow_file_remote)
         credential = None
         if record.credential is not None:
-            credential = read_trusted_file(Path(record.credential), owners=owners,
-                                           group=group, mode=0o600).strip()
-    except TrustedFileError as error:
+            credential = _read_root_file(Path(record.credential), None, owners=owners,
+                                         group=group, mode=0o600).strip()
+    except InstallCheckError as error:
         raise InstallCheckError(f"the install record or its credential: {error}") from error
     scratch = Path(tempfile.mkdtemp(prefix="landing-queue-install-", dir=work_root))
     try:
@@ -239,4 +326,34 @@ def verify_install(install: Path, record_path: Path, record_sha256: str, work_ro
         raise InstallCheckError(f"the install differs from {record.commit[:12]} at: {shown}")
 
 
-__all__ = ["InstallCheckError", "Record", "install_listing", "parse_record", "verify_install"]
+def main(argv: list[str] | None = None) -> int:
+    """``installcheck.py verify-install --install DIR --record FILE
+    --install-record-sha256 HEX --work-root DIR --git PATH``: what root runs
+    from the unit (``python -I`` on a root-owned copy of this file). Exit 0
+    when the install is the recorded commit, 1 with the reason otherwise;
+    never a traceback."""
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="installcheck.py")
+    commands = parser.add_subparsers(dest="command", required=True)
+    verify = commands.add_parser("verify-install")
+    for name in ("--install", "--record", "--work-root", "--git"):
+        verify.add_argument(name, type=Path, required=True)
+    verify.add_argument("--install-record-sha256", required=True)
+    args = parser.parse_args(argv)
+    try:
+        verify_install(args.install, args.record, args.install_record_sha256, args.work_root,
+                       args.git)
+    except (InstallCheckError, OSError, subprocess.SubprocessError) as error:
+        print(f"landing-queue verify-install: {error}", file=sys.stderr)
+        return 1
+    print("landing-queue verify-install: the install is the recorded commit")
+    return 0
+
+
+__all__ = ["InstallCheckError", "Record", "install_listing", "main", "parse_record",
+           "verify_install"]
+
+
+if __name__ == "__main__":
+    sys.exit(main())

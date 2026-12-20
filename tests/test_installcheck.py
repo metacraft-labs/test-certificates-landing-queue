@@ -167,5 +167,41 @@ class VerifyInstallTest(unittest.TestCase):
         self.assertNotIn(token, str(caught.exception))
 
 
+class StandaloneTest(unittest.TestCase):
+    """Root runs the install check as a single, self-contained script it
+    keeps outside the install (python -I), so it never loads code from the
+    tree it checks."""
+
+    SOURCE = Path(__file__).resolve().parents[1] / "src" / "landing_queue" / "installcheck.py"
+
+    def test_it_imports_nothing_of_the_queue(self) -> None:
+        import ast
+
+        tree = ast.parse(self.SOURCE.read_text())
+        names = [alias.name for node in ast.walk(tree) if isinstance(node, ast.Import)
+                 for alias in node.names]
+        names += [node.module or "" for node in ast.walk(tree)
+                  if isinstance(node, ast.ImportFrom)]
+        self.assertEqual([name for name in names if name.startswith("landing_queue")], [])
+
+    def test_a_copy_runs_isolated_and_refuses_an_untrusted_record(self) -> None:
+        import sys
+
+        directory = Path(tempfile.mkdtemp(prefix="landing-queue-standalone-"))
+        self.addCleanup(shutil.rmtree, directory, True)
+        copy = directory / "installcheck.py"
+        shutil.copy2(self.SOURCE, copy)
+        record = directory / "install.record"
+        record.write_text(f"commit={COMMIT}\nremote=https://h.example/r.git\nref=refs/heads/m\n")
+        done = subprocess.run(
+            [sys.executable, "-I", str(copy), "verify-install", "--install", str(directory),
+             "--record", str(record), "--install-record-sha256", "0" * 64,
+             "--work-root", str(directory), "--git", shutil.which("git")],
+            capture_output=True, text=True, cwd="/")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("install record", done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
