@@ -104,6 +104,11 @@ class BatchError(Exception):
     """The batch cannot be built: a queue error, never a candidate's fault."""
 
 
+class QueueSigningError(gitcmd.GitError):
+    """The queue could not sign or verify a merge it made (the switch on):
+    its own failure, never the candidate's, and never an unsigned merge."""
+
+
 class CommitCheckError(BatchError):
     """A commit the queue made fails its check (:func:`check_merge_commit`):
     a defect in the queue. The commit is never pushed, and no one is
@@ -369,6 +374,10 @@ def build_batch(
             # a later round, as a candidate the deadline never reached.
             rest.append(candidate)
             continue
+        except QueueSigningError as error:
+            # The queue cannot sign its own merge: its configuration's
+            # failure, which alerts, not a git failure of the candidate's.
+            outcome = Postponed(candidate.branch, candidate.snapshot, str(error), "queue-config")
         except gitcmd.GitError as error:
             # A timeout or a git failure is no verdict on the candidate.
             outcome = Postponed(candidate.branch, candidate.snapshot, str(error), "git-failure")
@@ -590,7 +599,8 @@ def merge_commit(checkout: Path, tip: str, snapshot: str, tree: str, branch: str
                                        extra_env=gitcmd.queue_commit_env(checkout))
             signer.verify(checkout, merge)
         except SigningError as error:
-            raise gitcmd.GitError(f"the merge commit: {error}") from error
+            raise QueueSigningError(f"the merge commit could not be signed with the queue's "
+                                    f"key: {error}") from error
     else:
         done = gitcmd.run(
             checkout, "commit-tree", "--no-gpg-sign", "-p", tip, "-p", snapshot, "-m", message,

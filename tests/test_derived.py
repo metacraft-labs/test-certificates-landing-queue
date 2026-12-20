@@ -912,6 +912,7 @@ class SignedRegenerationTest(StepRegenerationTest):
         batch = self.build([a, b], signer=self.signer())
         outcome = self.step(batch.tip, base, signer=self.signer(program="/bin/false"))
         self.assertNotEqual(outcome.kind, LANDED, outcome)
-        # Refused at the amend itself, not only by the check before the push.
+        # Refused at the amend itself, as the queue's own (alerting) error.
+        self.assertEqual((outcome.kind, outcome.detail), ("queue-error", "signing"))
         self.assertIn("regeneration amend", str(outcome))
         self.assertEqual(git(self.origin, "rev-parse", "main"), base)

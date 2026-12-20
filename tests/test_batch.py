@@ -1048,7 +1048,7 @@ class SignedMergeTest(BatchFixture):
         # Nothing is merged, and never unsigned: the candidate waits on the
         # queue's own failure.
         self.assertEqual(batch.merged, ())
-        self.assertEqual([p.branch for p in batch.postponed], ["a"])
+        self.assertEqual([(p.branch, p.kind) for p in batch.postponed], [("a", "queue-config")])
         self.assertIn("sign", batch.postponed[0].detail)
 
     def test_a_swapped_key_file_is_refused(self) -> None:

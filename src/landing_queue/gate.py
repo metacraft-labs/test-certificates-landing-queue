@@ -987,7 +987,12 @@ def _regenerate(
                     extra_env=gitcmd.queue_commit_env(checkout))
                 request.signer.verify(checkout, amended)
             except SigningError as error:
-                raise gitcmd.GitError(f"the regeneration amend: {error}") from error
+                # The queue's own failure, which alerts: never no verdict,
+                # and never an unsigned amend.
+                _reset(checkout, tip)
+                return GateOutcome(QUEUE_ERROR, "signing",
+                                   f"the regeneration amend could not be signed with the "
+                                   f"queue's key: {error}")
         else:
             done = gitcmd.run(checkout, "commit-tree", "--no-gpg-sign", tree, *parent_args,
                               "-F", "-", input_bytes=message, timeout=timeout,
