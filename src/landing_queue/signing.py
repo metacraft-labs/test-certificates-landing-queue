@@ -23,6 +23,7 @@ import base64
 import hashlib
 import hmac
 import os
+import stat
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -49,7 +50,10 @@ class Signer:
         key: The private key file (the queue user's, mode 0600).
         program: The pinned ``ssh-keygen``.
         email: The principal the allowed-signers file names (``user.email``).
-        public_sha256: The recorded sha256 of the public key's base64 blob.
+        public_sha256: The recorded ``--signing-key-sha256``: the sha256, in
+            lower-case hex, of the public key's base64 blob as the ``.pub``
+            line writes it (its second field), so
+            ``cut -d' ' -f2 key.pub | tr -d '\n' | sha256sum`` gives it.
         name: The commits' author and committer name (``user.name``); with
             ``email``, the identity of every signed commit, never the
             environment's.
@@ -82,6 +86,23 @@ class Signer:
                                f"{gitcmd.text(done.stderr)}")
         return f"{words[0]} {words[1]}"
 
+    def _check_key_file(self) -> None:
+        """Refuse a private key file others could read or replace: a
+        regular file (no link), mode 0600, in a directory of mode 0700.
+
+        Raises:
+            SigningError: it is not.
+        """
+        try:
+            info = os.lstat(self.key)
+            parent = os.lstat(self.key.parent)
+        except OSError as error:
+            raise SigningError(f"cannot read the signing key {self.key}: {error}") from error
+        if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600:
+            raise SigningError(f"the signing key {self.key} must be a regular file of mode 0600")
+        if not stat.S_ISDIR(parent.st_mode) or stat.S_IMODE(parent.st_mode) != 0o700:
+            raise SigningError(f"the signing key's directory {self.key.parent} must be mode 0700")
+
     def check_key(self) -> str:
         """The pinned public key, after refusing a key file whose public
         half is not the pinned one.
@@ -89,6 +110,7 @@ class Signer:
         Raises:
             SigningError: it is not, or cannot be read.
         """
+        self._check_key_file()
         public = self.public_key()
         actual = hashlib.sha256(public.split()[1].encode()).hexdigest()
         if not hmac.compare_digest(actual, self.public_sha256.lower()):
@@ -135,11 +157,13 @@ class Signer:
             SigningError: it is unsigned, signed by another key, or the
                 signature does not verify.
         """
+        # The key is checked against the pin each time, before any file is
+        # made: a key file swapped since the start would sign, and must not
+        # verify.
+        pinned = self.check_key()
         with tempfile.NamedTemporaryFile("w", prefix="landing-queue-signers-",
                                          delete=False) as signers:
-            # The key is checked against the pin each time: a key file
-            # swapped since the start would sign, and must not verify.
-            signers.write(f"{self.email} {self.check_key()}\n")
+            signers.write(f"{self.email} {pinned}\n")
         try:
             done = gitcmd.run(cwd, "-c", f"gpg.ssh.allowedSignersFile={signers.name}",
                               *self._config(), "verify-commit", commit,
@@ -155,7 +179,7 @@ class Signer:
         # key's fingerprint (git-log(1), %G? and %GF).
         with tempfile.NamedTemporaryFile("w", prefix="landing-queue-signers-",
                                          delete=False) as signers:
-            signers.write(f"{self.email} {self.check_key()}\n")
+            signers.write(f"{self.email} {pinned}\n")
         try:
             shown = gitcmd.run(cwd, "-c", f"gpg.ssh.allowedSignersFile={signers.name}",
                                *self._config(), "log", "-1", "--format=%G?%x00%GF", commit,

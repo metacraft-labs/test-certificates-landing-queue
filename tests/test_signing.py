@@ -9,6 +9,7 @@ exactly the pinned public key.
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
 import subprocess
 import unittest
@@ -158,6 +159,33 @@ class SignedIdentityTest(SignerTest):
         raw = git(self.repo, "cat-file", "commit", commit)
         self.assertIn("author Landing Queue <queue@example.invalid>", raw)
         self.assertIn("committer Landing Queue <queue@example.invalid>", raw)
+
+
+@unittest.skipUnless(SSH_KEYGEN, "ssh-keygen is not on PATH")
+class KeyFileTest(SignerTest):
+    def test_a_key_others_can_read_refuses(self) -> None:
+        self.key.chmod(0o644)
+        with self.assertRaises(SigningError) as caught:
+            self.signer().check_key()
+        self.assertIn("0600", str(caught.exception))
+
+    def test_a_key_directory_others_can_enter_refuses(self) -> None:
+        self.key.parent.chmod(0o755)
+        with self.assertRaises(SigningError) as caught:
+            self.signer().check_key()
+        self.assertIn("0700", str(caught.exception))
+
+    def test_a_refused_key_leaves_no_temporary_file(self) -> None:
+        import glob
+        import tempfile
+
+        pattern = os.path.join(tempfile.gettempdir(), "landing-queue-signers-*")
+        before = set(glob.glob(pattern))
+        tree = git(self.repo, "rev-parse", "HEAD^{tree}")
+        commit = self.signer().commit_tree(self.repo, tree, ["-p", "HEAD", "-m", "x"])
+        with self.assertRaises(SigningError):
+            self.signer(pub_sha="0" * 64).verify(self.repo, commit)
+        self.assertEqual(set(glob.glob(pattern)), before)
 
 
 if __name__ == "__main__":

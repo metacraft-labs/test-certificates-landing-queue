@@ -901,6 +901,8 @@ class SignedRegenerationTest(StepRegenerationTest):
         batch = self.build([a])
         outcome = self.step(batch.tip, base, signer=self.signer())
         self.assertNotEqual(outcome.kind, LANDED, outcome)
+        # Refused for the signature itself, before the push.
+        self.assertIn("does not verify against its pinned signing key", str(outcome))
         self.assertEqual(git(self.origin, "rev-parse", "main"), base)
 
     def test_a_signing_failure_on_the_amend_lands_nothing(self) -> None:
