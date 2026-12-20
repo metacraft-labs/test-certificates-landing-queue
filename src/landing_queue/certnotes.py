@@ -177,7 +177,7 @@ def publish(checkout: Path, tree: str, records: tuple[str, ...]) -> None:
     done = gitcmd.run(checkout, "notes", f"--ref={NOTES_REF}", "add", "--force",
                       "--no-stripspace", "-F", "-",
                       tree, input_bytes=note.encode("utf-8"),
-                      extra_env=gitcmd.commit_identity_env(checkout))
+                      extra_env=gitcmd.queue_commit_env(checkout))
     if done.returncode != 0:
         raise gitcmd.GitError(f"cannot write the notes for {tree[:12]}: "
                               f"{gitcmd.text(done.stderr)}")

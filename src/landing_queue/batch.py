@@ -581,7 +581,7 @@ def merge_commit(checkout: Path, tip: str, snapshot: str, tree: str, branch: str
     done = gitcmd.run(
         checkout, "commit-tree", "--no-gpg-sign", "-p", tip, "-p", snapshot, "-m", message,
         "--end-of-options", tree,
-        timeout=STEP_TIMEOUT, extra_env=gitcmd.commit_identity_env(checkout),
+        timeout=STEP_TIMEOUT, extra_env=gitcmd.queue_commit_env(checkout),
     )
     merge = gitcmd.text(done.stdout)
     if done.returncode != 0 or not _OBJECT_ID.fullmatch(merge):

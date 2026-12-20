@@ -306,7 +306,7 @@ class RecordStore:
         made = gitcmd.run(self.checkout, "mktree", input_bytes=f"100644 blob {blob}\t{filename}\n".encode())
         if made.returncode != 0:
             raise StoreError(f"cannot store {filename}: {gitcmd.text(made.stderr)}")
-        identity = gitcmd.commit_identity_env(self.checkout)
+        identity = gitcmd.queue_commit_env(self.checkout)
         return gitcmd.git(
             self.checkout, "commit-tree", "--no-gpg-sign", gitcmd.text(made.stdout), "-m", message,
             extra_env=identity,
@@ -383,7 +383,7 @@ class RecordStore:
 
     def _commit(self, parent: str | None, path: str, content: bytes | None, message: str) -> str:
         """A commit on ``parent`` with ``path`` set to ``content``, built in a private index."""
-        identity = gitcmd.commit_identity_env(self.checkout)
+        identity = gitcmd.queue_commit_env(self.checkout)
         with tempfile.TemporaryDirectory(prefix="landing-queue-index-") as directory:
             env = {"GIT_INDEX_FILE": str(Path(directory) / "index")}
             if parent is not None:

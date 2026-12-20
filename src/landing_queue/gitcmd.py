@@ -29,6 +29,7 @@ The variable list is git's own: git(1), "ENVIRONMENT VARIABLES"
 from __future__ import annotations
 
 import os
+import re
 import signal
 import subprocess
 from pathlib import Path
@@ -254,6 +255,32 @@ _FALLBACK_IDENTITY = {
     "GIT_COMMITTER_NAME": "landing-queue",
     "GIT_COMMITTER_EMAIL": "landing-queue@invalid",
 }
+
+
+_IDENT = re.compile(r"(?P<name>.*) <(?P<email>[^<>]*)> \d+ [+-]\d{4}")
+
+
+def queue_commit_env(cwd: Path) -> dict[str, str]:
+    """Environment for a commit the queue itself creates in ``cwd`` while
+    it does not sign (the gate-user switch off).
+
+    The identity is resolved first, as the repository and the user's
+    configuration give it (or the queue's fallback), and passed explicitly;
+    then the user's global configuration is not read at all for the commit
+    (``GIT_CONFIG_GLOBAL=/dev/null``; the system one never is), so no
+    setting there (``commit.gpgSign``, ``gpg.program``, a commit encoding)
+    changes what the queue makes. The commit itself is made with
+    ``--no-gpg-sign``.
+    """
+    env = commit_identity_env(cwd)
+    if not env:
+        for kind in ("AUTHOR", "COMMITTER"):
+            found = _IDENT.fullmatch(try_git(cwd, "var", f"GIT_{kind}_IDENT") or "")
+            if found is not None:
+                env[f"GIT_{kind}_NAME"] = found.group("name")
+                env[f"GIT_{kind}_EMAIL"] = found.group("email")
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    return env
 
 
 def commit_identity_env(cwd: Path) -> dict[str, str]:

@@ -269,3 +269,45 @@ class StorePushNamesItselfTest(unittest.TestCase):
         hook.chmod(0o755)
         self.store.update("f", lambda old: b"1", "one")
         self.assertEqual(seen.read_text(), str(self.checkout))
+
+
+class SwitchOffCommitsTest(unittest.TestCase):
+    """With the switch off, the queue's commits are unsigned whatever the
+    user's own configuration says: --no-gpg-sign, and the ambient global
+    configuration is not read for the commit."""
+
+    setUp = RecordStoreTest.setUp
+
+    def test_a_user_gpgsign_does_not_change_the_commit(self) -> None:
+        user = self.scratch.root / "user-gitconfig"
+        # A signing setup that would fail, or prompt, if it were used.
+        user.write_text("[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = false\n"
+                        "[i18n]\n\tcommitEncoding = ISO-8859-1\n"
+                        "[user]\n\tname = Someone\n\temail = someone@example.invalid\n"
+                        "\tsigningkey = DEADBEEF\n")
+        saved = os.environ.get("GIT_CONFIG_GLOBAL")
+        os.environ["GIT_CONFIG_GLOBAL"] = str(user)
+        self.addCleanup(lambda: os.environ.__setitem__("GIT_CONFIG_GLOBAL", saved)
+                        if saved is not None else os.environ.pop("GIT_CONFIG_GLOBAL", None))
+        self.store.update("f", lambda old: b"1", "one")
+        head = git(self.checkout, "rev-parse", "origin/main")
+        raw = git(self.checkout, "cat-file", "commit", head)
+        self.assertNotIn("gpgsig", raw)
+        # Nothing else of the user's configuration shapes the commit either:
+        # a commit encoding there would add an encoding header.
+        self.assertNotIn("\nencoding ", raw)
+
+    def test_the_identity_still_comes_from_the_user_s_configuration(self) -> None:
+        user = self.scratch.root / "user-gitconfig"
+        user.write_text("[user]\n\tname = Someone\n\temail = someone@example.invalid\n")
+        for name in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME",
+                     "GIT_COMMITTER_EMAIL", "GIT_CONFIG_GLOBAL"):
+            saved = os.environ.pop(name, None)
+            if saved is not None:
+                self.addCleanup(os.environ.__setitem__, name, saved)
+        os.environ["GIT_CONFIG_GLOBAL"] = str(user)
+        self.addCleanup(os.environ.pop, "GIT_CONFIG_GLOBAL", None)
+        self.store.update("f", lambda old: b"1", "one")
+        raw = git(self.checkout, "cat-file", "commit", git(self.checkout, "rev-parse", "origin/main"))
+        self.assertIn("author Someone <someone@example.invalid>", raw)
+        self.assertIn("committer Someone <someone@example.invalid>", raw)

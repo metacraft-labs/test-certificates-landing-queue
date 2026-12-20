@@ -976,7 +976,7 @@ def _regenerate(
         for parent in parents:
             args += ["-p", parent]
         done = gitcmd.run(checkout, *args, "-F", "-", input_bytes=message, timeout=timeout,
-                          extra_env=gitcmd.commit_identity_env(checkout))
+                          extra_env=gitcmd.queue_commit_env(checkout))
         amended = gitcmd.text(done.stdout)
         if done.returncode != 0 or not is_commit_id(amended):
             raise gitcmd.GitError(f"git commit-tree failed: {gitcmd.text(done.stderr)}")
