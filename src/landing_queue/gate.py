@@ -171,6 +171,9 @@ REPAIR_FAILED = "repair-failed"
 #: verified tip refused the fast path (its derived paths are stale), and
 #: so left for a batch; a tip the audit's check passed.
 PREPARED = "prepared"
+#: With the switch on, a gated tip the step leaves for the queue to push:
+#: the step never pushes it itself (it has none of the queue's credentials).
+READY = "ready"
 NOT_FAST = "not-fast"
 CHECKED = "checked"
 
@@ -429,6 +432,8 @@ class StepRequest:
             credential helper), though the step itself, which runs candidate
             code, gets none: from the user's own files, or
         push_user_global: the queue's ``GIT_CONFIG_GLOBAL`` when it had one.
+        queue_pushes: The switch on: the step never pushes; it ends with
+            :data:`READY` on the tip it gated, for the queue to push.
         signer: The queue's signer with the switch on: the regeneration
             amend is signed, and the queue's commits are verified against
             the pinned key before the landing push. ``None``: unsigned.
@@ -455,6 +460,7 @@ class StepRequest:
     signer: Signer | None = None
     push_user_config: bool = False
     push_user_global: str | None = None
+    queue_pushes: bool = False
 
 
 #: The values of :attr:`StepRequest.mode`.
@@ -762,6 +768,16 @@ def _run_step(
         return finish(GateOutcome(QUEUE_ERROR, "checkout",
                                   f"{request.tip[:12]} does not descend from {request.base[:12]}",
                                   tree=tree))
+    if request.queue_pushes:
+        # The switch on: the queue's own process pushes, with credentials
+        # this step never has; the step ends with its verdict on the tip.
+        unverified = _unverified_queue_commits(request)
+        if unverified:
+            return finish(GateOutcome(QUEUE_ERROR, "signing", "a commit the queue made does "
+                                      "not verify against its pinned signing key",
+                                      tree=tree, lines=tuple(unverified)))
+        return finish(GateOutcome(READY, "", f"{request.tip[:12]} is ready for the queue's push",
+                                  tree=tree, certificate=covering, reused=reused))
     status.write("phase", name="push")
     # The push needs the queue user's credential helper, which the step's
     # own environment no longer carries (the check must not see it): with
@@ -1081,6 +1097,9 @@ def _is_credential_variable(name: str) -> bool:
 #: gate-user design lists them (env -i): a fixed PATH, a home of the
 #: attempt's own, and nothing else of the queue's.
 GATE_PATH = "/run/current-system/sw/bin"
+#: The certificate store's location, which the runner gives the step after
+#: the allow-list: the queue's configuration, not a credential.
+CERTIFICATE_STORE_VARIABLES = ("TEST_CERTIFICATES_DIR", "TEST_CERTIFICATES_SYSTEM_DIR")
 GATE_CA_FILE = "/etc/ssl/certs/ca-certificates.crt"
 GATE_ALLOW_LIST = ("PATH", "HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
                    "XDG_STATE_HOME", "LANG", "USER", "LOGNAME", "SSL_CERT_FILE",
@@ -2247,9 +2266,16 @@ class GateRunner:
             argv += ["--ack", str(ack_path)]
         # Never the queue's pinned global configuration (it holds the queue's
         # credential helper) nor any other git variable but the design's.
-        env = gate_step_env(gitcmd.git_env(self.checkout), self.work_dir / "gate-gitconfig",
+        queue_env = gitcmd.git_env(self.checkout)
+        env = gate_step_env(queue_env, self.work_dir / "gate-gitconfig",
                             full_allow_list=self.signer is not None,
                             home=self.work_dir / "gate-home")
+        # The certificate store's location is the queue's own configuration,
+        # which the step needs to issue and find certificates; it is set
+        # again here, after the allow-list, like PYTHONPATH below.
+        for name in CERTIFICATE_STORE_VARIABLES:
+            if name in queue_env:
+                env[name] = queue_env[name]
         # Inherited from a queue that itself runs under a lease, it would
         # make an unleased step look leased.
         env.pop(LEASE_VARIABLE, None)
@@ -2463,6 +2489,12 @@ class GateRunner:
         if outcome.kind == LOST_RACE and not pushed:
             return _with(outcome, kind=NO_VERDICT, detail="unconfirmed",
                          message="a lost race reported before any push")
+        if outcome.kind == READY:
+            if self.signer is None or pushed:
+                return _with(outcome, kind=QUEUE_ERROR, detail="step",
+                             message="the step reported a tip ready for the queue's push, "
+                                     "which only a switch-on gate does")
+            return self._queue_push(outcome, url, tip, base)
         # Once the push began, every outcome is checked: anything the check
         # started can write the status file.
         if outcome.kind == LANDED or pushed:
@@ -2486,6 +2518,53 @@ class GateRunner:
                              message=f"a lost race, but {self.branch} on the remote is "
                                      f"{state or 'unreadable'}")
         return outcome
+
+    def _queue_push(self, outcome: GateOutcome, url: str, tip: str, base: str) -> GateOutcome:
+        """Push a gated tip from the queue's own process (the switch on).
+
+        The tip is the one the gate judged (``tip``, amended only as
+        :meth:`_amended` allows), its tree is the one the step reported, and
+        every commit the queue made on the way from ``base`` verifies against
+        the pinned key, all checked here just before the push. The push runs
+        no hook at all (an empty hooks directory of the queue's own): a hook
+        would read candidate content with the queue's credentials, and the
+        gate's verdict on this exact tip is what the push relies on.
+        """
+        try:
+            tree = gitcmd.git(self.checkout, "rev-parse", f"{tip}^{{tree}}")
+            commits = gitcmd.git(self.checkout, "rev-list", "--first-parent",
+                                 f"{base}..{tip}").split()
+            for commit in commits:
+                self.signer.verify(self.checkout, commit)
+        except (gitcmd.GitError, SigningError) as error:
+            return _with(outcome, kind=QUEUE_ERROR, detail="signing",
+                         message=f"{tip[:12]} cannot be pushed: {error}")
+        if outcome.tree is not None and tree != outcome.tree:
+            return _with(outcome, kind=QUEUE_ERROR, detail="step",
+                         message=f"{tip[:12]}'s tree is not the tree the gate judged")
+        no_hooks = self.work_dir / "no-hooks"
+        shutil.rmtree(no_hooks, ignore_errors=True)
+        no_hooks.mkdir(parents=True)
+        target = f"refs/heads/{self.branch}"
+        try:
+            done = gitcmd.run(self.checkout, "-c", f"core.hooksPath={no_hooks}", "push",
+                              "--porcelain", f"--force-with-lease={target}:{base}",
+                              "--end-of-options", url, f"{tip}:{target}",
+                              timeout=REMOTE_TIMEOUT)
+        except gitcmd.GitError as error:
+            done = None
+            failure = str(error)
+        state = remote_state(self.checkout, url, self.branch, tip, base)
+        if state == "landed":
+            return _with(outcome, kind=LANDED, detail="", landed_tip=tip,
+                         message=f"landed {tip[:12]} (the queue's push)")
+        if state == "moved":
+            return _with(outcome, kind=LOST_RACE, detail="",
+                         message=f"{self.branch} moved before the queue's push")
+        if done is not None:
+            failure = gitcmd.text(done.stderr)
+        return _with(outcome, kind=NO_VERDICT, detail="push",
+                     message=f"the queue's push of {tip[:12]} did not land: {failure}")
 
     def _amended(self, tip: str, candidate: str) -> bool:
         """Whether ``candidate`` is ``tip`` with only derived paths changed:
@@ -2635,6 +2714,8 @@ class GateRunner:
             if "GIT_CONFIG_GLOBAL" in os.environ:
                 argv += ["--push-user-global", os.environ["GIT_CONFIG_GLOBAL"]]
         if self.signer is not None:
+            # The switch on: the queue pushes, never the step.
+            argv.append("--queue-pushes")
             argv += ["--signing-key", str(self.signer.key),
                      "--signing-program", str(self.signer.program),
                      "--signing-email", self.signer.email,

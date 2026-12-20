@@ -1472,3 +1472,58 @@ class GateStepEnvTest(unittest.TestCase):
                                  directory / "gate-gitconfig")
         self.assertEqual([name for name in secrets if name in env], [])
         self.assertEqual((env["PATH"], env["LANG"]), ("/bin", "C.UTF-8"))
+
+
+class QueuePushTest(GateFixture):
+    """With the switch on, the step ends with its verdict and the queue's
+    own process pushes the gated tip, running no hook that could read
+    candidate content."""
+
+    runner = RunnerTest.runner
+
+    def signed_batch_tip(self, signer) -> tuple[str, str]:
+        git(self.gate_dir, "fetch", "--quiet", "origin")
+        base = git(self.gate_dir, "rev-parse", "origin/main")
+        git(self.gate_dir, "checkout", "--quiet", "--detach", base)
+        (self.gate_dir / "work.txt").write_text("work\n")
+        git(self.gate_dir, "add", "work.txt")
+        git(self.gate_dir, "commit", "--quiet", "-m", "candidate")
+        side = git(self.gate_dir, "rev-parse", "HEAD")
+        tree = git(self.gate_dir, "rev-parse", "HEAD^{tree}")
+        tip = signer.commit_tree(self.gate_dir, tree, ["-p", base, "-p", side, "-m", "merge"])
+        git(self.gate_dir, "checkout", "--quiet", "--detach", base)
+        return tip, base
+
+    def test_the_queue_pushes_the_gated_tip_with_no_hook(self) -> None:
+        from test_fastpath import throwaway_signer
+
+        signer = throwaway_signer(self.root)
+        marker = self.root / "hook-ran"
+        hooks = Path(git(self.gate_dir, "rev-parse", "--git-path", "hooks"))
+        hooks = hooks if hooks.is_absolute() else self.gate_dir / hooks
+        # Recorded only for the landing push (to main): the hold push, made
+        # with copies of these hooks, is not the one under test.
+        (hooks / "pre-push").write_text(
+            f"#!/bin/sh\nif grep -q ' refs/heads/main ' ; then touch {marker}; fi\nexit 0\n")
+        (hooks / "pre-push").chmod(0o755)
+        runner = self.runner(())
+        runner.signer = signer
+        tip, base = self.signed_batch_tip(signer)
+        outcome = runner.run(tip, base)
+        self.assertEqual(outcome.kind, LANDED, outcome)
+        self.assertEqual(self.origin_main(), tip)
+        self.assertIn("the queue's push", outcome.message)
+        self.assertFalse(marker.exists(), "a hook ran on the queue's push")
+
+    def test_a_tip_whose_tree_is_not_the_judged_one_is_refused(self) -> None:
+        from test_fastpath import throwaway_signer
+
+        signer = throwaway_signer(self.root)
+        runner = self.runner(())
+        runner.signer = signer
+        tip, base = self.signed_batch_tip(signer)
+        judged = gate.GateOutcome(gate.READY, "", "ready", tree="0" * 40)
+        outcome = runner._queue_push(judged, str(self.origin), tip, base)
+        self.assertEqual(outcome.kind, gate.QUEUE_ERROR, outcome)
+        self.assertEqual(self.origin_main(), base)
+

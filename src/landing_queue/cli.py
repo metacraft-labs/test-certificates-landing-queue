@@ -147,6 +147,8 @@ def _parser() -> argparse.ArgumentParser:
                       help="a path no sibling pin may name (repeatable)")
     step.add_argument("--allow-file-urls", action="store_true", help=argparse.SUPPRESS)
     step.add_argument("--store", type=Path, help="the queue's record store, named to the push's hooks")
+    step.add_argument("--queue-pushes", action="store_true",
+                      help="end with the verdict; the queue pushes (the switch on)")
     step.add_argument("--push-user-config", action="store_true",
                       help="give the landing push the user's own global git configuration")
     step.add_argument("--push-user-global",
@@ -463,6 +465,7 @@ def _step(args: argparse.Namespace) -> None:
         mode=args.mode,
         managed_hooks=_manifest(args.managed_hooks), store=args.store, signer=_signer(args),
         push_user_config=args.push_user_config, push_user_global=args.push_user_global,
+        queue_pushes=args.queue_pushes,
     )
     status = StatusWriter(args.status)
     try:
