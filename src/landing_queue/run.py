@@ -567,6 +567,8 @@ class Queue:
         # queue makes the landing push itself. Tests of the switch's parts
         # set it, since they exercise those parts before that lands.
         self.switch_on_supported = False
+        # The installed program: the checkout this package runs from.
+        self.install_dir = Path(__file__).resolve().parents[2]
         self.pinned_settings: dict[str, str] | None = None
         # The queue's signer: built at start only when the pin flags are
         # given (the switch on), never because a file is there.
@@ -619,6 +621,7 @@ class Queue:
         self._check_remote()
         self._check_pinned_git_config()
         self._make_signer()
+        self._check_install()
         self._check_flag_drift()
         self._refuse_switch_on_without_queue_push()
         self._status["hooks_check"] = (
@@ -1321,6 +1324,34 @@ class Queue:
                 raise ConfigError(f"{flag} is {running[flag]!r} here but "
                                   f"{installed.get(flag)!r} in the installed unit {unit}: the "
                                   "queue runs only with the flags its unit gives")
+
+    def _check_install(self) -> None:
+        """D2: with the switch on, refuse an installed program that someone
+        other than a trusted owner (root) could change: the install, and
+        every directory above it up to /, must be a real directory (lstat,
+        never a link), owned by a trusted owner, with no group or other
+        write. Checked at each start. With the switch off the install is
+        the queue user's own checkout, as before.
+
+        Raises:
+            ConfigError: naming the directory at fault.
+        """
+        if self.signer is None:
+            return
+        install = Path(os.path.abspath(self.install_dir))
+        problems = parent_chain_problems(install, self.trusted_owners)
+        try:
+            info = os.lstat(install)
+        except OSError as error:
+            raise ConfigError(f"cannot read the install {install}: {error}") from error
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            problems.append(f"{install} is not a real directory")
+        elif info.st_uid not in self.trusted_owners:
+            problems.append(f"{install} is owned by uid {info.st_uid}, not a trusted owner")
+        elif info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            problems.append(f"{install} is writable by its group or others")
+        if problems:
+            raise ConfigError("the install cannot be trusted: " + "; ".join(problems))
 
     def _refuse_switch_on_without_queue_push(self) -> None:
         """With the switch on, the gate runs with none of the queue's

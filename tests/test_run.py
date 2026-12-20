@@ -1476,6 +1476,11 @@ class PinnedGitConfigStartTest(LoopFixture):
         queue.trusted_group = os.getgid()
         # The switch's parts are tested before the queue-side push exists.
         queue.switch_on_supported = True
+        # A clean install of the test's own, so the test never depends on
+        # the modes of the checkout it runs from.
+        install = self.root / "clean-install"
+        install.mkdir(exist_ok=True)
+        queue.install_dir = install
         return queue
 
     def test_the_pinned_config_passes(self) -> None:
@@ -1706,6 +1711,11 @@ class ManagedHooksDriftTest(FlagDriftTest):
         queue.trusted_group = os.getgid()
         # The switch's parts are tested before the queue-side push exists.
         queue.switch_on_supported = True
+        # A clean install of the test's own, so the test never depends on
+        # the modes of the checkout it runs from.
+        install = self.root / "clean-install"
+        install.mkdir(exist_ok=True)
+        queue.install_dir = install
         return queue
 
     def pin_flags(self) -> str:
@@ -1936,3 +1946,53 @@ class SigningFailureAlertTest(LoopFixture):
         queue._gate(runner, lambda tip, base: failed)("a" * 40, "b" * 40)
         self.assertTrue(any("could not sign" in line for line in self.logged[before:]),
                         self.logged[before:])
+
+
+class InstallOwnershipTest(PinnedGitConfigStartTest):
+    """D2: with the switch on, the installed program, and every directory
+    above it up to /, is a real directory owned by a trusted owner (root),
+    with no group or other write; checked at each start."""
+
+    def install(self) -> Path:
+        install = self.root / "install" / "landing-queue"
+        (install / "src").mkdir(parents=True)
+        return install
+
+    def test_a_clean_install_passes(self) -> None:
+        queue = self.pinned_queue()
+        queue.install_dir = self.install()
+        queue.start()
+
+    def test_a_group_writable_install_refuses(self) -> None:
+        install = self.install()
+        install.chmod(0o775)
+        queue = self.pinned_queue()
+        queue.install_dir = install
+        with self.assertRaises(ConfigError) as caught:
+            queue.start()
+        self.assertIn("install", str(caught.exception))
+
+    def test_a_writable_parent_refuses(self) -> None:
+        install = self.install()
+        install.parent.chmod(0o777)
+        queue = self.pinned_queue()
+        queue.install_dir = install
+        with self.assertRaises(ConfigError):
+            queue.start()
+
+    def test_a_linked_install_refuses(self) -> None:
+        install = self.install()
+        link = self.root / "install-link"
+        link.symlink_to(install)
+        queue = self.pinned_queue()
+        queue.install_dir = link
+        with self.assertRaises(ConfigError) as caught:
+            queue.start()
+        self.assertIn("not a real directory", str(caught.exception))
+
+    def test_with_the_switch_off_the_install_is_not_checked(self) -> None:
+        install = self.install()
+        install.chmod(0o777)
+        queue = self.queue()
+        queue.install_dir = install
+        queue.start()
