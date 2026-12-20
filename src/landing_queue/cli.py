@@ -194,6 +194,8 @@ def _parser() -> argparse.ArgumentParser:
                      help="the managed-hooks manifest; without it the hooks check is off")
     run.add_argument("--pinned-git-config", type=Path,
                      help="the pinned global git configuration (with its sha256)")
+    run.add_argument("--signing-key-sha256",
+                     help="the sha256 of the queue's pinned signing public key")
     run.add_argument("--pinned-git-config-sha256",
                      help="the pinned configuration's recorded sha256")
     run.set_defaults(run=_run)
@@ -302,7 +304,8 @@ def run_config(args: argparse.Namespace, environ):
         raise CliError(str(error)) from error
     path, digest = _pinned(args)
     return dataclasses.replace(config, pinned_git_config=path, pinned_git_config_sha256=digest,
-                               managed_hooks=args.managed_hooks)
+                               managed_hooks=args.managed_hooks,
+                               signing_key_sha256=args.signing_key_sha256)
 
 
 def _run(args: argparse.Namespace) -> int:

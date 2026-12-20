@@ -76,6 +76,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from landing_queue import gitcmd, hookset, keystore, localconfig, pinnedconfig
+from landing_queue.signing import Signer, SigningError
 from landing_queue.trusted import TrustedFileError, parent_chain_problems, read_pinned_file
 from landing_queue.batch import gate_writable_problem
 from landing_queue.batch import Postponed
@@ -153,7 +154,7 @@ _INSTANCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9@:._-]*")
 
 #: Environment names of the security flags, which are refused if set.
 _ARGV_ONLY = ("LANDING_MANAGED_HOOKS", "LANDING_PINNED_GIT_CONFIG",
-              "LANDING_PINNED_GIT_CONFIG_SHA256")
+              "LANDING_PINNED_GIT_CONFIG_SHA256", "LANDING_SIGNING_KEY_SHA256")
 
 
 def _run_flags(unit_text: str, flags: tuple[str, ...]) -> dict[str, str]:
@@ -253,6 +254,7 @@ class InstanceConfig:
     managed_hooks: Path | None = None
     pinned_git_config: Path | None = None
     pinned_git_config_sha256: str | None = None
+    signing_key_sha256: str | None = None
 
     @property
     def keys_path(self) -> Path:
@@ -536,6 +538,9 @@ class Queue:
         self.trusted_owners: tuple[int, ...] = (0,)
         self.group_members: Callable[[int], set[str]] = _group_members
         self.pinned_settings: dict[str, str] | None = None
+        # The queue's signer: built at start only when the pin flags are
+        # given (the switch on), never because a file is there.
+        self.signer: Signer | None = None
         self._clock = clock
         self._log = log
         self._poll = poll
@@ -583,6 +588,7 @@ class Queue:
         take the lease (settling any batch in flight)."""
         self._check_remote()
         self._check_pinned_git_config()
+        self._make_signer()
         self._check_flag_drift()
         self._status["hooks_check"] = (
             f"on: {self.config.managed_hooks}" if self.manifest is not None
@@ -1011,7 +1017,8 @@ class Queue:
                     config.landing_branch, plugin.batch_max, config.state_dir / "cache",
                     self.state.strikes, remote=config.remote,
                     submodule_hosts=plugin.submodule_hosts, diagnostics=plugin.diagnostics,
-                    gate_identity=self.gate_identity, merge_budget=MERGE_BUDGET, tick=self.tick, derived=plugin.derived,
+                    gate_identity=self.gate_identity, signer=self.signer,
+                    merge_budget=MERGE_BUDGET, tick=self.tick, derived=plugin.derived,
                     regenerate_base=self._counted(runner, runner.regenerate),
                     repairs=plugin.repairs, repair=self._counted(runner, runner.repair),
                     repairs_tried=self.state.repairs_tried, checks=checks,
@@ -1234,7 +1241,8 @@ class Queue:
 
     #: The security flags of ``run`` whose running values must be the
     #: installed unit's.
-    PINNED_FLAGS = ("--pinned-git-config", "--pinned-git-config-sha256", "--managed-hooks")
+    PINNED_FLAGS = ("--pinned-git-config", "--pinned-git-config-sha256", "--managed-hooks",
+                    "--signing-key-sha256")
 
     def _check_flag_drift(self) -> None:
         """Refuse to start when the running pin differs from the installed
@@ -1270,12 +1278,38 @@ class Queue:
                                            if self.config.pinned_git_config else None),
                    "--pinned-git-config-sha256": self.config.pinned_git_config_sha256,
                    "--managed-hooks": (str(self.config.managed_hooks)
-                                       if self.config.managed_hooks else None)}
+                                       if self.config.managed_hooks else None),
+                   "--signing-key-sha256": self.config.signing_key_sha256}
         for flag in self.PINNED_FLAGS:
             if installed.get(flag) != running[flag]:
                 raise ConfigError(f"{flag} is {running[flag]!r} here but "
                                   f"{installed.get(flag)!r} in the installed unit {unit}: the "
                                   "queue runs only with the flags its unit gives")
+
+    def _make_signer(self) -> None:
+        """With the pin flags given, build the queue's signer from the
+        pinned configuration and refuse a key that is not the pinned one;
+        hand it to the store (the batch and the step get it per round).
+
+        Raises:
+            ConfigError: the pin is given without --signing-key-sha256 or
+                the other way round, or the key is not the pinned one.
+        """
+        pinned = self.config.pinned_git_config is not None
+        if pinned != (self.config.signing_key_sha256 is not None):
+            raise ConfigError("give --signing-key-sha256 exactly when the pinned git "
+                              "configuration is given")
+        if not pinned:
+            return
+        settings = self.pinned_settings or {}
+        signer = Signer(Path(settings["user.signingkey"]), Path(settings["gpg.ssh.program"]),
+                        settings["user.email"], self.config.signing_key_sha256 or "")
+        try:
+            signer.check_key()
+        except SigningError as error:
+            raise ConfigError(f"the queue's signing key: {error}") from error
+        self.signer = signer
+        self.store.signer = signer
 
     def _remote_urls(self) -> list[str]:
         """The https remote urls of the gate checkout and the store, read as
@@ -1387,6 +1421,7 @@ class Queue:
                 tick=self.tick, poll=self._poll)
             self.runner.managed_hooks = config.managed_hooks
             self.runner.store = config.store
+            self.runner.signer = self.signer
         self.runner.plugin_revision = self._plugin_revision
         self.runner.derived = plugin.derived
         return self.runner

@@ -65,6 +65,7 @@ from typing import TYPE_CHECKING
 from landing_queue import gitcmd
 from landing_queue.attribution import diagnostic_paths, find_culprit, read_log
 from landing_queue.batch import Batch, LeftOut, Merged, Postponed, build_batch, judge_against
+from landing_queue.signing import Signer
 from landing_queue.checks import CandidateChecks, CheckError
 from landing_queue.collect import Candidate
 from landing_queue.derived import DerivedSettings
@@ -287,6 +288,7 @@ def land(
     submodule_hosts: Iterable[str] = (),
     allow_file_urls: bool = False,
     gate_identity: tuple[int, tuple[int, ...]] | None = None,
+    signer: "Signer | None" = None,
     deadline: float | None = None,
     diagnostics: Sequence[str] = (),
     merge_budget: float | None = None,
@@ -362,7 +364,7 @@ def land(
     try:
         _land(result, checkout, gate, list(candidates), sessions, landing_branch, batch_max,
               cache_dir, strikes, remote, submodule_hosts, allow_file_urls, gate_identity,
-              deadline,
+              signer, deadline,
               diagnostics, merge_budget, tick or (lambda: None), derived, regenerate_base,
               tuple(repairs), repair, {} if repairs_tried is None else repairs_tried, checks,
               red_base)
@@ -385,6 +387,7 @@ def _land(
     submodule_hosts: Iterable[str],
     allow_file_urls: bool,
     gate_identity: tuple[int, tuple[int, ...]] | None,
+    signer: "Signer | None",
     deadline: float | None,
     diagnostics: Sequence[str],
     merge_budget: float | None,
@@ -506,7 +509,7 @@ def _land(
         batch = build_batch(
             checkout, base, candidates, sessions, landing_branch, limit, cache_dir,
             remote=remote, submodule_hosts=submodule_hosts, allow_file_urls=allow_file_urls,
-            gate_identity=gate_identity, deadline=(time.monotonic() + merge_budget) if merge_budget is not None else deadline,
+            gate_identity=gate_identity, signer=signer, deadline=(time.monotonic() + merge_budget) if merge_budget is not None else deadline,
             derived=derived, checks=checks,
         )
         result.take(batch)

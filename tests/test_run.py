@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import socket
+import subprocess
 import sys
 import textwrap
 import time
@@ -1442,9 +1444,21 @@ class PinnedGitConfigStartTest(LoopFixture):
         self.pinned_dir = self.root / "pinned"
         self.pinned_dir.mkdir(mode=0o755)
         self.pinned = self.pinned_dir / "gitconfig"
-        self.pinned.write_text(PINNED)
+        # A throwaway signing key and the real ssh-keygen, by its store path.
+        keys = self.root / "keys"
+        keys.mkdir(mode=0o700)
+        self.key = keys / "queue"
+        keygen = os.path.realpath(shutil.which("ssh-keygen"))
+        subprocess.run([keygen, "-q", "-t", "ed25519", "-N", "", "-f", str(self.key)], check=True)
+        self.key_sha = hashlib.sha256(
+            Path(f"{self.key}.pub").read_bytes().split()[1]).hexdigest()
+        self.pinned_text = (PINNED.replace("/var/lib/landing-queue/.ssh/signing/id_ed25519",
+                                           str(self.key))
+                            .replace("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh-9.9"
+                                     "/bin/ssh-keygen", keygen))
+        self.pinned.write_text(self.pinned_text)
         self.pinned.chmod(0o640)
-        self.digest = hashlib.sha256(PINNED.encode()).hexdigest()
+        self.digest = hashlib.sha256(self.pinned_text.encode()).hexdigest()
         self.members = {self.me}
 
     def pinned_queue(self, path=None, digest=None) -> Queue:
@@ -1453,7 +1467,7 @@ class PinnedGitConfigStartTest(LoopFixture):
         queue = self.queue()
         queue.config = dataclasses.replace(
             queue.config, pinned_git_config=path or self.pinned,
-            pinned_git_config_sha256=digest or self.digest)
+            pinned_git_config_sha256=digest or self.digest, signing_key_sha256=self.key_sha)
         queue.trusted_owners = (0, os.getuid())
         queue.group_members = lambda gid: set(self.members)
         return queue
@@ -1462,6 +1476,63 @@ class PinnedGitConfigStartTest(LoopFixture):
         queue = self.pinned_queue()
         queue.start()
         self.assertEqual(queue.pinned_settings["gpg.format"], "ssh")
+
+    def test_the_signer_is_built_only_with_the_pin(self) -> None:
+        off = self.queue()
+        off.start()
+        self.assertIsNone(off.signer)
+        self.assertIsNone(off.store.signer)
+        on = self.pinned_queue()
+        on.start()
+        self.assertEqual(on.signer.key, self.key)
+        self.assertIs(on.store.signer, on.signer)
+
+    def test_the_signer_reaches_the_step_and_the_batch(self) -> None:
+        # land is wrapped by a spy (the one mock here) to see the signer it
+        # is given; the signing itself is tested with real git elsewhere.
+        from unittest import mock
+
+        from landing_queue import run as run_module
+        from landing_queue.plugin import load_plugin
+
+        queue = self.pinned_queue()
+        queue.start()
+        git(self.gate, "fetch", "--quiet", "origin")
+        runner = queue._runner(load_plugin(self.gate, git(self.gate, "rev-parse", "origin/main")))
+        runner._scratch = self.root / "scratch"
+        argv = runner._step_argv("a" * 40, "b" * 40, "u", self.root / "s", self.root / "l")
+        self.assertEqual(argv[argv.index("--signing-key") + 1], str(self.key))
+        self.assertEqual(argv[argv.index("--signing-key-sha256") + 1], self.key_sha)
+        seen = []
+        real = run_module.land
+
+        def spy(*args, **kwargs):
+            seen.append(kwargs.get("signer"))
+            return real(*args, **kwargs)
+
+        self.branch("a")
+        with mock.patch.object(run_module, "land", spy):
+            queue.round()
+        self.assertTrue(seen)
+        self.assertTrue(all(signer is queue.signer for signer in seen))
+
+    def test_the_pin_without_the_key_sha_refuses(self) -> None:
+        import dataclasses
+
+        queue = self.pinned_queue()
+        queue.config = dataclasses.replace(queue.config, signing_key_sha256=None)
+        with self.assertRaises(ConfigError) as caught:
+            queue.start()
+        self.assertIn("--signing-key-sha256", str(caught.exception))
+
+    def test_a_key_that_is_not_the_pinned_one_refuses(self) -> None:
+        import dataclasses
+
+        queue = self.pinned_queue()
+        queue.config = dataclasses.replace(queue.config, signing_key_sha256="0" * 64)
+        with self.assertRaises(ConfigError) as caught:
+            queue.start()
+        self.assertIn("signing key", str(caught.exception))
 
     def test_a_wrong_digest_refuses(self) -> None:
         with self.assertRaises(ConfigError) as caught:
@@ -1483,7 +1554,7 @@ class PinnedGitConfigStartTest(LoopFixture):
     def test_a_key_outside_the_list_refuses(self) -> None:
         import hashlib
 
-        text = PINNED + "[core]\n\tfsmonitor = /bin/true\n"
+        text = self.pinned_text + "[core]\n\tfsmonitor = /bin/true\n"
         self.pinned.chmod(0o640)
         self.pinned.write_text(text)
         with self.assertRaises(ConfigError) as caught:
@@ -1549,7 +1620,7 @@ class FlagDriftTest(PinnedGitConfigStartTest):
 
     def test_matching_flags_pass(self) -> None:
         unit = self.unit(f"--pinned-git-config {self.pinned} "
-                         f"--pinned-git-config-sha256 {self.digest}")
+                         f"--pinned-git-config-sha256 {self.digest} --signing-key-sha256 {self.key_sha}")
         self.drift_queue(unit).start()
 
     def test_a_different_digest_in_the_unit_refuses(self) -> None:
@@ -1567,7 +1638,7 @@ class FlagDriftTest(PinnedGitConfigStartTest):
         import dataclasses
 
         unit = self.unit(f"--pinned-git-config {self.pinned} "
-                         f"--pinned-git-config-sha256 {self.digest}")
+                         f"--pinned-git-config-sha256 {self.digest} --signing-key-sha256 {self.key_sha}")
         queue = self.drift_queue(unit)
         queue.config = dataclasses.replace(queue.config, pinned_git_config=None,
                                            pinned_git_config_sha256=None)
@@ -1576,7 +1647,7 @@ class FlagDriftTest(PinnedGitConfigStartTest):
 
     def test_a_writable_unit_file_refuses(self) -> None:
         unit = self.unit(f"--pinned-git-config {self.pinned} "
-                         f"--pinned-git-config-sha256 {self.digest}")
+                         f"--pinned-git-config-sha256 {self.digest} --signing-key-sha256 {self.key_sha}")
         unit.chmod(0o666)
         with self.assertRaises(ConfigError) as caught:
             self.drift_queue(unit).start()
@@ -1589,7 +1660,7 @@ class SecurityFlagSourceTest(LoopFixture):
 
     def test_each_security_flag_in_the_environment_refuses(self) -> None:
         for name in ("LANDING_MANAGED_HOOKS", "LANDING_PINNED_GIT_CONFIG",
-                     "LANDING_PINNED_GIT_CONFIG_SHA256"):
+                     "LANDING_PINNED_GIT_CONFIG_SHA256", "LANDING_SIGNING_KEY_SHA256"):
             with self.subTest(variable=name), self.assertRaises(ConfigError) as caught:
                 InstanceConfig.from_env({**self.env, name: "/etc/q/x"})
             self.assertIn(name, str(caught.exception))
@@ -1613,13 +1684,15 @@ class ManagedHooksDriftTest(FlagDriftTest):
         self.manifest = manifest
         queue = self.queue_with(managed_hooks=manifest, unit_file=unit)
         queue.config = dataclasses.replace(queue.config, pinned_git_config=self.pinned,
-                                           pinned_git_config_sha256=self.digest)
+                                           pinned_git_config_sha256=self.digest,
+                                           signing_key_sha256=self.key_sha)
         queue.trusted_owners = (0, os.getuid())
         queue.group_members = lambda gid: set(self.members)
         return queue
 
     def pin_flags(self) -> str:
-        return f"--pinned-git-config {self.pinned} --pinned-git-config-sha256 {self.digest}"
+        return (f"--pinned-git-config {self.pinned} --pinned-git-config-sha256 {self.digest} "
+                f"--signing-key-sha256 {self.key_sha}")
 
     def test_a_unit_without_managed_hooks_refuses(self) -> None:
         with self.assertRaises(ConfigError) as caught:
@@ -1635,3 +1708,18 @@ class ManagedHooksDriftTest(FlagDriftTest):
     def test_the_same_manifest_passes(self) -> None:
         unit = self.unit(self.pin_flags() + f" --managed-hooks {self.pinned_dir / 'managed-hooks'}")
         self.hooks_queue(unit).start()
+
+
+class SigningKeyDriftTest(FlagDriftTest):
+    def test_a_unit_without_the_key_sha_refuses(self) -> None:
+        unit = self.unit(f"--pinned-git-config {self.pinned} "
+                         f"--pinned-git-config-sha256 {self.digest}")
+        with self.assertRaises(ConfigError) as caught:
+            self.drift_queue(unit).start()
+        self.assertIn("--signing-key-sha256", str(caught.exception))
+
+    def test_run_takes_the_key_sha_from_argv(self) -> None:
+        from landing_queue import cli
+
+        args = cli._parser().parse_args(["run", "--signing-key-sha256", "c" * 64])
+        self.assertEqual(cli.run_config(args, self.env).signing_key_sha256, "c" * 64)
