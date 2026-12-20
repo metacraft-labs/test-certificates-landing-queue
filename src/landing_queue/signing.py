@@ -70,16 +70,18 @@ class Signer:
                                f"{gitcmd.text(done.stderr)}")
         return f"{words[0]} {words[1]}"
 
-    def check_key(self) -> None:
-        """Refuse a key whose public half is not the pinned one.
+    def check_key(self) -> str:
+        """The pinned public key, after refusing a key file whose public
+        half is not the pinned one.
 
         Raises:
             SigningError: it is not, or cannot be read.
         """
-        blob = self.public_key().split()[1].encode()
-        actual = hashlib.sha256(blob).hexdigest()
+        public = self.public_key()
+        actual = hashlib.sha256(public.split()[1].encode()).hexdigest()
         if not hmac.compare_digest(actual, self.public_sha256.lower()):
             raise SigningError("the signing key's public half does not hash to the pinned sha256")
+        return public
 
     def _config(self) -> list[str]:
         return ["-c", "gpg.format=ssh", "-c", f"user.signingkey={self.key}",
@@ -108,7 +110,9 @@ class Signer:
         """
         with tempfile.NamedTemporaryFile("w", prefix="landing-queue-signers-",
                                          delete=False) as signers:
-            signers.write(f"{self.email} {self.public_key()}\n")
+            # The key is checked against the pin each time: a key file
+            # swapped since the start would sign, and must not verify.
+            signers.write(f"{self.email} {self.check_key()}\n")
         try:
             done = gitcmd.run(cwd, "-c", f"gpg.ssh.allowedSignersFile={signers.name}",
                               *self._config(), "verify-commit", commit,
