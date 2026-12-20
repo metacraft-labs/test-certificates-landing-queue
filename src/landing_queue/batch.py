@@ -1050,19 +1050,34 @@ def submodule_url_problem(url: str, allow_file: bool,
         return "is not an https:// url" + (" or a file:// url" if allow_file else "")
     if parts.netloc not in ("", "localhost"):
         return "names a host"
+    return gate_writable_problem(Path(os.path.realpath(unquote(parts.path))), gate_identity)
+
+
+def gate_writable_problem(path: Path, gate_identity: tuple[int, tuple[int, ...]],
+                          follow_links: bool = True) -> str | None:
+    """Why the gate user could change what is at ``path`` (J18-P4), or ``None``.
+
+    Neither the path nor any directory above it may be writable by the gate
+    user (``(uid, group ids)``). A sticky directory it can write is safe
+    for an entry it does not own, which it cannot rename or remove there.
+    A missing path is judged by the directories above it, which must stop
+    the gate user from creating it. With ``follow_links`` false, a symbolic
+    link anywhere on the path refuses; otherwise ``path`` should already be
+    resolved.
+    """
     uid, gids = gate_identity
-    path = Path(os.path.realpath(unquote(parts.path)))
+    path = Path(os.path.abspath(path))
     child_owner = None
     for current in (path, *path.parents):
         try:
-            info = os.stat(current)
+            info = os.lstat(current) if not follow_links else os.stat(current)
         except FileNotFoundError:
-            # Not there (the fetch then fails and postpones): what matters
-            # is that the gate user cannot create it, judged above.
             child_owner = None
             continue
         except OSError as error:
             return f"cannot be checked: {error}"
+        if stat.S_ISLNK(info.st_mode):
+            return f"goes through a symbolic link at {current}"
         if writable_by(info, uid, gids):
             sticky = stat.S_ISDIR(info.st_mode) and info.st_mode & stat.S_ISVTX
             if current == path or not sticky or child_owner == uid:
@@ -1312,6 +1327,11 @@ class _Publication:
         refusal = self._refusal(self._superproject(), relative=True)
         if refusal is None:
             return None
+        if urlsplit(self._superproject()).scheme.lower() in ("file", "") and not self.allow_file:
+            return (
+                f"the gate's remote {self._superproject()} is a local (file://) url and "
+                "submodule file urls are off, so a relative submodule url cannot be fetched"
+            )
         return (
             f"the gate's remote {self._superproject()} cannot be fetched, so relative "
             f"submodule urls cannot be checked: {refusal}"

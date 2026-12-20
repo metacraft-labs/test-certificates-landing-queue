@@ -659,6 +659,9 @@ class SubmoduleTest(BatchTest):
         batch = self.build([self.candidate("rel", snap), self.candidate("other", other)],
                            allow_file_urls=False)
         self.assertEqual([(p.branch, p.kind) for p in batch.postponed], [("rel", "queue-config")])
+        # The detail names the conflict: a file:// superproject remote
+        # while submodule file urls are off.
+        self.assertIn("submodule file urls are off", batch.postponed[0].detail)
         self.assertEqual([m.branch for m in batch.merged], ["other"])
 
     def test_two_submodules_on_one_path_are_refused(self) -> None:

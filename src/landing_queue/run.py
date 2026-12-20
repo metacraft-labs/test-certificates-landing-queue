@@ -69,8 +69,10 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 from landing_queue import gitcmd, hookset, keystore, localconfig
+from landing_queue.batch import gate_writable_problem
 from landing_queue.batch import Postponed
 from landing_queue.bounces import BounceRecord, from_postponed
 from landing_queue.checks import CandidateChecks
@@ -470,8 +472,12 @@ class Queue:
 
     def __init__(self, config: InstanceConfig, clock: Callable[[], float] = time.time,
                  log: Callable[[str], None] = print, poll: float = 0.5,
-                 environ: Mapping[str, str] | None = None) -> None:
+                 environ: Mapping[str, str] | None = None,
+                 gate_identity: tuple[int, tuple[int, ...]] | None = None) -> None:
         self.config = config
+        # Who must not be able to write the gate remote's file:// path
+        # (J18-P4): the gate user (uid, group ids); by default this process.
+        self.gate_identity = gate_identity or (os.geteuid(), tuple(os.getgroups()))
         self._clock = clock
         self._log = log
         self._poll = poll
@@ -1003,6 +1009,14 @@ class Queue:
         to_bounce, postponed_alerts = (judge_postponed(self.state, result.postponed, now,
                                                        handled)
                                        if judge else ([], []))
+        # A postponement by the queue's own configuration is logged the
+        # round it starts, naming the conflict; the alert follows after an
+        # hour if it does not clear.
+        for item in result.postponed:
+            if item.kind == "queue-config" and \
+                    self.state.postponed_since.get((item.branch, item.snapshot)) == now:
+                self._log(f"{item.branch} at {item.snapshot[:12]} is postponed by the "
+                          f"queue's own configuration: {item.detail}")
         extra: list[BounceRecord] = []
         for item, reason in to_bounce:
             extra.append(from_postponed(config.repo, item, reason, config.landing_branch,
@@ -1143,6 +1157,13 @@ class Queue:
         if len(urls) != 1:
             raise ConfigError(f"the gate checkout has no single remote {self.config.remote!r}")
         problem = localconfig.url_problem(urls[0])
+        if problem is None and urlsplit(urls[0]).scheme.lower() == "file":
+            # The operator's own choice, so file:// is allowed here whatever
+            # the submodule file-url switch says; but the repository must be
+            # out of the gate user's reach (J18-P4), judged without following
+            # any link.
+            problem = gate_writable_problem(Path(unquote(urlsplit(urls[0]).path)),
+                                            self.gate_identity, follow_links=False)
         if problem is not None:
             raise ConfigError(f"the gate checkout's remote {self.config.remote!r} {problem}")
 

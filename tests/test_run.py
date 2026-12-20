@@ -108,7 +108,11 @@ class LoopFixture(unittest.TestCase):
 
     def queue(self, **env: str) -> Queue:
         config = InstanceConfig.from_env({**self.env, **env})
-        queue = Queue(config, clock=self.clock, log=self.logged.append, poll=0.05)
+        # The gate user is judged by uid and groups; the scratch repos are
+        # the test user's, so a user who owns none of them stands for a
+        # separate gate user.
+        queue = Queue(config, clock=self.clock, log=self.logged.append, poll=0.05,
+                      gate_identity=(65534, ()))
         self.addCleanup(queue.stop)
         return queue
 
@@ -1235,6 +1239,29 @@ class StartCheckTest(LoopFixture):
                     self.queue().start()
                 self.assertIn("remote", str(caught.exception))
                 self.assertNotIn("pw", str(caught.exception))
+
+
+class FileRemoteStartTest(LoopFixture):
+    """A file:// gate remote is allowed (the operator chose it), but only
+    out of the gate user's reach, judged without following links."""
+
+    def test_a_gate_writable_remote_refuses_the_start(self) -> None:
+        moved = self.root / "open" / "proj.git"
+        moved.parent.mkdir()
+        os.rename(self.origin, moved)
+        moved.parent.chmod(0o777)
+        git(self.gate, "remote", "set-url", "origin", moved.as_uri())
+        with self.assertRaises(ConfigError) as caught:
+            self.queue().start()
+        self.assertIn("writable by the gate user", str(caught.exception))
+
+    def test_a_remote_through_a_link_refuses_the_start(self) -> None:
+        link = self.root / "via-link"
+        link.symlink_to(self.origin.parent)
+        git(self.gate, "remote", "set-url", "origin", (link / self.origin.name).as_uri())
+        with self.assertRaises(ConfigError) as caught:
+            self.queue().start()
+        self.assertIn("symbolic link", str(caught.exception))
 
 
 class HooksCheckSwitchTest(LoopFixture):
