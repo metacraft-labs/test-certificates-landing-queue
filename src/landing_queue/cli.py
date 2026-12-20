@@ -220,6 +220,9 @@ def _parser() -> argparse.ArgumentParser:
                      help="the root runner's launcher, which the sudo rule names (switch on)")
     run.add_argument("--gate-exchange", type=Path,
                      help="the root runner's exchange directory, holding its verdicts")
+    run.add_argument("--install-check-unit",
+                     help="the root unit that checks the install before each start "
+                          "(switch on); the queue's unit Requires= and After= it")
     run.set_defaults(run=_run)
 
     status = commands.add_parser("status", help="show what the queue is doing")
@@ -328,7 +331,8 @@ def run_config(args: argparse.Namespace, environ):
     return dataclasses.replace(config, pinned_git_config=path, pinned_git_config_sha256=digest,
                                managed_hooks=args.managed_hooks,
                                signing_key_sha256=args.signing_key_sha256,
-                               gate_runner=args.gate_runner, gate_exchange=args.gate_exchange)
+                               gate_runner=args.gate_runner, gate_exchange=args.gate_exchange,
+                               install_check_unit=getattr(args, "install_check_unit", None))
 
 
 def _verify_install(args: argparse.Namespace) -> None:

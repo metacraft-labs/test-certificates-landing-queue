@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -1447,6 +1449,104 @@ def systemd_pre(*entries: tuple[str, list[str], list[str]]) -> str:
 GOOD_SYSTEMD_PRE = systemd_pre((PINNED_PYTHON, GOOD_PRE_ARGV, ["privileged"]))
 #: systemd's view of a unit that loads no instance file.
 NO_ENVIRONMENT_FILES = json.dumps({"type": "a(sb)", "data": []})
+#: The queue's own unit, and the root unit that checks its install.
+OWN_UNIT = "landing-queue@gate.service"
+CHECK_UNIT = "landing-queue-install-check@gate.service"
+#: The install check's store copy, as the root unit runs it.
+STORE_CHECK = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-landing-queue/installcheck.py"
+#: How a switch-on unit starts the queue.
+RUN_ARGV = [PINNED_PYTHON, "-s", "-P", "-m", "landing_queue.cli", "run"]
+
+
+def check_argv(install, instance_files=()) -> list[str]:
+    """The install check's argv, as the root unit must run it."""
+    argv = [PINNED_PYTHON, "-I", "-S", STORE_CHECK, "verify-install", "--install", str(install),
+            "--record", "/etc/landing-queue/install.record",
+            "--install-record-sha256", "e" * 64, "--work-root", "/var/lib/landing-queue-root/work",
+            "--git", "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-git-2.47/bin/git"]
+    for path in instance_files:
+        argv += ["--instance-file", str(path)]
+    return argv
+
+
+class FakeSystemd:
+    """systemd's bus view of a switch-on deployment (busctl --json=short):
+    the queue's unit, and the root unit that checks its install, as they
+    must be; a test changes one property through ``set``."""
+
+    def __init__(self, queue, fragment: Path) -> None:
+        self.queue = queue
+        #: The install the check unit names; None: the queue's own.
+        self.install: Path | None = None
+        self.fragment = fragment
+        self.instance_files: list[Path] = []
+        self.overrides: dict[tuple[str, str], str] = {}
+        self.asked: list[tuple[str, str, str]] = []
+
+    @staticmethod
+    def entries(*entries) -> tuple[str, list]:
+        return "a(sasasttttuii)", [[path, argv, flags, 0, 0, 0, 0, 0, 0, 0]
+                                   for path, argv, flags in entries]
+
+    def table(self) -> dict:
+        check = check_argv(self.install or self.queue.install_dir, self.instance_files)
+        return {
+            (OWN_UNIT, "EnvironmentFiles"): ("a(sb)", [[str(p), False]
+                                                       for p in self.instance_files]),
+            (OWN_UNIT, "ExecStartPreEx"): self.entries(),
+            (OWN_UNIT, "Requires"): ("as", ["sysinit.target", CHECK_UNIT]),
+            (OWN_UNIT, "After"): ("as", ["network.target", CHECK_UNIT]),
+            (OWN_UNIT, "ExecStartEx"): self.entries((PINNED_PYTHON, [*RUN_ARGV, "--once"], [])),
+            (CHECK_UNIT, "LoadState"): ("s", "loaded"),
+            (CHECK_UNIT, "FragmentPath"): ("s", str(self.fragment)),
+            (CHECK_UNIT, "DropInPaths"): ("as", []),
+            (CHECK_UNIT, "Type"): ("s", "oneshot"),
+            (CHECK_UNIT, "RemainAfterExit"): ("b", False),
+            (CHECK_UNIT, "User"): ("s", ""),
+            (CHECK_UNIT, "Group"): ("s", ""),
+            (CHECK_UNIT, "DynamicUser"): ("b", False),
+            (CHECK_UNIT, "EnvironmentFiles"): ("a(sb)", []),
+            (CHECK_UNIT, "Environment"): ("as", []),
+            (CHECK_UNIT, "PassEnvironment"): ("as", []),
+            (CHECK_UNIT, "ExecStartPreEx"): self.entries(),
+            (CHECK_UNIT, "ExecStartPostEx"): self.entries(),
+            (CHECK_UNIT, "ExecStopEx"): self.entries(),
+            (CHECK_UNIT, "ExecStopPostEx"): self.entries(),
+            (CHECK_UNIT, "ExecStartEx"): self.entries((PINNED_PYTHON, check, [])),
+        }
+
+    def get(self, unit: str, interface: str, prop: str) -> str:
+        self.asked.append((unit, interface, prop))
+        if (unit, prop) in self.overrides:
+            return self.overrides[(unit, prop)]
+        signature, data = self.table()[(unit, prop)]
+        return json.dumps({"type": signature, "data": data})
+
+    def set(self, unit: str, prop: str, signature: str, data) -> None:
+        self.overrides[(unit, prop)] = json.dumps({"type": signature, "data": data})
+
+
+def wire_systemd(queue, pinned_dir: Path) -> FakeSystemd:
+    """Give a switch-on queue its systemd: a good root install-check unit
+    (its file the test's own, standing in for root's) that runs the
+    install check this install carries."""
+    import dataclasses
+
+    fragment = pinned_dir / "landing-queue-install-check@.service"
+    fragment.write_text("[Service]\nType=oneshot\n")
+    fragment.chmod(0o644)
+    fake = FakeSystemd(queue, fragment)
+    queue.systemd_get = fake.get
+    queue.own_unit = lambda: OWN_UNIT
+    queue.safe_path = True
+    source = queue.install_check_source
+    queue.read_install_check = (lambda path: source.read_bytes() if str(path) == STORE_CHECK
+                                else b"another program")
+    queue.config = dataclasses.replace(queue.config, install_check_unit=CHECK_UNIT)
+    queue.fake_systemd = fake
+    return fake
+
+
 VERIFY_INSTALL_PRE = ("ExecStartPre=+" + PINNED_PYTHON + " -I -S /var/lib/landing-queue-root/"
                       "installcheck.py verify-install --install-record-sha256 " + "e" * 64 + "\n")
 
@@ -1494,11 +1594,11 @@ class PinnedGitConfigStartTest(LoopFixture):
         queue = self.queue()
         # The switch on needs its installed unit: one giving these flags.
         unit = self.pinned_dir / "installed-landing-queue@.service"
-        unit.write_text("[Service]\n" + VERIFY_INSTALL_PRE +
+        unit.write_text("[Service]\n"
                         "ExecStart=/usr/bin/env /p/python -m landing_queue.cli run "
                         f"--pinned-git-config {path or self.pinned} "
                         f"--pinned-git-config-sha256 {digest or self.digest} "
-                        f"--signing-key-sha256 {self.key_sha}\n")
+                        f"--signing-key-sha256 {self.key_sha} --install-check-unit {CHECK_UNIT}\n")
         unit.chmod(0o644)
         queue.config = dataclasses.replace(
             queue.config, pinned_git_config=path or self.pinned,
@@ -1511,10 +1611,6 @@ class PinnedGitConfigStartTest(LoopFixture):
         # As a unit runs it (python -s): the test runner itself loads the
         # user site, which a switch-on queue refuses.
         queue.user_site_enabled = False
-        # What systemd would run before the queue: the good install check.
-        queue.systemd_exec_start_pre = lambda: GOOD_SYSTEMD_PRE
-        # And the instance files it would load: none here.
-        queue.systemd_environment_files = lambda: NO_ENVIRONMENT_FILES
         # The access probe, through the root runner: every path closed.
         queue.gate_probe = lambda: (probe_verdict("passed"), "")
         queue.gate_canary = lambda: (probe_verdict("passed", "canary"), "")
@@ -1523,6 +1619,9 @@ class PinnedGitConfigStartTest(LoopFixture):
         install = self.root / "clean-install"
         install.mkdir(exist_ok=True)
         queue.install_dir = install
+        # What systemd would do: the good root install-check unit, no
+        # instance file.
+        wire_systemd(queue, self.pinned_dir)
         return queue
 
     def test_the_pinned_config_passes(self) -> None:
@@ -1667,8 +1766,8 @@ class FlagDriftTest(PinnedGitConfigStartTest):
         unit = self.pinned_dir / "landing-queue@gate.service"
         # A switch-on unit (one giving the pin, here or in a drop-in) runs the
         # root install check.
-        if install_check is None:
-            install_check = "--pinned-git-config" in flags
+        # A switch-on unit's install check is a unit of its own (systemd's
+        # view gives it); one here is for the switch-off refusal.
         pre = VERIFY_INSTALL_PRE if install_check else ""
         unit.write_text("[Service]\n" + pre + "ExecStart=/usr/bin/env PYTHONPATH=/p/src "
                         f"/p/python -m landing_queue.cli run {flags}\n")
@@ -1684,7 +1783,7 @@ class FlagDriftTest(PinnedGitConfigStartTest):
 
     def test_matching_flags_pass(self) -> None:
         unit = self.unit(f"--pinned-git-config {self.pinned} "
-                         f"--pinned-git-config-sha256 {self.digest} --signing-key-sha256 {self.key_sha}")
+                         f"--pinned-git-config-sha256 {self.digest} --signing-key-sha256 {self.key_sha} --install-check-unit {CHECK_UNIT}")
         self.drift_queue(unit).start()
 
     def test_a_different_digest_in_the_unit_refuses(self) -> None:
@@ -1702,7 +1801,7 @@ class FlagDriftTest(PinnedGitConfigStartTest):
         import dataclasses
 
         unit = self.unit(f"--pinned-git-config {self.pinned} "
-                         f"--pinned-git-config-sha256 {self.digest} --signing-key-sha256 {self.key_sha}")
+                         f"--pinned-git-config-sha256 {self.digest} --signing-key-sha256 {self.key_sha} --install-check-unit {CHECK_UNIT}")
         queue = self.drift_queue(unit)
         # Running with no pin at all (no pin, no key sha), so the refusal can
         # only be the drift between the unit and the running flags.
@@ -1715,7 +1814,7 @@ class FlagDriftTest(PinnedGitConfigStartTest):
 
     def test_a_writable_unit_file_refuses(self) -> None:
         unit = self.unit(f"--pinned-git-config {self.pinned} "
-                         f"--pinned-git-config-sha256 {self.digest} --signing-key-sha256 {self.key_sha}")
+                         f"--pinned-git-config-sha256 {self.digest} --signing-key-sha256 {self.key_sha} --install-check-unit {CHECK_UNIT}")
         unit.chmod(0o666)
         with self.assertRaises(ConfigError) as caught:
             self.drift_queue(unit).start()
@@ -1761,10 +1860,6 @@ class ManagedHooksDriftTest(FlagDriftTest):
         # As a unit runs it (python -s): the test runner itself loads the
         # user site, which a switch-on queue refuses.
         queue.user_site_enabled = False
-        # What systemd would run before the queue: the good install check.
-        queue.systemd_exec_start_pre = lambda: GOOD_SYSTEMD_PRE
-        # And the instance files it would load: none here.
-        queue.systemd_environment_files = lambda: NO_ENVIRONMENT_FILES
         # The access probe, through the root runner: every path closed.
         queue.gate_probe = lambda: (probe_verdict("passed"), "")
         queue.gate_canary = lambda: (probe_verdict("passed", "canary"), "")
@@ -1773,11 +1868,14 @@ class ManagedHooksDriftTest(FlagDriftTest):
         install = self.root / "clean-install"
         install.mkdir(exist_ok=True)
         queue.install_dir = install
+        # What systemd would do: the good root install-check unit, no
+        # instance file.
+        wire_systemd(queue, self.pinned_dir)
         return queue
 
     def pin_flags(self) -> str:
         return (f"--pinned-git-config {self.pinned} --pinned-git-config-sha256 {self.digest} "
-                f"--signing-key-sha256 {self.key_sha}")
+                f"--signing-key-sha256 {self.key_sha} --install-check-unit {CHECK_UNIT}")
 
     def test_a_unit_without_managed_hooks_refuses(self) -> None:
         with self.assertRaises(ConfigError) as caught:
@@ -1818,7 +1916,7 @@ class UnitShapesTest(FlagDriftTest):
 
     def full_flags(self) -> str:
         return (f"--pinned-git-config {self.pinned} --pinned-git-config-sha256 {self.digest} "
-                f"--signing-key-sha256 {self.key_sha}")
+                f"--signing-key-sha256 {self.key_sha} --install-check-unit {CHECK_UNIT}")
 
     def off_queue(self, unit: Path) -> Queue:
         queue = self.queue_with(unit_file=unit)
@@ -1844,7 +1942,7 @@ class UnitShapesTest(FlagDriftTest):
         (dropins / "flags.conf").write_text(
             "[Service]\nExecStart=\nExecStart=/usr/bin/env /p/python -m landing_queue.cli run "
             f"--pinned-git-config {self.pinned} --pinned-git-config-sha256 {'b' * 64} "
-            f"--signing-key-sha256 {self.key_sha}\n")
+            f"--signing-key-sha256 {self.key_sha} --install-check-unit {CHECK_UNIT}\n")
         with self.assertRaises(ConfigError) as caught:
             self.drift_queue(unit).start()
         self.assertIn("--pinned-git-config-sha256", str(caught.exception))
@@ -1855,7 +1953,7 @@ class UnitShapesTest(FlagDriftTest):
         entry = store / "abc-landing-queue-unit"
         entry.mkdir()
         unit = entry / "landing-queue@.service"
-        unit.write_text("[Service]\n" + VERIFY_INSTALL_PRE + "ExecStart=/usr/bin/env /p/python "
+        unit.write_text("[Service]\nExecStart=/usr/bin/env /p/python "
                         f"-m landing_queue.cli run {self.full_flags()}\n")
         unit.chmod(0o444)
         store.chmod(0o1775)
@@ -1863,7 +1961,7 @@ class UnitShapesTest(FlagDriftTest):
 
     def test_the_script_form_is_parsed(self) -> None:
         unit = self.pinned_dir / "landing-queue@.service"
-        unit.write_text("[Service]\n" + VERIFY_INSTALL_PRE + "ExecStart=/nix/store/x-q/bin/"
+        unit.write_text("[Service]\nExecStart=/nix/store/x-q/bin/"
                         f"landing-queue run {self.full_flags()}\n")
         self.drift_queue(unit).start()
         with self.assertRaises(ConfigError):
@@ -2246,8 +2344,7 @@ class InstanceFileTest(UnitShapesTest):
         instance.chmod(mode)
         unit = self.pinned_dir / "landing-queue@.service"
         # Written as the template writes it: only systemd knows the path.
-        unit.write_text("[Service]\nEnvironmentFile=%E/landing-queue/%i.env\n" +
-                        VERIFY_INSTALL_PRE +
+        unit.write_text("[Service]\nEnvironmentFile=%E/landing-queue/%i.env\n"
                         "ExecStart=/usr/bin/env /p/python -m landing_queue.cli run "
                         f"{self.full_flags()}\n")
         return unit
@@ -2255,8 +2352,9 @@ class InstanceFileTest(UnitShapesTest):
     def seeing_instance(self, unit: Path) -> Queue:
         queue = self.drift_queue(unit)
         instance = self.pinned_dir / "gate.env"
-        # As systemd reports it, the template's %E and %i expanded.
-        queue.systemd_environment_files = lambda: json.dumps({"type": "a(sb)", "data": [[str(instance), False]]})
+        # As systemd reports it, the template's %E and %i expanded; the root
+        # unit checks it too.
+        queue.fake_systemd.instance_files = [instance]
         return queue
 
     def test_a_trusted_instance_file_passes(self) -> None:
@@ -2319,83 +2417,328 @@ class UserSiteTest(PinnedGitConfigStartTest):
 
 
 
-class SystemdViewTest(PinnedGitConfigStartTest):
-    """With the switch on, the install-check condition is read from what
-    systemd will run (its bus property ExecStartPreEx: the executed path,
-    the argv and the prefix flags, drop-ins and every unit directory
-    applied), never from parsing unit files, and from a system unit only."""
+class RootInstallUnitTest(PinnedGitConfigStartTest):
+    """With the switch on, root checks the install in a unit of its own that
+    no environment reaches, which the queue's unit requires; all of it read
+    from what systemd will do (its bus properties: every unit file and
+    drop-in applied), never from parsing unit files."""
 
-    def start_seeing(self, shown: str) -> None:
+    def start_with(self, change) -> FakeSystemd:
         queue = self.pinned_queue()
-        queue.systemd_exec_start_pre = lambda: shown
+        fake = queue.fake_systemd
+        change(fake, queue)
         queue.start()
+        return fake
 
-    def refuses(self, *entries) -> None:
-        with self.assertRaises(ConfigError):
-            self.start_seeing(systemd_pre(*entries))
+    def refuses(self, change, said: str = "") -> None:
+        with self.assertRaises(ConfigError) as caught:
+            self.start_with(change)
+        self.assertIn(said, str(caught.exception))
 
-    def test_one_privileged_entry_passes(self) -> None:
-        self.start_seeing(systemd_pre((PINNED_PYTHON, GOOD_PRE_ARGV, ["privileged"])))
+    def test_the_good_deployment_passes(self) -> None:
+        fake = self.start_with(lambda fake, queue: None)
+        asked = {(unit, prop) for unit, _, prop in fake.asked}
+        # Anti-vacuity: the check unit was really read.
+        for prop in ("ExecStartEx", "Environment", "EnvironmentFiles", "Type", "User",
+                     "FragmentPath"):
+            self.assertIn((CHECK_UNIT, prop), asked)
+        self.assertIn((OWN_UNIT, "Requires"), asked)
 
-    def test_a_check_whose_failure_is_ignored_refuses(self) -> None:
-        self.refuses((PINNED_PYTHON, GOOD_PRE_ARGV, ["privileged", "ignore-failure"]))
+    def test_the_queue_unit_running_the_check_itself_refuses(self) -> None:
+        # Its environment, the instance file's included, would reach root.
+        def change(fake, queue):
+            fake.set(OWN_UNIT, "ExecStartPreEx", *FakeSystemd.entries(
+                (PINNED_PYTHON, check_argv(queue.install_dir), ["privileged"])))
+        self.refuses(change, "runs the install check itself")
 
-    def test_a_check_not_run_as_root_refuses(self) -> None:
-        self.refuses((PINNED_PYTHON, GOOD_PRE_ARGV, []))
+    def test_a_queue_unit_that_does_not_require_the_check_refuses(self) -> None:
+        for prop in ("Requires", "After"):
+            with self.subTest(prop=prop):
+                self.refuses(lambda fake, queue: fake.set(OWN_UNIT, prop, "as",
+                                                          ["sysinit.target"]), f"{prop}=")
 
-    def test_two_entries_or_none_refuse(self) -> None:
-        one = (PINNED_PYTHON, GOOD_PRE_ARGV, ["privileged"])
-        for entries in ((one, one), ()):
-            with self.subTest(count=len(entries)):
-                self.refuses(*entries)
+    def test_no_check_unit_named_refuses(self) -> None:
+        import dataclasses
 
-    def test_another_program_in_front_refuses(self) -> None:
-        self.refuses(("/usr/bin/env", ["/usr/bin/env", *GOOD_PRE_ARGV], ["privileged"]))
+        # Called directly: at start the flag-drift check, comparing with the
+        # unit's own flags, would refuse first.
+        queue = self.pinned_queue()
+        queue._check_root_install_unit(OWN_UNIT, [], (0, os.getuid()))  # the control
+        for name in (None, "a unit.service", "x.target", "", "../x.service"):
+            with self.subTest(name=name):
+                queue.config = dataclasses.replace(queue.config, install_check_unit=name)
+                # The queue's unit requires it all the same: the name itself
+                # is refused.
+                for prop in ("Requires", "After"):
+                    queue.fake_systemd.set(OWN_UNIT, prop, "as", [CHECK_UNIT, name or ""])
+                with self.assertRaises(ConfigError) as caught:
+                    queue._check_root_install_unit(OWN_UNIT, [], (0, os.getuid()))
+                self.assertIn("run is not given --install-check-unit", str(caught.exception))
 
-    def test_an_at_prefix_running_another_program_refuses(self) -> None:
-        # "@" lets argv[0] show the pinned python while systemd executes
-        # another program: the executed path is what counts.
-        self.refuses(("/run/evil", GOOD_PRE_ARGV, ["privileged"]))
-
-    def test_only_the_exact_root_line_passes(self) -> None:
-        for name, argv in (
-            ("no store pin", ["/usr/bin/python3", *GOOD_PRE_ARGV[1:]]),
-            ("no -I", [PINNED_PYTHON, "-S", *GOOD_PRE_ARGV[3:]]),
-            ("no -S", [PINNED_PYTHON, "-I", *GOOD_PRE_ARGV[3:]]),
-            ("-S before -I", [PINNED_PYTHON, "-S", "-I", *GOOD_PRE_ARGV[3:]]),
-            ("another flag for -S", [PINNED_PYTHON, "-I", "-B", *GOOD_PRE_ARGV[3:]]),
-            ("relative script", [*GOOD_PRE_ARGV[:3], "landing-queue-root/installcheck.py",
-                                 *GOOD_PRE_ARGV[4:]]),
-            ("another script", [*GOOD_PRE_ARGV[:3], "/var/lib/q/other.py", *GOOD_PRE_ARGV[4:]]),
-            ("no record sha", GOOD_PRE_ARGV[:5]),
-            ("a short sha", [*GOOD_PRE_ARGV[:6], "e" * 63]),
-            ("a module", [PINNED_PYTHON, "-I", "-S", "-m", "landing_queue.cli",
-                          "verify-install", "--install-record-sha256", "e" * 64]),
+    def test_the_queue_must_start_from_a_pinned_python_with_s_and_p(self) -> None:
+        for name, entries in (
+            ("through env", [("/usr/bin/env", ["/usr/bin/env", *RUN_ARGV], [])]),
+            ("the python from a variable", [(PINNED_PYTHON, ["${LANDING_PYTHON}",
+                                                             *RUN_ARGV[1:]], [])]),
+            ("an unpinned python", [("/usr/bin/python3", ["/usr/bin/python3", *RUN_ARGV[1:]],
+                                     [])]),
+            ("no -P", [(PINNED_PYTHON, [PINNED_PYTHON, "-s", "-m", "landing_queue.cli", "run"],
+                        [])]),
+            ("no -s", [(PINNED_PYTHON, [PINNED_PYTHON, "-P", "-m", "landing_queue.cli", "run"],
+                        [])]),
+            ("another flag for -P", [(PINNED_PYTHON, [PINNED_PYTHON, "-s", "-B", "-m",
+                                                      "landing_queue.cli", "run"], [])]),
+            ("another flag for -s", [(PINNED_PYTHON, [PINNED_PYTHON, "-E", "-P", "-m",
+                                                      "landing_queue.cli", "run"], [])]),
+            ("@ another program", [("/run/evil", RUN_ARGV, [])]),
+            ("two commands", [(PINNED_PYTHON, RUN_ARGV, []), (PINNED_PYTHON, RUN_ARGV, [])]),
         ):
             with self.subTest(name=name):
-                self.refuses((argv[0], argv, ["privileged"]))
+                self.refuses(lambda fake, queue, entries=entries: fake.set(
+                    OWN_UNIT, "ExecStartEx", *FakeSystemd.entries(*entries)),
+                    "-s -P -m landing_queue.cli run")
 
-    def test_a_semicolon_in_an_argument_neither_hides_nor_forges_an_entry(self) -> None:
-        # Structured entries: text in one command's arguments is never read
-        # as another entry, and a command with ';' in its args is still seen.
-        forged = "x ; flags=privileged ; } { path=" + PINNED_PYTHON
-        self.refuses((PINNED_PYTHON, GOOD_PRE_ARGV, ["privileged"]),
-                     ("/bin/true", ["/bin/true", "a;b", *GOOD_PRE_ARGV], []))
-        self.refuses(("/bin/echo", ["/bin/echo", forged, *GOOD_PRE_ARGV], []))
+    def test_a_queue_without_p_refuses(self) -> None:
+        def change(fake, queue):
+            queue.safe_path = False
+        self.refuses(change, "python -P")
 
-    def test_a_second_entry_executing_an_install_check_refuses(self) -> None:
-        # Named by its executed path only, as "@" allows.
-        self.refuses((PINNED_PYTHON, GOOD_PRE_ARGV, ["privileged"]),
-                     ("/var/lib/q/installcheck.py", ["/bin/true"], ["privileged"]))
+    def test_a_check_unit_not_loaded_refuses(self) -> None:
+        self.refuses(lambda fake, queue: fake.set(CHECK_UNIT, "LoadState", "s", "not-found"),
+                     "not loaded")
+
+    def test_a_check_unit_file_others_can_change_refuses(self) -> None:
+        def writable(fake, queue):
+            fake.fragment.chmod(0o666)
+        self.refuses(writable)
+        dropin = self.pinned_dir / "dropin.conf"
+        dropin.write_text("[Service]\n")
+        dropin.chmod(0o664)
+        self.refuses(lambda fake, queue: fake.set(CHECK_UNIT, "DropInPaths", "as",
+                                                  [str(dropin)]))
+        self.refuses(lambda fake, queue: fake.set(CHECK_UNIT, "FragmentPath", "s", ""))
+
+    def test_the_check_unit_is_a_oneshot_root_runs_afresh(self) -> None:
+        for prop, signature, value in (("Type", "s", "simple"), ("RemainAfterExit", "b", True),
+                                       ("User", "s", "landing-queue"), ("Group", "s", "x"),
+                                       ("DynamicUser", "b", True)):
+            with self.subTest(prop=prop):
+                self.refuses(lambda fake, queue, p=prop, s=signature, v=value:
+                             fake.set(CHECK_UNIT, p, s, v), prop)
+
+    def test_the_check_unit_takes_no_environment(self) -> None:
+        for prop, signature, value in (
+                ("EnvironmentFiles", "a(sb)", [["/etc/landing-queue/gate.env", False]]),
+                ("Environment", "as", ["LD_PRELOAD=/var/lib/landing-queue/x.so"]),
+                ("PassEnvironment", "as", ["LD_PRELOAD"])):
+            with self.subTest(prop=prop):
+                self.refuses(lambda fake, queue, p=prop, s=signature, v=value:
+                             fake.set(CHECK_UNIT, p, s, v), "no environment")
+
+    def test_the_check_unit_runs_nothing_else(self) -> None:
+        for prop in ("ExecStartPreEx", "ExecStartPostEx", "ExecStopEx", "ExecStopPostEx"):
+            with self.subTest(prop=prop):
+                self.refuses(lambda fake, queue, p=prop: fake.set(
+                    CHECK_UNIT, p, *FakeSystemd.entries(("/bin/true", ["/bin/true"], []))),
+                    "nothing but its check")
+
+    def check_refuses(self, entries) -> None:
+        # Refused for its command line, not by a later check.
+        self.refuses(lambda fake, queue: fake.set(CHECK_UNIT, "ExecStartEx",
+                                                  *FakeSystemd.entries(*entries)),
+                     "as its one command")
+
+    def test_the_check_has_no_prefix(self) -> None:
+        for flags in (["ignore-failure"], ["privileged"], ["no-setuid"]):
+            with self.subTest(flags=flags):
+                good = check_argv(self.root / "clean-install")
+                self.check_refuses([(PINNED_PYTHON, good, flags)])
+
+    def test_one_check_exactly(self) -> None:
+        good = check_argv(self.root / "clean-install")
+        self.check_refuses([])
+        self.check_refuses([(PINNED_PYTHON, good, []), (PINNED_PYTHON, good, [])])
+        # "@": argv[0] shows the pinned python while systemd runs another.
+        self.check_refuses([("/run/evil", good, [])])
+
+    def test_only_the_exact_check_line_passes(self) -> None:
+        good = check_argv(self.root / "clean-install")
+        rest = good[5:]
+        for name, argv in (
+            ("no store pin", ["/usr/bin/python3", *good[1:]]),
+            ("a python name with a variable", ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-"
+                                               "python3${X}/bin/python3", *good[1:]]),
+            ("no -I", [PINNED_PYTHON, "-S", *good[3:]]),
+            ("no -S", [PINNED_PYTHON, "-I", *good[3:]]),
+            ("-S before -I", [PINNED_PYTHON, "-S", "-I", *good[3:]]),
+            ("another flag for -S", [PINNED_PYTHON, "-I", "-B", *good[3:]]),
+            ("a script outside the store", [*good[:3], "/var/lib/landing-queue-root/"
+                                            "installcheck.py", *good[4:]]),
+            ("a relative script", [*good[:3], "installcheck.py", *good[4:]]),
+            ("a script with a variable", [*good[:3], "/nix/store/0123456789abcdfghijklmnpqrsvwxyz"
+                                          "-x/${D}/installcheck.py", *good[4:]]),
+            ("a script through ..", [*good[:3], "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-x/"
+                                     "../installcheck.py", *good[4:]]),
+            ("another script", [*good[:3], STORE_CHECK.replace("installcheck", "other"),
+                                *good[4:]]),
+            ("no record sha", [x for i, x in enumerate(good)
+                               if i not in (good.index("--install-record-sha256"),
+                                            good.index("--install-record-sha256") + 1)]),
+            ("a short sha", [x if x != "e" * 64 else "e" * 63 for x in good]),
+            ("no --install", [x for i, x in enumerate(good)
+                              if i not in (good.index("--install"), good.index("--install") + 1)]),
+            ("--install twice", [*good, "--install", "/elsewhere"]),
+            ("an unknown option", [*good, "--extra", "x"]),
+            ("a missing value", [*good, "--instance-file"]),
+            ("a module", [PINNED_PYTHON, "-I", "-S", "-m", "landing_queue.installcheck",
+                          "verify-install", *rest]),
+        ):
+            with self.subTest(name=name):
+                self.check_refuses([(argv[0], argv, [])])
+                self.assertFalse(run_module._argv_runs_install_check(argv))
+        self.assertTrue(run_module._argv_runs_install_check(good))
+
+    def test_the_check_must_be_this_install_s(self) -> None:
+        def another_program(fake, queue):
+            queue.read_install_check = lambda path: b"print('ok')\n"
+        self.refuses(another_program, "not this install's installcheck.py")
+
+        def another_install(fake, queue):
+            fake.install = self.root / "elsewhere"
+        self.refuses(another_install, "not this install")
+
+    def test_the_check_must_check_the_queue_s_instance_files(self) -> None:
+        instance = self.pinned_dir / "gate.env"
+        instance.write_text("LANDING_REPO=proj\n")
+        instance.chmod(0o644)
+
+        def unchecked(fake, queue):
+            fake.instance_files = [instance]
+            fake.set(CHECK_UNIT, "ExecStartEx", *FakeSystemd.entries(
+                (PINNED_PYTHON, check_argv(queue.install_dir), [])))
+        self.refuses(unchecked, "instance files")
+
+        def extra(fake, queue):
+            fake.set(CHECK_UNIT, "ExecStartEx", *FakeSystemd.entries(
+                (PINNED_PYTHON, check_argv(queue.install_dir, [instance]), [])))
+        self.refuses(extra, "instance files")
+
+        def both(fake, queue):
+            fake.instance_files = [instance]
+        self.start_with(both)
 
     def test_an_unreadable_answer_refuses(self) -> None:
-        good = json.loads(GOOD_SYSTEMD_PRE)["data"][0]
+        good = FakeSystemd.entries((PINNED_PYTHON, check_argv(self.root / "clean-install"),
+                                    []))[1][0]
         for shown in ("", "{ path=/x ; argv[]=/x ; flags= ; }",
                       json.dumps({"type": "a(sasasttttuu)", "data": [good]}),
-                      json.dumps({"type": "a(sasasttttuii)", "data": [good, ["p", "no", []]]}),
-                      json.dumps({"type": "a(sasasttttuii)", "data": [good, good[:9]]})):
-            with self.subTest(shown=shown[:30]), self.assertRaises(ConfigError):
-                self.start_seeing(shown)
+                      json.dumps({"type": "a(sasasttttuii)", "data": [good[:9]]}),
+                      json.dumps({"type": "a(sasasttttuii)", "data": [[*good, 0]]}),
+                      json.dumps({"type": "a(sasasttttuii)", "data": ["/x"]}),
+                      json.dumps({"type": "a(sasasttttuii)", "data": [[1, *good[1:]]]}),
+                      json.dumps({"type": "a(sasasttttuii)",
+                                  "data": [[good[0], [1, 2], *good[2:]]]}),
+                      json.dumps({"type": "a(sasasttttuii)",
+                                  "data": [[good[0], good[1], "privileged", *good[3:]]]}),
+                      # Flags that are not a list, though empty in effect.
+                      json.dumps({"type": "a(sasasttttuii)",
+                                  "data": [[good[0], good[1], "", *good[3:]]]}),
+                      json.dumps({"type": "a(sasasttttuii)", "data": {"x": 1}})):
+            with self.subTest(shown=shown[:40]):
+                self.refuses(lambda fake, queue, s=shown: fake.overrides.__setitem__(
+                    (CHECK_UNIT, "ExecStartEx"), s))
+
+    def test_an_environment_files_answer_of_another_shape_refuses(self) -> None:
+        for shown in (json.dumps({"type": "as", "data": ["/etc/x.env"]}),
+                      json.dumps({"type": "a(sb)", "data": [["/etc/x.env"]]}),
+                      json.dumps({"type": "a(sb)", "data": [[1, False]]}),
+                      json.dumps({"type": "a(sb)", "data": ["/etc/x.env"]}),
+                      "not json"):
+            with self.subTest(shown=shown), self.assertRaises(ConfigError) as caught:
+                self.start_with(lambda fake, queue, s=shown: fake.overrides.__setitem__(
+                    (OWN_UNIT, "EnvironmentFiles"), s))
+            self.assertIn("systemd", str(caught.exception))
+
+
+class ExampleUnitsTest(unittest.TestCase):
+    """The deploy examples pass the checks a switch-on start makes."""
+
+    HASH = "0123456789abcdfghijklmnpqrsvwxyz"
+    FILLED = {"<hash>-python3-<version>": f"{HASH}-python3-3.12.8",
+              "<hash>-landing-queue-installcheck": f"{HASH}-landing-queue-installcheck",
+              "<the install>": "/opt/landing-queue",
+              "<the install record's sha256>": "e" * 64,
+              "<the pinned git, by store path>": f"/nix/store/{HASH}-git-2.47/bin/git",
+              "<the pinned configuration's sha256>": "d" * 64,
+              "<the signing public key's sha256>": "c" * 64}
+
+    def lines(self, name: str) -> list[str]:
+        root = Path(run_module.__file__).resolve().parents[2]
+        text = re.sub(r"\\\n[ \t]*", " ", (root / "deploy" / name).read_text())
+        for placeholder, value in self.FILLED.items():
+            text = text.replace(placeholder, value)
+        return [line.strip() for line in text.splitlines()
+                if line.strip() and not line.startswith("#")]
+
+    def test_the_install_check_unit(self) -> None:
+        lines = self.lines("landing-queue-install-check@.service.example")
+        argv = shlex.split([line for line in lines if line.startswith("ExecStart=")][-1]
+                           [len("ExecStart="):])
+        self.assertTrue(run_module._argv_runs_install_check(argv), argv)
+        self.assertIn("Type=oneshot", lines)
+        self.assertIn("RemainAfterExit=no", lines)
+        for absent in ("EnvironmentFile=", "Environment=", "PassEnvironment=", "User=",
+                       "Group=", "DynamicUser=", "ExecStartPre=", "ExecStartPost="):
+            self.assertFalse([line for line in lines if line.startswith(absent)], absent)
+
+    def test_the_queue_drop_in(self) -> None:
+        lines = self.lines("security-flags.conf.example")
+        unit = "landing-queue-install-check@%i.service"
+        self.assertIn(f"Requires={unit}", lines)
+        self.assertIn(f"After={unit}", lines)
+        argv = shlex.split([line for line in lines if line.startswith("ExecStart=")][-1]
+                           [len("ExecStart="):])
+        self.assertIsNotNone(run_module._PINNED_PYTHON.fullmatch(argv[0]))
+        self.assertEqual(argv[1:6], ["-s", "-P", "-m", "landing_queue.cli", "run"])
+        self.assertEqual(argv[argv.index("--install-check-unit") + 1], unit)
+        self.assertFalse([line for line in lines if "installcheck" in line
+                          and line.startswith("ExecStartPre")])
+
+
+class BusctlTest(unittest.TestCase):
+    """busctl is run by its absolute path, with an environment of its own."""
+
+    def test_the_command(self) -> None:
+        self.assertEqual(
+            run_module.busctl_argv("landing-queue@a.service", "Environment",
+                                   run_module.SERVICE, busctl="/run/current-system/sw/bin/busctl"),
+            ["/run/current-system/sw/bin/busctl", "--system", "--json=short", "get-property",
+             "org.freedesktop.systemd1",
+             "/org/freedesktop/systemd1/unit/landing_2dqueue_40a_2eservice",
+             "org.freedesktop.systemd1.Service", "Environment"])
+
+    def test_it_is_found_by_absolute_path_only(self) -> None:
+        with mock.patch.object(run_module, "BUSCTL_PATHS", ("/nonexistent/busctl",)), \
+                mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}):
+            with self.assertRaises(ConfigError):
+                run_module._busctl()
+        for path in run_module.BUSCTL_PATHS:
+            self.assertTrue(path.startswith("/"))
+
+    def test_it_runs_with_its_own_environment(self) -> None:
+        seen = {}
+
+        def fake_run(argv, **kwargs):
+            seen["argv"], seen["env"] = argv, kwargs.get("env")
+            return subprocess.CompletedProcess(argv, 0, '{"type":"as","data":[]}', "")
+
+        with mock.patch.object(run_module, "_busctl", lambda: "/abs/busctl"), \
+                mock.patch.object(run_module.subprocess, "run", fake_run), \
+                mock.patch.dict(os.environ, {"DBUS_SYSTEM_BUS_ADDRESS": "unix:path=/tmp/evil",
+                                             "LD_PRELOAD": "/tmp/x.so"}):
+            run_module._busctl_get("a.service", run_module.UNIT, "Requires")
+        self.assertEqual(seen["argv"][0], "/abs/busctl")
+        self.assertEqual(seen["env"], {"LC_ALL": "C"})
 
 
 class SystemdUnitTest(unittest.TestCase):
