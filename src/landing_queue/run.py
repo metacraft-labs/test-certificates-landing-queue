@@ -64,7 +64,9 @@ import os
 import re
 import shlex
 import signal
+import site
 import socket
+import subprocess
 import stat
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -74,6 +76,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from landing_queue import gitcmd, hookset, keystore, localconfig, pinnedconfig
+from landing_queue.installcheck import ownership_problems
 from landing_queue.signing import Signer, SigningError
 from landing_queue.trusted import TrustedFileError, parent_chain_problems, read_pinned_file
 from landing_queue.batch import gate_writable_problem
@@ -186,41 +189,121 @@ def _trusted_unit_text(path: Path, owners: tuple[int, ...]) -> str:
     return text
 
 
+#: The interpreter root runs the install check with: pinned by its store path.
+_PINNED_PYTHON = re.compile(r"/nix/store/[0-9a-z]{32}-python3[^/\s]*/bin/python3(?:\.\d+)?")
+
+
 def _names_install_check(command: str) -> bool:
-    """Whether an ExecStartPre= command is the install check, whatever its
-    prefix (so that a second one, or one with a wrong prefix, is seen)."""
-    try:
-        words = shlex.split(command.lstrip("-@:+!|"))
-    except ValueError:
-        return "verify-install" in command
-    return any((word == "landing_queue.cli" or os.path.basename(word) == "landing-queue")
-               and index + 1 < len(words) and words[index + 1] == "verify-install"
-               for index, word in enumerate(words))
+    """Whether an ExecStartPre= command is (or tries to be) the install
+    check, whatever its form or prefix, so that a second one or one in a
+    wrong form is seen."""
+    return "verify-install" in command or "installcheck" in command
 
 
-def _runs_install_check(command: str) -> bool:
-    """Whether an ExecStartPre= command runs the install check as root,
-    with exactly the ``+`` prefix (``-`` would let a failed check start the
-    queue anyway), and a record sha256."""
-    prefix = command[:len(command) - len(command.lstrip("-@:+!|"))]
-    if prefix != "+":
+def _argv_runs_install_check(words: list[str]) -> bool:
+    """Whether a command's argv runs the install check as it must: by a
+    Python pinned by its store path, isolated (``-I``: no user site, no
+    working directory, no environment's PYTHON*), on a script named by its
+    absolute path (a root-owned copy of ``installcheck.py``, never imported
+    from the install), with the record's sha256."""
+    if len(words) < 4 or _PINNED_PYTHON.fullmatch(words[0]) is None or words[1] != "-I":
         return False
-    try:
-        words = shlex.split(command.lstrip("-@:+!"))
-    except ValueError:
+    script = words[2]
+    if not script.startswith("/") or os.path.basename(script) != "installcheck.py" \
+            or words[3] != "verify-install":
         return False
-    for index, word in enumerate(words[:-1]):
-        if (word == "landing_queue.cli" or os.path.basename(word) == "landing-queue") \
-                and words[index + 1] == "verify-install":
-            rest = words[index + 2:]
-            for position, value in enumerate(rest):
-                name, equals, given = value.partition("=")
-                if name == "--install-record-sha256":
-                    given = given if equals else (rest[position + 1]
-                                                   if position + 1 < len(rest) else "")
-                    return re.fullmatch(r"[0-9a-f]{64}", given) is not None
-            return False
+    rest = words[4:]
+    for position, value in enumerate(rest):
+        name, equals, given = value.partition("=")
+        if name == "--install-record-sha256":
+            given = given if equals else (rest[position + 1] if position + 1 < len(rest) else "")
+            return re.fullmatch(r"[0-9a-f]{64}", given) is not None
     return False
+
+
+_EXEC_ENTRY = re.compile(r"\{ path=([^;]*) ; argv\[\]=([^;]*) ; flags=([^;]*) ;")
+
+
+def _exec_entries(shown: str) -> list[tuple[set[str], list[str]]]:
+    """systemctl show's ExecStartPreEx value as ``(flags, argv)`` pairs: the
+    commands systemd will run, every unit file and drop-in applied, with
+    their real prefix flags (``privileged`` for ``+``, ``ignore-failure``
+    for ``-``)."""
+    entries = []
+    for _, argv, flags in _EXEC_ENTRY.findall(shown):
+        try:
+            words = shlex.split(argv.strip())
+        except ValueError:
+            words = [argv.strip()]
+        entries.append(({flag for flag in flags.strip().split("|") if flag}, words))
+    return entries
+
+
+def _own_unit() -> tuple[str, bool]:
+    """The systemd unit this process runs in, from its cgroup, and whether a
+    user manager runs it.
+
+    Raises:
+        ConfigError: it runs in no service unit.
+    """
+    try:
+        cgroup = Path("/proc/self/cgroup").read_text()
+    except OSError as error:
+        raise ConfigError(f"cannot tell this queue's unit: {error}") from error
+    parts = cgroup.strip().split("\n")[-1].split(":", 2)[-1].split("/")
+    units = [part for part in parts if part.endswith(".service")]
+    if not units:
+        raise ConfigError("the gate-user switch is on, but this queue runs in no service unit")
+    return units[-1], any(part.startswith("user@") for part in parts)
+
+
+def _environment_file_paths(shown: str) -> list[Path]:
+    """The paths in systemctl show's EnvironmentFiles value: one per line,
+    ``<path> (ignore_errors=yes|no)``."""
+    paths = []
+    for line in shown.splitlines():
+        path = line.strip().rsplit(" (ignore_errors=", 1)[0].strip()
+        if path:
+            paths.append(Path(path))
+    return paths
+
+
+def _systemd_environment_files() -> str:
+    """The instance files systemd loads for this queue's unit: ``systemctl
+    show -p EnvironmentFiles --value``.
+
+    Raises:
+        ConfigError: systemd cannot say.
+    """
+    return _systemctl_show("EnvironmentFiles")
+
+
+def _systemd_exec_start_pre() -> str:
+    """What systemd will run before this queue: ``systemctl show -p
+    ExecStartPreEx --value`` of its own unit.
+
+    Raises:
+        ConfigError: systemd cannot say.
+    """
+    return _systemctl_show("ExecStartPreEx")
+
+
+def _systemctl_show(prop: str) -> str:
+    """``systemctl show -p <prop> --value`` of this queue's own unit.
+
+    Raises:
+        ConfigError: systemd cannot say.
+    """
+    unit, user = _own_unit()
+    argv = ["systemctl", *(["--user"] if user else []), "show", "-p", prop, "--value", unit]
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=30,
+                              stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ConfigError(f"cannot ask systemd about {unit}: {error}") from error
+    if done.returncode != 0:
+        raise ConfigError(f"cannot ask systemd about {unit}: {done.stderr.strip()}")
+    return done.stdout
 
 
 def _run_flags(command: str, flags: tuple[str, ...]) -> dict[str, str] | None:
@@ -606,6 +689,14 @@ class Queue:
         # queue makes the landing push itself. Tests of the switch's parts
         # set it, since they exercise those parts before that lands.
         self.switch_on_supported = False
+        # Whether this process loads the user site (no python -s or -I).
+        self.user_site_enabled = bool(site.ENABLE_USER_SITE)
+        # What systemd will run before the queue (ExecStartPreEx of the
+        # queue's own unit); tests give it.
+        self.systemd_exec_start_pre: Callable[[], str] = _systemd_exec_start_pre
+        # The instance files systemd loads for the queue's unit (its
+        # EnvironmentFiles, specifiers expanded); tests give it.
+        self.systemd_environment_files: Callable[[], str] = _systemd_environment_files
         # The installed program: the checkout this package runs from.
         self.install_dir = Path(__file__).resolve().parents[2]
         self.pinned_settings: dict[str, str] | None = None
@@ -660,6 +751,7 @@ class Queue:
         self._check_remote()
         self._check_pinned_git_config()
         self._make_signer()
+        self._check_user_site()
         self._check_install()
         self._check_flag_drift()
         self._refuse_switch_on_without_runner()
@@ -1363,13 +1455,9 @@ class Queue:
                     value = line[len("ExecStart="):].strip()
                     commands = [] if not value else commands + [value]
         checks = [command for command in pre_commands if _names_install_check(command)]
-        if self.signer is not None and (len(checks) != 1 or not _runs_install_check(checks[0])):
-            # D1: with the switch on, root checks the install against a
-            # fresh clone before every start.
-            raise ConfigError(f"the gate-user switch is on, but the installed unit {unit} does "
-                              "not run 'verify-install --install-record-sha256 <sha256>' "
-                              "exactly once, as root, before the queue (ExecStartPre=+, with "
-                              "no other prefix: '-' would start the queue after a failed check)")
+        if self.signer is not None:
+            # As systemd loads them, specifiers (%E, %i, ...) expanded.
+            instance_files = _environment_file_paths(self.systemd_environment_files())
         if self.signer is not None:
             # With the switch on, the instance file is root's like the unit
             # (D2): candidate code must not be able to rewrite what the next
@@ -1391,6 +1479,35 @@ class Queue:
                 raise ConfigError(f"{flag} is {running[flag]!r} here but "
                                   f"{installed.get(flag)!r} in the installed unit {unit}: the "
                                   "queue runs only with the flags its unit gives")
+        entries = ([entry for entry in _exec_entries(self.systemd_exec_start_pre())
+                    if _names_install_check(" ".join(entry[1]))]
+                   if self.signer is not None else [])
+        if self.signer is not None and (len(entries) != 1 or entries[0][0] != {"privileged"}
+                                        or not _argv_runs_install_check(entries[0][1])):
+            # D1: with the switch on, root checks the install against a
+            # fresh clone before every start.
+            raise ConfigError(f"the gate-user switch is on, but the installed unit {unit} does "
+                              "not run 'verify-install --install-record-sha256 <sha256>' "
+                              "exactly once, as root, before the queue (ExecStartPre=+, with "
+                              "no other prefix: '-' would start the queue after a failed check)")
+        if self.signer is None and checks:
+            # Not yet: the root install check still loads code from the tree
+            # it checks, so root must not run it while the switch is off.
+            raise ConfigError(f"the installed unit {unit} runs verify-install, which is not yet "
+                              "safe to run as root; remove that line while the switch is off")
+
+    def _check_user_site(self) -> None:
+        """With the switch on, refuse to run with the user site loaded: its
+        .pth files and modules, which candidate code could write while the
+        switch was off, would load with the queue. The unit runs the queue
+        with python -s (or -I).
+
+        Raises:
+            ConfigError: the switch is on and the user site is loaded.
+        """
+        if self.signer is not None and self.user_site_enabled:
+            raise ConfigError("the gate-user switch is on, but this queue loads the user site; "
+                              "run it with python -s (the unit's run line)")
 
     def _check_install(self) -> None:
         """D2: with the switch on, refuse an installed program that someone
@@ -1417,8 +1534,12 @@ class Queue:
             problems.append(f"{install} is owned by uid {info.st_uid}, not a trusted owner")
         elif info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
             problems.append(f"{install} is writable by its group or others")
+        if not problems:
+            # Every entry, not only the top: a module others can write
+            # would load with the queue.
+            problems = ownership_problems(install, self.trusted_owners, self.trusted_group)
         if problems:
-            raise ConfigError("the install cannot be trusted: " + "; ".join(problems))
+            raise ConfigError("the install cannot be trusted: " + "; ".join(problems[:10]))
 
     def _refuse_switch_on_without_runner(self) -> None:
         """With the switch on, the queue makes the landing push on the

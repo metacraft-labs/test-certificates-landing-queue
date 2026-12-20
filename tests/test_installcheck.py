@@ -27,12 +27,12 @@ COMMIT = "0123456789abcdef0123456789abcdef01234567"
 
 class ParseRecordTest(unittest.TestCase):
     def good(self) -> str:
-        return (f"commit={COMMIT}\nremote=https://github.com/org/repo.git\n"
+        return (f"commit={COMMIT}\nremote=https://github.com/org/repo\n"
                 "ref=refs/heads/agents\n")
 
     def test_the_strict_form_parses(self) -> None:
         record = parse_record(self.good().encode())
-        self.assertEqual(record, Record(COMMIT, "https://github.com/org/repo.git",
+        self.assertEqual(record, Record(COMMIT, "https://github.com/org/repo",
                                         "refs/heads/agents", None))
 
     def test_anything_else_refuses(self) -> None:
@@ -42,8 +42,11 @@ class ParseRecordTest(unittest.TestCase):
                      good.replace("\n", "\r\n"), good.replace("ref=", "branch="),
                      good.replace("https://", "http://"),
                      good.replace("https://", "https://user@"),
-                     good.replace("repo.git", "repo.git?x=1"),
-                     good.replace("repo.git", "repo.git#f"),
+                     good.replace("org/repo", "org/repo?x=1"),
+                     good.replace("org/repo", "org/repo#f"),
+                     good.replace("org/repo", "org/repo.git"),
+                     good.replace("github.com", "GitHub.com"),
+                     good.replace("github.com", "github.com:443"),
                      good.replace("refs/heads/agents", "refs/heads/*"),
                      good.replace("refs/heads/agents", "agents"),
                      good.replace(f"commit={COMMIT}\n", ""),
@@ -99,9 +102,12 @@ class VerifyInstallTest(unittest.TestCase):
         with self.assertRaises(InstallCheckError):
             self.verify("0" * 64)
 
-    def test_a_record_that_is_not_the_ref_s_commit_refuses(self) -> None:
-        git(self.scratch.seed("prog"), "commit", "--quiet", "--allow-empty", "-m", "later")
-        git(self.scratch.seed("prog"), "push", "--quiet", "origin", "main")
+    def test_a_tag_that_is_not_the_commit_refuses(self) -> None:
+        seed = self.scratch.seed("prog")
+        git(seed, "commit", "--quiet", "--allow-empty", "-m", "later")
+        git(seed, "tag", "v2")
+        git(seed, "push", "--quiet", "origin", "v2")
+        self.write_record(self.commit, ref="refs/tags/v2")
         with self.assertRaises(InstallCheckError) as caught:
             self.verify()
         self.assertIn("ls-remote", str(caught.exception))
@@ -130,12 +136,63 @@ class VerifyInstallTest(unittest.TestCase):
         (self.install / "src" / "main.py").unlink()
         (self.install / "src" / "main.py").symlink_to(target)
 
-    def test_the_clone_reads_no_queue_configuration(self) -> None:
-        # A planted replace ref in the install's own repository cannot make
-        # the check read a candidate's bytes: it never reads that repository.
-        git(self.install, "replace", "-f", self.commit, git(self.install, "commit-tree",
-            git(self.install, "rev-parse", f"{self.commit}^{{tree}}"), "-m", "x"))
+    def test_an_entry_others_can_change_refuses(self) -> None:
+        for make in (lambda: (self.install / "src" / "main.py").chmod(0o664),
+                     lambda: (self.install / "src").chmod(0o777),
+                     lambda: os.link(self.install / "src" / "main.py",
+                                     self.scratch.root / "outside-link")):
+            with self.subTest(make=make):
+                shutil.rmtree(self.install)
+                outside = self.scratch.root / "outside-link"
+                if outside.exists():
+                    outside.unlink()
+                self.install = self.scratch.clone("prog", self.scratch.root / "install")
+                make()
+                with self.assertRaises(InstallCheckError) as caught:
+                    self.verify()
+                self.assertIn("install", str(caught.exception))
+
+    def test_a_work_root_others_can_write_refuses(self) -> None:
+        self.work.chmod(0o777)
+        with self.assertRaises(InstallCheckError) as caught:
+            self.verify()
+        self.assertIn("work root", str(caught.exception))
+
+    def test_a_git_others_can_change_refuses(self) -> None:
+        planted = self.scratch.root / "bin" / "git"
+        planted.parent.mkdir()
+        shutil.copy2(os.path.realpath(shutil.which("git")), planted)
+        planted.chmod(0o777)
+        with self.assertRaises(InstallCheckError) as caught:
+            verify_install(self.install, self.record, self.digest, self.work, planted,
+                           owners=(0, os.getuid()), group=os.getgid(), allow_file_remote=True)
+        self.assertIn("git", str(caught.exception))
+
+    def test_an_annotated_tag_is_its_commit(self) -> None:
+        seed = self.scratch.seed("prog")
+        git(seed, "tag", "-a", "v1", "-m", "release", self.commit)
+        git(seed, "push", "--quiet", "origin", "v1")
+        self.write_record(self.commit, ref="refs/tags/v1")
         self.verify()
+
+    def test_a_branch_that_moved_on_still_holds_the_commit(self) -> None:
+        # After a landing the branch is ahead of the install's commit: the
+        # commit must be in it, not be its tip.
+        seed = self.scratch.seed("prog")
+        git(seed, "commit", "--quiet", "--allow-empty", "-m", "landed later")
+        git(seed, "push", "--quiet", "origin", "main")
+        self.verify()
+
+    def test_a_commit_not_on_the_branch_refuses(self) -> None:
+        seed = self.scratch.seed("prog")
+        git(seed, "checkout", "--quiet", "--orphan", "other")
+        git(seed, "commit", "--quiet", "--allow-empty", "-m", "elsewhere")
+        stray = git(seed, "rev-parse", "HEAD")
+        git(seed, "push", "--quiet", "origin", "other")
+        self.write_record(stray)
+        with self.assertRaises(InstallCheckError) as caught:
+            self.verify()
+        self.assertIn("is not in refs/heads/main", str(caught.exception))
 
     def credential(self, mode: int = 0o600) -> tuple[Path, str]:
         token = "test" + "-read-" + "z" * 20
@@ -158,6 +215,32 @@ class VerifyInstallTest(unittest.TestCase):
             self.verify()
         self.assertIn("mode", str(caught.exception))
 
+    def test_the_credential_reaches_git_only_through_the_environment(self) -> None:
+        # subprocess.run in the module is wrapped by a spy (the one mock
+        # here): a file:// remote ignores the header, so what git is given
+        # is observed directly.
+        import base64
+        from unittest import mock
+
+        from landing_queue import installcheck
+
+        _, token = self.credential()
+        header = base64.b64encode(b"x-access-token:" + token.encode()).decode()
+        calls = []
+        real = installcheck.subprocess.run
+
+        def spy(argv, **kwargs):
+            calls.append((list(argv), dict(kwargs.get("env") or {})))
+            return real(argv, **kwargs)
+
+        with mock.patch.object(installcheck.subprocess, "run", spy):
+            self.verify()
+        self.assertTrue(calls)
+        for argv, env in calls:
+            self.assertFalse(any(token in word or header in word for word in argv), argv)
+            self.assertEqual(env.get("GIT_CONFIG_KEY_0"), "http.extraHeader")
+            self.assertEqual(env.get("GIT_CONFIG_VALUE_0"), f"Authorization: Basic {header}")
+
     def test_the_credential_never_appears_in_a_refusal(self) -> None:
         _, token = self.credential()
         self.remote = (self.scratch.root / "no-such-remote.git").as_uri()
@@ -165,6 +248,44 @@ class VerifyInstallTest(unittest.TestCase):
         with self.assertRaises(InstallCheckError) as caught:
             self.verify()
         self.assertNotIn(token, str(caught.exception))
+
+
+class StandaloneTest(unittest.TestCase):
+    """Root runs the install check as a single, self-contained script it
+    keeps outside the install (python -I), so it never loads code from the
+    tree it checks."""
+
+    SOURCE = Path(__file__).resolve().parents[1] / "src" / "landing_queue" / "installcheck.py"
+
+    def test_it_imports_nothing_of_the_queue(self) -> None:
+        import ast
+
+        tree = ast.parse(self.SOURCE.read_text())
+        names = [alias.name for node in ast.walk(tree) if isinstance(node, ast.Import)
+                 for alias in node.names]
+        names += [node.module or "" for node in ast.walk(tree)
+                  if isinstance(node, ast.ImportFrom)]
+        self.assertEqual([name for name in names if name.startswith("landing_queue")], [])
+
+    def test_a_copy_runs_isolated_and_refuses_an_untrusted_record(self) -> None:
+        import sys
+
+        directory = Path(tempfile.mkdtemp(prefix="landing-queue-standalone-"))
+        self.addCleanup(shutil.rmtree, directory, True)
+        copy = directory / "installcheck.py"
+        shutil.copy2(self.SOURCE, copy)
+        record = directory / "install.record"
+        record.write_text(f"commit={COMMIT}\nremote=https://h.example/r.git\nref=refs/heads/m\n")
+        done = subprocess.run(
+            [sys.executable, "-I", str(copy), "verify-install", "--install", str(directory),
+             "--record", str(record), "--install-record-sha256", "0" * 64,
+             "--work-root", str(directory), "--git", shutil.which("git")],
+            capture_output=True, text=True, cwd="/")
+        # Refused (only root is trusted there), with the reason and no
+        # traceback; which check speaks first is not the point.
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("landing-queue verify-install:", done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
 
 
 if __name__ == "__main__":

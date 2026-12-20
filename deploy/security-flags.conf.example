@@ -16,17 +16,25 @@
 # pin flags (the switch on) refuses, saying so. Leave those two lines out
 # for now; --managed-hooks works today.
 [Service]
+# NOT YET: the install check below still loads its own code from the tree it
+# checks, so root must not run it; a queue started with it refuses. Leave it
+# commented out until the queue says otherwise.
+#
 # With the switch on, root first checks that the install is exactly the
-# recorded commit of its remote, from a fresh clone (-B: root writes no
-# bytecode into the install, which would then differ from the commit).
-ExecStartPre=+/usr/bin/env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=${LANDING_PROGRAM}/src ${LANDING_PYTHON} -B -m landing_queue.cli verify-install \
-    --install ${LANDING_PROGRAM} \
-    --record /etc/landing-queue/install.record \
-    --install-record-sha256 <the install record's sha256> \
-    --work-root /var/lib/landing-queue-root \
-    --git <the pinned git, by store path>
+# recorded commit of its remote, from a fresh clone. Root runs a root-owned
+# copy of src/landing_queue/installcheck.py from that commit, with a Python
+# pinned by its store path and -I (no user site, no working directory, no
+# PYTHON* variables), so it loads nothing from the tree it checks.
+#WorkingDirectory=/
+#ExecStartPre=+/nix/store/<hash>-python3-<version>/bin/python3 -I /var/lib/landing-queue-root/installcheck.py verify-install \
+#    --install ${LANDING_PROGRAM} \
+#    --record /etc/landing-queue/install.record \
+#    --install-record-sha256 <the install record's sha256> \
+#    --work-root /var/lib/landing-queue-root/work \
+#    --git <the pinned git, by store path>
 ExecStart=
-ExecStart=/usr/bin/env PYTHONPATH=${LANDING_PROGRAM}/src ${LANDING_PYTHON} -m landing_queue.cli run \
+# -s: the queue loads no user site (a switch-on start refuses otherwise).
+ExecStart=/usr/bin/env PYTHONPATH=${LANDING_PROGRAM}/src ${LANDING_PYTHON} -s -m landing_queue.cli run \
     --managed-hooks /etc/landing-queue/managed-hooks \
     --pinned-git-config /etc/landing-queue/gitconfig \
     --pinned-git-config-sha256 <the pinned configuration's sha256> \
