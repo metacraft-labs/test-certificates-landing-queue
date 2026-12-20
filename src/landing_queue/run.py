@@ -1963,6 +1963,12 @@ class Queue:
             outcome: GateOutcome | None = None
             try:
                 outcome = step(tip, base)
+                if outcome.detail == "signing":
+                    # The queue could not sign its own commit: it alerts,
+                    # though after candidate code it counts only as no
+                    # verdict (which never stops the queue).
+                    self._alert("signing", f"the queue could not sign its own commit "
+                                           f"({outcome.kind}): {outcome.message}")
                 if outcome.kind == LANDED and outcome.landed_tip:
                     # The derived paths were regenerated: the commit on the
                     # landing branch is the amended tip, which the settle

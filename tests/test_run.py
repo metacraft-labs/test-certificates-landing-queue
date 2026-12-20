@@ -1904,3 +1904,26 @@ class SwitchOnRefusedTest(PinnedGitConfigStartTest):
 
     def test_a_start_with_the_switch_off_is_unaffected(self) -> None:
         self.queue().start()
+
+
+class SigningFailureAlertTest(LoopFixture):
+    """A gate that ends because the queue could not sign its own commit
+    alerts, even when, having come after candidate code, it counts only as
+    no verdict."""
+
+    def test_a_signing_failure_alerts(self) -> None:
+        from landing_queue import gate as gate_module
+        from landing_queue.plugin import load_plugin
+
+        queue = self.queue()
+        queue.start()
+        git(self.gate, "fetch", "--quiet", "origin")
+        runner = queue._runner(load_plugin(self.gate, git(self.gate, "rev-parse", "origin/main")))
+        # A stand-in step (the only stand-in here): the outcome of a step
+        # whose amend could not be signed, downgraded after candidate code.
+        failed = gate_module.GateOutcome(gate_module.NO_VERDICT, "signing",
+                                         "the regeneration amend could not be signed")
+        before = len(self.logged)
+        queue._gate(runner, lambda tip, base: failed)("a" * 40, "b" * 40)
+        self.assertTrue(any("could not sign" in line for line in self.logged[before:]),
+                        self.logged[before:])
