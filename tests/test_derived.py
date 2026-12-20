@@ -895,6 +895,14 @@ class SignedRegenerationTest(StepRegenerationTest):
         for commit in git(self.gate, "rev-list", "--first-parent", f"{base}..{landed}").split():
             signer.verify(self.gate, commit)
 
+    def test_an_unsigned_queue_commit_is_refused_before_the_push(self) -> None:
+        a = self.candidate("a", {"tests/a_test": "a\n"})
+        base = self.base()
+        batch = self.build([a])
+        outcome = self.step(batch.tip, base, signer=self.signer())
+        self.assertNotEqual(outcome.kind, LANDED, outcome)
+        self.assertEqual(git(self.origin, "rev-parse", "main"), base)
+
     def test_a_signing_failure_on_the_amend_lands_nothing(self) -> None:
         a = self.candidate("a", {"tests/a_test": "a\n"})
         b = self.candidate("b", {"tests/b_test": "b\n"}, 1)

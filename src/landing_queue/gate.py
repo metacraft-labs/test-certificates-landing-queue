@@ -1038,6 +1038,32 @@ def _push(
     raise AssertionError("unreachable")
 
 
+def _unverified_queue_commits(request: StepRequest) -> list[str]:
+    """With a signer (the switch on), why the queue's own commits on the
+    way from the base to the tip do not all verify against the pinned key;
+    empty when they do, or when there is no signer.
+
+    The batch's first-parent history from ``base`` to ``tip`` is the
+    queue's: its merges and its regeneration amend. The fast path's
+    ``verified`` mode lands a candidate's own tip, so it is not checked
+    here.
+    """
+    if request.signer is None or request.mode == "verified":
+        return []
+    try:
+        commits = gitcmd.git(request.checkout, "rev-list", "--first-parent",
+                             f"{request.base}..{request.tip}").split()
+    except gitcmd.GitError as error:
+        return [f"cannot list the queue's commits: {error}"]
+    problems = []
+    for commit in commits:
+        try:
+            request.signer.verify(request.checkout, commit)
+        except SigningError as error:
+            problems.append(str(error))
+    return problems
+
+
 def _push_once(
     request: StepRequest,
     settings: GateSettings,
@@ -1053,7 +1079,10 @@ def _push_once(
     if problems:
         return GateOutcome(QUEUE_ERROR, "push", "the gate checkout is not as the queue "
                            "left it", lines=tuple(problems))
-
+    unverified = _unverified_queue_commits(request)
+    if unverified:
+        return GateOutcome(QUEUE_ERROR, "push", "a commit the queue made does not verify "
+                           "against its pinned signing key", lines=tuple(unverified))
     # The pinned hooks directory: a check cannot switch the pre-push gate
     # off by pointing core.hooksPath elsewhere.
     argv = ["git", "-c", f"core.hooksPath={hooks}", "push", "--porcelain",
