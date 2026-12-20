@@ -699,6 +699,18 @@ class ExecuteTest(Fixture):
             gaterun.execute(self.config, other, self.host)
         self.assertEqual(len(self.ran), ran)
 
+    def test_a_root_file_is_never_written_over(self) -> None:
+        # O_EXCL: a verdict or event file that appeared after the runs-once
+        # check (even one writable, where truncating it would succeed) is
+        # refused, never replaced.
+        verdicts = self.root / "exchange/verdict"
+        existing = verdicts / ID
+        existing.write_text("theirs\n")
+        existing.chmod(0o644)
+        with self.assertRaises(GateRunError):
+            gaterun.write_root_file(verdicts, ID, b"ours\n", self.host)
+        self.assertEqual(existing.read_text(), "theirs\n")
+
     def test_a_lingering_gate_user_refuses(self) -> None:
         self.commands()
         (self.root / "linger").mkdir()
@@ -862,6 +874,13 @@ class MainTest(Fixture):
 
 
     def test_sigterm_ends_the_service_and_leaves_a_refused_verdict(self) -> None:
+        self.interrupted_by(signal.SIGTERM)
+
+    def test_sighup_ends_the_service_and_leaves_a_refused_verdict(self) -> None:
+        # sudo forwards SIGHUP too.
+        self.interrupted_by(signal.SIGHUP)
+
+    def interrupted_by(self, sig: int) -> None:
         path, digest = self.write_config()
         self.commands()
         cgroup = self.root / "cgroup" / gaterun.unit_name(ID)
@@ -873,8 +892,8 @@ class MainTest(Fixture):
             pid = self.root / "proc/4242"
             pid.mkdir()
             (pid / "status").write_text(f"Uid:\t{GATE_UID}\t{GATE_UID}\t{GATE_UID}\t{GATE_UID}\n")
-            os.kill(os.getpid(), signal.SIGTERM)
-            self.fail("SIGTERM did not interrupt the runner")
+            os.kill(os.getpid(), sig)
+            self.fail(f"{sig} did not interrupt the runner")
 
         def sleep(_):
             if (cgroup / "cgroup.kill").exists():
@@ -882,11 +901,18 @@ class MainTest(Fixture):
 
         self.host.run_service = interrupted
         self.host.sleep = sleep
-        # A handler of the test's own, which main must put back.
-        before = signal.signal(signal.SIGTERM, signal.SIG_DFL)
-        self.addCleanup(signal.signal, signal.SIGTERM, before)
-        sentinel = signal.default_int_handler
-        signal.signal(signal.SIGTERM, sentinel)
+        # A handler of the test's own, which main must put back. It only
+        # records the signal and returns: were main to leave it in place,
+        # the signal would not interrupt the runner, and the service fake
+        # above fails the test.
+        before = signal.signal(sig, signal.SIG_DFL)
+        self.addCleanup(signal.signal, sig, before)
+        seen: list[int] = []
+
+        def sentinel(signum, frame) -> None:
+            seen.append(signum)
+
+        signal.signal(sig, sentinel)
         before = sentinel
         self.assertEqual(gaterun.main(["--config", str(path), "--config-sha256", digest, "run",
                                        ID], self.host), 2)
@@ -894,7 +920,8 @@ class MainTest(Fixture):
         self.assertFalse((self.root / "proc/4242").exists())
         self.assertIn(" refused check - ", self.verdict())
         self.assertFalse(list((self.root / "exchange/args").iterdir()))
-        self.assertIs(signal.getsignal(signal.SIGTERM), before)
+        self.assertIs(signal.getsignal(sig), before)
+        self.assertEqual(seen, [])
 
 
 class KillTest(unittest.TestCase):

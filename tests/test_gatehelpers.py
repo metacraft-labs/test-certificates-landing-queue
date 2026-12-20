@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 from landing_queue import gateexec, gateprobe, gatereset
@@ -144,6 +145,28 @@ class ResetTest(Scratch):
                 self.assertTrue((self.gate / "attempt").is_dir())
                 self.assertFalse((self.gate / "attempt").is_symlink())
                 self.assertTrue((target / "keep").exists())
+
+    def test_a_foreign_directory_that_is_not_empty_refuses_and_is_kept(self) -> None:
+        # A directory at attempt that is not the gate user's is removed only
+        # if empty (rmdir, by name); its contents are never walked or removed.
+        (self.gate / "attempt").mkdir()
+        (self.gate / "attempt" / "keep").write_text("x")
+        real_stat = os.stat
+
+        def stat(path, *args, **kwargs):
+            info = real_stat(path, *args, **kwargs)
+            if path == "attempt" and kwargs.get("dir_fd") is not None:
+                # As another user's: a test cannot make one for real.
+                fields = list(info)
+                fields[4] = os.getuid() + 1
+                return os.stat_result(fields)
+            return info
+
+        with unittest.mock.patch("os.stat", stat), \
+                self.assertRaises(gatereset.ResetError) as caught:
+            gatereset.reset(str(self.gate), [])
+        self.assertIn("planted foreign-dir", str(caught.exception))
+        self.assertTrue((self.gate / "attempt" / "keep").exists())
 
     def test_a_gate_root_that_is_a_link_refuses(self) -> None:
         (self.root / "via").symlink_to(self.gate)

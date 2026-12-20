@@ -137,6 +137,16 @@ class FilesTest(unittest.TestCase):
                     self.read(command_id)
                 path.unlink()
 
+    def test_a_second_line_is_named(self) -> None:
+        # The field checks would refuse a second line too (it joins the last
+        # word), so the refusal is checked to say what is actually wrong.
+        command_id = gatecall.new_id(TIP)
+        nonce = command_id.split("-")[1]
+        good = gaterun.verdict_line("passed", "check", 0, TIP, TREE, nonce)
+        with self.assertRaises(GateCallError) as caught:
+            gatecall.parse_verdict((good + good).encode(), command_id, "check", TREE)
+        self.assertIn("one line", str(caught.exception))
+
     def test_an_untrusted_verdict_is_none(self) -> None:
         command_id = gatecall.new_id(TIP)
         nonce = command_id.split("-")[1]
