@@ -76,7 +76,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from landing_queue import gitcmd, hookset, keystore, localconfig, pinnedconfig
+from landing_queue import gatecall, gitcmd, hookset, keystore, localconfig, pinnedconfig
 from landing_queue.installcheck import ownership_problems
 from landing_queue.signing import Signer, SigningError
 from landing_queue.trusted import TrustedFileError, parent_chain_problems, read_pinned_file
@@ -435,6 +435,12 @@ class InstanceConfig:
             with it, each repository's hooks directory must hold exactly
             its managed set before every ref move; without it that check is
             off, and the queue says so at start and in its status.
+        gate_runner: The root runner's launcher, the one command the sudo
+            rule lets the queue's user run as root, and
+        gate_exchange: the runner's exchange directory, where root writes
+            its verdicts. Both from the unit's argv only (``run
+            --gate-runner``, ``--gate-exchange``), like the pins; the switch
+            on needs them.
         keys: The queue's registered-key store for the certificate fast path
             (``LANDING_KEYS``; ``registered-keys.toml`` in the state
             directory). It must lie outside the gate checkout and the
@@ -462,6 +468,8 @@ class InstanceConfig:
     pinned_git_config: Path | None = None
     pinned_git_config_sha256: str | None = None
     signing_key_sha256: str | None = None
+    gate_runner: Path | None = None
+    gate_exchange: Path | None = None
 
     @property
     def keys_path(self) -> Path:
@@ -756,6 +764,9 @@ class Queue:
         # The instance files systemd loads for the queue's unit (its
         # EnvironmentFiles, specifiers expanded); tests give it.
         self.systemd_environment_files: Callable[[], str] = _systemd_environment_files
+        # The access probe through the root runner (switch on); tests give
+        # it. None: the real one, through sudo.
+        self.gate_probe: Callable[[], tuple[gatecall.Verdict, str]] | None = None
         # The installed program: the checkout this package runs from.
         self.install_dir = Path(__file__).resolve().parents[2]
         self.pinned_settings: dict[str, str] | None = None
@@ -813,6 +824,7 @@ class Queue:
         self._check_user_site()
         self._check_install()
         self._check_flag_drift()
+        self._probe_gate_access()
         self._refuse_switch_on_without_runner()
         self._status["hooks_check"] = (
             f"on: {self.config.managed_hooks}" if self.manifest is not None
@@ -1458,7 +1470,7 @@ class Queue:
     #: The security flags of ``run`` whose running values must be the
     #: installed unit's.
     PINNED_FLAGS = ("--pinned-git-config", "--pinned-git-config-sha256", "--managed-hooks",
-                    "--signing-key-sha256")
+                    "--signing-key-sha256", "--gate-runner", "--gate-exchange")
 
     def _check_flag_drift(self) -> None:
         """Refuse to start when the running security flags differ from the
@@ -1532,7 +1544,11 @@ class Queue:
                    "--pinned-git-config-sha256": self.config.pinned_git_config_sha256,
                    "--managed-hooks": (str(self.config.managed_hooks)
                                        if self.config.managed_hooks else None),
-                   "--signing-key-sha256": self.config.signing_key_sha256}
+                   "--signing-key-sha256": self.config.signing_key_sha256,
+                   "--gate-runner": (str(self.config.gate_runner)
+                                     if self.config.gate_runner else None),
+                   "--gate-exchange": (str(self.config.gate_exchange)
+                                       if self.config.gate_exchange else None)}
         for flag in self.PINNED_FLAGS:
             if installed.get(flag) != running[flag]:
                 raise ConfigError(f"{flag} is {running[flag]!r} here but "
@@ -1603,6 +1619,48 @@ class Queue:
             problems = ownership_problems(install, self.trusted_owners, self.trusted_group)
         if problems:
             raise ConfigError("the install cannot be trusted: " + "; ".join(problems[:10]))
+
+    def _probe_gate_access(self) -> None:
+        """With the switch on, ask the root runner for the access probe
+        before anything else is trusted to it: as the gate user, it tries
+        to read, write and search every path the queue protects (the
+        signing key, the queue's home, state, record store, instance file,
+        pinned configuration). The start refuses unless its verdict, read
+        and bound to this call as any gate verdict is, says every one is
+        closed. It runs before the start's other refusals that concern the
+        runner, so that a host whose permissions are wrong says so first.
+
+        Raises:
+            ConfigError: the runner is not configured, gave no verdict, or
+                the probe found a path open to the gate user.
+        """
+        if self.signer is None:
+            return
+        probe = self.gate_probe
+        if probe is None:
+            if self.config.gate_runner is None or self.config.gate_exchange is None:
+                raise ConfigError("the gate-user switch is on, but run is not given "
+                                  "--gate-runner and --gate-exchange: the access probe and the "
+                                  "gate run only through the root runner")
+            commands = self.config.state_dir / "commands"
+            try:
+                self.config.state_dir.mkdir(parents=True, exist_ok=True)
+                commands.mkdir(mode=0o700, exist_ok=True)
+            except OSError as error:
+                raise ConfigError(f"cannot make {commands}: {error}") from error
+            probe = gatecall.Caller(self.config.gate_runner, self.config.state_dir,
+                                    self.config.gate_exchange).probe
+        try:
+            verdict, said = probe()
+        except gatecall.GateCallError as error:
+            raise ConfigError(f"the gate-user switch is on, but the access probe gave no "
+                              f"verdict: {error}") from error
+        if verdict.outcome != "passed":
+            shown = "; ".join(line.strip() for line in said.splitlines()[-10:] if line.strip())
+            raise ConfigError(f"the gate user can reach what the queue protects: the access "
+                              f"probe's verdict is {verdict.outcome}"
+                              + (f" (it said: {shown})" if shown else ""))
+        self._log("the access probe passed: the gate user can reach none of the protected paths")
 
     def _refuse_switch_on_without_runner(self) -> None:
         """With the switch on, the queue makes the landing push on the

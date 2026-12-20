@@ -1515,6 +1515,8 @@ class PinnedGitConfigStartTest(LoopFixture):
         queue.systemd_exec_start_pre = lambda: GOOD_SYSTEMD_PRE
         # And the instance files it would load: none here.
         queue.systemd_environment_files = lambda: NO_ENVIRONMENT_FILES
+        # The access probe, through the root runner: every path closed.
+        queue.gate_probe = lambda: (probe_verdict("passed"), "")
         # A clean install of the test's own, so the test never depends on
         # the modes of the checkout it runs from.
         install = self.root / "clean-install"
@@ -1762,6 +1764,8 @@ class ManagedHooksDriftTest(FlagDriftTest):
         queue.systemd_exec_start_pre = lambda: GOOD_SYSTEMD_PRE
         # And the instance files it would load: none here.
         queue.systemd_environment_files = lambda: NO_ENVIRONMENT_FILES
+        # The access probe, through the root runner: every path closed.
+        queue.gate_probe = lambda: (probe_verdict("passed"), "")
         # A clean install of the test's own, so the test never depends on
         # the modes of the checkout it runs from.
         install = self.root / "clean-install"
@@ -1965,9 +1969,99 @@ class PinnedGitRunsTest(PinnedGitConfigStartTest):
 
 
 
+def probe_verdict(outcome: str):
+    from landing_queue import gatecall
+
+    return gatecall.Verdict(outcome, "probe", 0 if outcome == "passed" else 1,
+                            gatecall.NO_COMMIT, gatecall.NO_COMMIT, "c" * 32, "d" * 64)
+
+
 class SwitchOnRefusedTest(PinnedGitConfigStartTest):
     """Until the queue runs the gate through the root runner, whose verdict
-    its landing push needs, a start with the switch on refuses, saying why."""
+    its landing push needs, a start with the switch on refuses, saying why.
+    The access probe comes first: a host whose permissions let the gate
+    user reach what the queue protects refuses for that reason, and only a
+    host that passes it reaches the "not yet" refusal."""
+
+    def test_a_reachable_protected_path_refuses_for_that_reason(self) -> None:
+        queue = self.pinned_queue()
+        queue.switch_on_supported = False
+        queue.gate_probe = lambda: (probe_verdict("failed"),
+                                    "readable by the gate user: /var/lib/lq/keys/signing\n")
+        with self.assertRaises(ConfigError) as caught:
+            queue.start()
+        message = str(caught.exception)
+        self.assertIn("the gate user can reach what the queue protects", message)
+        self.assertIn("/var/lib/lq/keys/signing", message)
+        self.assertNotIn("does not yet run the gate", message)
+
+    def test_a_passing_probe_reaches_the_not_yet_refusal(self) -> None:
+        queue = self.pinned_queue()
+        queue.switch_on_supported = False
+        asked = []
+        queue.gate_probe = lambda: (asked.append(1), (probe_verdict("passed"), ""))[1]
+        with self.assertRaises(ConfigError) as caught:
+            queue.start()
+        self.assertEqual(asked, [1])
+        self.assertIn("does not yet run the gate through the root runner", str(caught.exception))
+
+    def test_no_probe_verdict_refuses(self) -> None:
+        from landing_queue import gatecall
+
+        def no_verdict():
+            raise gatecall.GateCallError("the runner wrote no verdict for x")
+
+        queue = self.pinned_queue()
+        queue.gate_probe = no_verdict
+        with self.assertRaises(ConfigError) as caught:
+            queue.start()
+        self.assertIn("the access probe gave no verdict", str(caught.exception))
+
+    def test_every_outcome_but_passed_refuses(self) -> None:
+        for outcome in ("failed", "leftover-killed", "refused"):
+            with self.subTest(outcome=outcome):
+                queue = self.pinned_queue()
+                queue.gate_probe = lambda outcome=outcome: (probe_verdict(outcome), "")
+                with self.assertRaises(ConfigError) as caught:
+                    queue.start()
+                self.assertIn(f"verdict is {outcome}", str(caught.exception))
+
+    def test_the_real_probe_needs_the_runner_s_flags(self) -> None:
+        queue = self.pinned_queue()
+        queue.gate_probe = None
+        with self.assertRaises(ConfigError) as caught:
+            queue.start()
+        self.assertIn("--gate-runner and --gate-exchange", str(caught.exception))
+
+    def test_the_real_probe_goes_through_the_runner_s_caller(self) -> None:
+        import dataclasses
+        from landing_queue import gatecall
+
+        queue = self.pinned_queue()
+        queue.gate_probe = None
+        launcher, exchange = Path("/var/lib/lq-root/bin/gaterun"), self.root / "exchange"
+        queue.config = dataclasses.replace(queue.config, gate_runner=launcher,
+                                           gate_exchange=exchange)
+        seen = []
+
+        def probe(caller):
+            seen.append(caller)
+            return probe_verdict("failed"), ""
+
+        with mock.patch.object(gatecall.Caller, "probe", probe), \
+                mock.patch.object(Queue, "_check_flag_drift", lambda self: None):
+            with self.assertRaises(ConfigError) as caught:
+                queue.start()
+        self.assertTrue(seen, str(caught.exception))
+        self.assertEqual((seen[0].launcher, seen[0].state_dir, seen[0].exchange),
+                         (launcher, queue.config.state_dir, exchange))
+        commands = queue.config.state_dir / "commands"
+        self.assertEqual(oct(commands.stat().st_mode & 0o777), "0o700")
+
+    def test_the_switch_off_never_probes(self) -> None:
+        queue = self.queue()
+        queue.gate_probe = lambda: self.fail("probed with the switch off")
+        queue.start()
 
     def test_a_start_with_the_switch_on_refuses(self) -> None:
         queue = self.pinned_queue()

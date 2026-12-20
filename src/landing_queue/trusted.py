@@ -80,9 +80,11 @@ def read_trusted_file(path: Path, *, owners: tuple[int, ...] = (0,), group: int,
 
 
 def read_pinned_file(path: Path, sha256: str | None, *, owners: tuple[int, ...] = (0,),
-                     group: int, mode: int,
+                     group: int, mode: int, single_link: bool = False,
                      _after_read: Callable[[], None] | None = None) -> bytes:
-    """The bytes of the pinned file at ``path``, after every check above.
+    """The bytes of the pinned file at ``path``, after every check above;
+    with ``single_link``, it must also have exactly one link (a second one
+    elsewhere could be a name someone else controls).
 
     ``_after_read`` is a test seam, called between the read and the final
     checks, so a test can swap or rewrite the file at that moment.
@@ -108,6 +110,8 @@ def read_pinned_file(path: Path, sha256: str | None, *, owners: tuple[int, ...] 
         if stat.S_IMODE(before.st_mode) != mode:
             raise TrustedFileError(f"{path} has mode {stat.S_IMODE(before.st_mode):04o}, "
                                    f"not {mode:04o}")
+        if single_link and before.st_nlink != 1:
+            raise TrustedFileError(f"{path} has {before.st_nlink} links, not 1")
         if before.st_size > MAX_BYTES:
             raise TrustedFileError(f"{path} is larger than {MAX_BYTES} bytes")
         data = b""
