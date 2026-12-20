@@ -60,6 +60,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import json
 import os
 import re
 import shlex
@@ -203,16 +204,20 @@ def _names_install_check(command: str) -> bool:
 def _argv_runs_install_check(words: list[str]) -> bool:
     """Whether a command's argv runs the install check as it must: by a
     Python pinned by its store path, isolated (``-I``: no user site, no
-    working directory, no environment's PYTHON*), on a script named by its
-    absolute path (a root-owned copy of ``installcheck.py``, never imported
-    from the install), with the record's sha256."""
-    if len(words) < 4 or _PINNED_PYTHON.fullmatch(words[0]) is None or words[1] != "-I":
+    working directory, no environment's PYTHON*) and without the site
+    module (``-S``: a nixpkgs Python's sitecustomize reads NIX_PYTHONPATH,
+    which ``-I`` keeps and an instance file could set, and runs the .pth
+    files it names), on a script named by its absolute path (a root-owned
+    copy of ``installcheck.py``, never imported from the install), with the
+    record's sha256."""
+    if len(words) < 5 or _PINNED_PYTHON.fullmatch(words[0]) is None \
+            or words[1:3] != ["-I", "-S"]:
         return False
-    script = words[2]
+    script = words[3]
     if not script.startswith("/") or os.path.basename(script) != "installcheck.py" \
-            or words[3] != "verify-install":
+            or words[4] != "verify-install":
         return False
-    rest = words[4:]
+    rest = words[5:]
     for position, value in enumerate(rest):
         name, equals, given = value.partition("=")
         if name == "--install-record-sha256":
@@ -221,81 +226,135 @@ def _argv_runs_install_check(words: list[str]) -> bool:
     return False
 
 
-_EXEC_ENTRY = re.compile(r"\{ path=([^;]*) ; argv\[\]=([^;]*) ; flags=([^;]*) ;")
+def _busctl_value(shown: str, signature: str) -> list:
+    """The value of a ``busctl --json=short get-property`` answer, which must
+    have D-Bus type ``signature``.
+
+    Raises:
+        ConfigError: the answer is not that.
+    """
+    try:
+        answer = json.loads(shown)
+    except ValueError as error:
+        raise ConfigError(f"systemd's answer cannot be read: {error}") from error
+    if not isinstance(answer, dict) or answer.get("type") != signature \
+            or not isinstance(answer.get("data"), list):
+        raise ConfigError(f"systemd's answer is not of type {signature}")
+    return answer["data"]
 
 
-def _exec_entries(shown: str) -> list[tuple[set[str], list[str]]]:
-    """systemctl show's ExecStartPreEx value as ``(flags, argv)`` pairs: the
-    commands systemd will run, every unit file and drop-in applied, with
-    their real prefix flags (``privileged`` for ``+``, ``ignore-failure``
-    for ``-``)."""
+def _strings(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(word, str) for word in value)
+
+
+def _exec_entries(shown: str) -> list[tuple[str, list[str], set[str]]]:
+    """The ExecStartPreEx property as systemd's bus gives it (type
+    ``a(sasasttttuii)``) as ``(path, argv, flags)``: the program systemd
+    executes, the argv it passes (whose first word a ``@`` prefix makes
+    anything), and the prefix flags (``privileged`` for ``+``,
+    ``ignore-failure`` for ``-``), every unit file and drop-in applied.
+    Structured, so no argument text can pose as another entry.
+
+    Raises:
+        ConfigError: an entry is not of that shape.
+    """
     entries = []
-    for _, argv, flags in _EXEC_ENTRY.findall(shown):
-        try:
-            words = shlex.split(argv.strip())
-        except ValueError:
-            words = [argv.strip()]
-        entries.append(({flag for flag in flags.strip().split("|") if flag}, words))
+    for item in _busctl_value(shown, "a(sasasttttuii)"):
+        if not (isinstance(item, list) and len(item) == 10 and isinstance(item[0], str)
+                and _strings(item[1]) and _strings(item[2])):
+            raise ConfigError("systemd's ExecStartPreEx has an entry of another shape")
+        entries.append((item[0], list(item[1]), set(item[2])))
     return entries
 
 
-def _own_unit() -> tuple[str, bool]:
-    """The systemd unit this process runs in, from its cgroup, and whether a
-    user manager runs it.
+def _unit_from_cgroup(cgroup: str) -> str:
+    """The system service unit a process runs in, from its
+    ``/proc/<pid>/cgroup`` (the unified hierarchy's line, ``0::/...``).
 
     Raises:
-        ConfigError: it runs in no service unit.
+        ConfigError: it runs in no service, or under a user manager, where
+            ``+`` gives no root and the drop-ins are the user's own.
+    """
+    lines = [line for line in cgroup.strip().split("\n") if line.startswith("0::")]
+    parts = lines[-1][3:].split("/") if lines else []
+    units = [part for part in parts if part.endswith(".service")]
+    if not units:
+        raise ConfigError("the gate-user switch is on, but this queue runs in no service unit")
+    if any(part.startswith("user@") for part in parts):
+        raise ConfigError(f"the gate-user switch is on, but this queue runs in {units[-1]} "
+                          "under a user manager; it must be a system unit")
+    return units[-1]
+
+
+def _own_unit() -> str:
+    """The system service unit this process runs in (:func:`_unit_from_cgroup`).
+
+    Raises:
+        ConfigError: it cannot be told, or it is not a system unit.
     """
     try:
         cgroup = Path("/proc/self/cgroup").read_text()
     except OSError as error:
         raise ConfigError(f"cannot tell this queue's unit: {error}") from error
-    parts = cgroup.strip().split("\n")[-1].split(":", 2)[-1].split("/")
-    units = [part for part in parts if part.endswith(".service")]
-    if not units:
-        raise ConfigError("the gate-user switch is on, but this queue runs in no service unit")
-    return units[-1], any(part.startswith("user@") for part in parts)
+    return _unit_from_cgroup(cgroup)
+
+
+def _unit_object_path(unit: str) -> str:
+    """systemd's D-Bus object path for ``unit``: every byte but an ASCII
+    letter or digit (and a leading digit) written ``_xx`` in hex, as
+    sd_bus_path_encode does."""
+    label = "".join(
+        char if (char.isascii() and char.isalnum() and not (index == 0 and char.isdigit()))
+        else "".join(f"_{byte:02x}" for byte in char.encode())
+        for index, char in enumerate(unit))
+    return "/org/freedesktop/systemd1/unit/" + (label or "_")
 
 
 def _environment_file_paths(shown: str) -> list[Path]:
-    """The paths in systemctl show's EnvironmentFiles value: one per line,
-    ``<path> (ignore_errors=yes|no)``."""
+    """The paths in the EnvironmentFiles property as systemd's bus gives it
+    (type ``a(sb)``: the path, and whether a missing file is ignored).
+
+    Raises:
+        ConfigError: an entry is not of that shape.
+    """
     paths = []
-    for line in shown.splitlines():
-        path = line.strip().rsplit(" (ignore_errors=", 1)[0].strip()
-        if path:
-            paths.append(Path(path))
+    for item in _busctl_value(shown, "a(sb)"):
+        if not (isinstance(item, list) and len(item) == 2 and isinstance(item[0], str)):
+            raise ConfigError("systemd's EnvironmentFiles has an entry of another shape")
+        paths.append(Path(item[0]))
     return paths
 
 
 def _systemd_environment_files() -> str:
-    """The instance files systemd loads for this queue's unit: ``systemctl
-    show -p EnvironmentFiles --value``.
+    """The instance files systemd loads for this queue's unit, specifiers
+    expanded: its EnvironmentFiles property, as busctl gives it.
 
     Raises:
         ConfigError: systemd cannot say.
     """
-    return _systemctl_show("EnvironmentFiles")
+    return _busctl_property("EnvironmentFiles")
 
 
 def _systemd_exec_start_pre() -> str:
-    """What systemd will run before this queue: ``systemctl show -p
-    ExecStartPreEx --value`` of its own unit.
+    """What systemd will run before this queue: its unit's ExecStartPreEx
+    property, as busctl gives it.
 
     Raises:
         ConfigError: systemd cannot say.
     """
-    return _systemctl_show("ExecStartPreEx")
+    return _busctl_property("ExecStartPreEx")
 
 
-def _systemctl_show(prop: str) -> str:
-    """``systemctl show -p <prop> --value`` of this queue's own unit.
+def _busctl_property(prop: str) -> str:
+    """``busctl --system --json=short get-property`` of a Service property
+    of this queue's own unit, which must be a system unit.
 
     Raises:
-        ConfigError: systemd cannot say.
+        ConfigError: systemd cannot say, or the unit is not a system unit.
     """
-    unit, user = _own_unit()
-    argv = ["systemctl", *(["--user"] if user else []), "show", "-p", prop, "--value", unit]
+    unit = _own_unit()
+    argv = ["busctl", "--system", "--json=short", "get-property", "org.freedesktop.systemd1",
+            _unit_object_path(unit), "org.freedesktop.systemd1.Service", prop]
     try:
         done = subprocess.run(argv, capture_output=True, text=True, timeout=30,
                               stdin=subprocess.DEVNULL)
@@ -1480,15 +1539,19 @@ class Queue:
                                   f"{installed.get(flag)!r} in the installed unit {unit}: the "
                                   "queue runs only with the flags its unit gives")
         entries = ([entry for entry in _exec_entries(self.systemd_exec_start_pre())
-                    if _names_install_check(" ".join(entry[1]))]
+                    if _names_install_check(" ".join([entry[0], *entry[1]]))]
                    if self.signer is not None else [])
-        if self.signer is not None and (len(entries) != 1 or entries[0][0] != {"privileged"}
+        # The program systemd executes is the entry's path; argv[0] is only
+        # what it is told it is called ("@" sets it apart), so they must agree.
+        if self.signer is not None and (len(entries) != 1 or entries[0][2] != {"privileged"}
+                                        or not entries[0][1]
+                                        or entries[0][0] != entries[0][1][0]
                                         or not _argv_runs_install_check(entries[0][1])):
             # D1: with the switch on, root checks the install against a
             # fresh clone before every start.
             raise ConfigError(f"the gate-user switch is on, but the installed unit {unit} does "
-                              "not run 'verify-install --install-record-sha256 <sha256>' "
-                              "exactly once, as root, before the queue (ExecStartPre=+, with "
+                              "not run '<python> -I -S <installcheck.py> verify-install "
+                              "--install-record-sha256 <sha256>' exactly once, as root, before the queue (ExecStartPre=+, with "
                               "no other prefix: '-' would start the queue after a failed check)")
         if self.signer is None and checks:
             # Not yet: the root install check still loads code from the tree
