@@ -929,6 +929,40 @@ class KillTest(unittest.TestCase):
         self.assertEqual(process.wait(timeout=10), -signal.SIGKILL)
 
 
+class KillPathTest(unittest.TestCase):
+    """Root signals a process only through a pidfd whose process's uid it
+    re-read after the open: a pid number could have been reused by another
+    uid's process since the /proc scan."""
+
+    def calls(self) -> list[tuple[str, ast.Call]]:
+        found = []
+        for node in ast.walk(ast.parse(SOURCE.read_text())):
+            if isinstance(node, ast.Call):
+                found.append((ast.unparse(node.func), node))
+        return found
+
+    def test_pidfd_send_signal_is_the_only_kill(self) -> None:
+        names = [name for name, _ in self.calls()]
+        self.assertEqual(names.count("signal.pidfd_send_signal"), 1)
+        for forbidden in ("os.kill", "os.killpg", "signal.pthread_kill", "kill", "killpg"):
+            self.assertNotIn(forbidden, names, forbidden)
+        # The one kill is kill_if_uid's, after the pidfd is opened and the
+        # uid re-read through /proc/<pid>/status.
+        function = next(node for node in ast.walk(ast.parse(SOURCE.read_text()))
+                        if isinstance(node, ast.FunctionDef) and node.name == "kill_if_uid")
+        order = [ast.unparse(node.func) for node in ast.walk(function)
+                 if isinstance(node, ast.Call)]
+        self.assertLess(order.index("os.pidfd_open"), order.index("signal.pidfd_send_signal"))
+        self.assertIn("_uid_fields", order)
+        source = ast.unparse(function)
+        self.assertLess(source.index("os.pidfd_open"), source.index("read_text"))
+        self.assertLess(source.index("read_text"), source.index("signal.pidfd_send_signal"))
+
+    def test_the_kill_signals_the_pidfd_not_the_number(self) -> None:
+        sends = [node for name, node in self.calls() if name == "signal.pidfd_send_signal"]
+        self.assertEqual([ast.unparse(node.args[0]) for node in sends], ["pidfd"])
+
+
 class StandaloneTest(unittest.TestCase):
     def test_it_imports_nothing_of_the_queue(self) -> None:
         tree = ast.parse(SOURCE.read_text())
