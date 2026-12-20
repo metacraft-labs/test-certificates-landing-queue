@@ -1110,6 +1110,18 @@ GATE_ALLOW_LIST = ("PATH", "HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DAT
                    "GIT_CONFIG_GLOBAL", "GIT_OPTIONAL_LOCKS", "GIT_TERMINAL_PROMPT")
 
 
+def certificate_store_env(config: Mapping[str, str]) -> dict[str, str]:
+    """The certificate store's two variables from the queue's configuration:
+    exactly ``TEST_CERTIFICATES_DIR`` and ``TEST_CERTIFICATES_SYSTEM_DIR``,
+    by name, each only when absolute, normalised."""
+    env = {}
+    for name in CERTIFICATE_STORE_VARIABLES:
+        value = config.get(name, "")
+        if value and os.path.isabs(value):
+            env[name] = os.path.normpath(value)
+    return env
+
+
 def gate_step_env(env: Mapping[str, str], global_config: Path, *,
                   full_allow_list: bool = False, home: Path | None = None) -> dict[str, str]:
     """The environment for the gate step, from the queue's ``env``.
@@ -2084,6 +2096,9 @@ class GateRunner:
         self.store: Path | None = None
         # The queue's signer with the switch on; None: unsigned.
         self.signer: Signer | None = None
+        # The certificate store's variables from the queue's configuration
+        # (certificate_store_env); None: this process's own.
+        self.certificate_env: dict[str, str] | None = None
         self._tick = tick or (lambda: None)
         self._clock = clock
         self._wait_report = wait_report
@@ -2274,11 +2289,12 @@ class GateRunner:
                             full_allow_list=self.signer is not None,
                             home=self.work_dir / "gate-home")
         # The certificate store's location is the queue's own configuration,
-        # which the step needs to issue and find certificates; it is set
-        # again here, after the allow-list, like PYTHONPATH below.
-        for name in CERTIFICATE_STORE_VARIABLES:
-            if name in queue_env:
-                env[name] = queue_env[name]
+        # which the step needs to issue and find certificates: exactly its
+        # two variables, by name, absolute and normalised, from the queue's
+        # configuration (never whatever the queue inherited), set after the
+        # allow-list like PYTHONPATH below.
+        env.update(self.certificate_env if self.certificate_env is not None
+                   else certificate_store_env(os.environ))
         # Inherited from a queue that itself runs under a lease, it would
         # make an unleased step look leased.
         env.pop(LEASE_VARIABLE, None)

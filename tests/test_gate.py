@@ -878,6 +878,24 @@ class RunnerTest(GateFixture):
         self.assertNotEqual(outcome.kind, LANDED)
         self.assertEqual(self.origin_main(), base)
 
+    def test_the_step_gets_only_the_two_store_variables(self) -> None:
+        # With the switch on (a signer): after the full allow-list only the
+        # store's two variables are set again, no other TEST_* one.
+        from test_fastpath import throwaway_signer
+
+        dump = self.root / "step-env"
+        wrap = ("sh", "-c", f'env > {dump}; printf \'{{"event": "started"}}\\n\' >> "$1"',
+                "wrap")
+        runner = self.runner(wrap)
+        runner.signer = throwaway_signer(self.root)
+        tip, base = self.batch_tip()
+        with mock.patch.dict(os.environ, {"TEST_OTHER_SETTING": "/z"}), \
+                mock.patch.object(runner, "_step_argv", lambda t, b, u, status, log: [str(status)]):
+            runner.run(tip, base)
+        names = {line.split("=", 1)[0] for line in dump.read_text().splitlines() if "=" in line}
+        self.assertIn("TEST_CERTIFICATES_DIR", names)
+        self.assertNotIn("TEST_OTHER_SETTING", names)
+
     def test_admission_is_bounded(self) -> None:
         runner = self.runner(("sh", "-c", "sleep 60", "wrap"), admission_limit=1.0)
         tip, base = self.batch_tip()
@@ -1475,6 +1493,13 @@ class GateStepEnvTest(unittest.TestCase):
         for absent in ("TERM", "NIX_PATH", "TZ", "SOME_VARIABLE"):
             self.assertNotIn(absent, env)
         self.assertTrue(set(env) <= set(gate.GATE_ALLOW_LIST), set(env) - set(gate.GATE_ALLOW_LIST))
+
+    def test_the_certificate_store_variables_exactly(self) -> None:
+        env = gate.certificate_store_env({
+            "TEST_CERTIFICATES_DIR": "/var/lib/q/../q/certs/",
+            "TEST_CERTIFICATES_SYSTEM_DIR": "relative/certs",
+            "TEST_CERTIFICATES_OTHER": "/x", "TEST_SOMETHING": "/y"})
+        self.assertEqual(env, {"TEST_CERTIFICATES_DIR": "/var/lib/q/certs"})
 
     def test_no_credential_reaches_the_step(self) -> None:
         directory = Path(tempfile.mkdtemp(prefix="landing-queue-stepenv-"))

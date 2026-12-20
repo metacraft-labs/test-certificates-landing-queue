@@ -88,6 +88,7 @@ from landing_queue.fastpath import (
 )
 from landing_queue.gate import (
     CHECKED, LANDED, QUEUE_ERROR, RED, STALL_ALERT_FLOOR, TIMEOUT, GateOutcome, GateRunner,
+    certificate_store_env,
 )
 from landing_queue.hold import HoldKeeper
 from landing_queue.landing import LandingError, LandingResult, fetch_landing_tip, land
@@ -1595,6 +1596,8 @@ class Queue:
             self.runner.managed_hooks = config.managed_hooks
             self.runner.store = config.store
             self.runner.signer = self.signer
+            # The store's location from the queue's own configuration.
+            self.runner.certificate_env = certificate_store_env(self._environ)
         self.runner.plugin_revision = self._plugin_revision
         self.runner.derived = plugin.derived
         return self.runner
