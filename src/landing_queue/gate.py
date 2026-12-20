@@ -1043,6 +1043,31 @@ def _push(
     raise AssertionError("unreachable")
 
 
+#: The git variables the gate step gets, as the gate-user design names
+#: them; every other GIT_* variable of the queue's is dropped.
+_GATE_GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0",
+                 "GIT_TERMINAL_PROMPT": "0"}
+
+
+def gate_step_env(env: Mapping[str, str], global_config: Path) -> dict[str, str]:
+    """The environment for the gate step, from the queue's ``env``.
+
+    The step runs candidate code, so it never inherits the queue's
+    ``GIT_CONFIG_GLOBAL``: with the switch on that is the pinned file, which
+    holds the queue's credential helper, and with the switch off the gate
+    runs as the queue's own user, so no file permission keeps it out. Every
+    ``GIT_*`` variable is dropped (``GIT_CONFIG_PARAMETERS`` and
+    ``GIT_CONFIG_KEY_*`` among them, which can carry hooks or a helper)
+    except those the design names: the system configuration off, a global
+    configuration of the gate's own (``global_config``, made empty here),
+    no optional locks and no prompt.
+    """
+    global_config.parent.mkdir(parents=True, exist_ok=True)
+    global_config.write_text("")
+    kept = {key: value for key, value in env.items() if not key.startswith("GIT_")}
+    return {**kept, **_GATE_GIT_ENV, "GIT_CONFIG_GLOBAL": str(global_config)}
+
+
 def _unverified_queue_commits(request: StepRequest) -> list[str]:
     """With a signer (the switch on), why the queue's own commits on the
     way from the base to the tip do not all verify against the pinned key;
@@ -2159,7 +2184,9 @@ class GateRunner:
             if self._mode == "verified":
                 argv.append("--verified")
             argv += ["--ack", str(ack_path)]
-        env = gitcmd.git_env(self.checkout)
+        # Never the queue's pinned global configuration (it holds the queue's
+        # credential helper) nor any other git variable but the design's.
+        env = gate_step_env(gitcmd.git_env(self.checkout), self.work_dir / "gate-gitconfig")
         # Inherited from a queue that itself runs under a lease, it would
         # make an unleased step look leased.
         env.pop(LEASE_VARIABLE, None)

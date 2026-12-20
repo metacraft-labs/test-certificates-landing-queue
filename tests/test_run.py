@@ -1859,3 +1859,28 @@ class PinnedGitRunsTest(PinnedGitConfigStartTest):
         with self.assertRaises(gitcmd.GitError) as caught:
             gitcmd.run(self.gate, "status")
         self.assertIn("changed", str(caught.exception))
+
+    def test_the_gate_step_never_sees_the_pinned_configuration(self) -> None:
+        # gate_step_env is wrapped by a spy (the one mock here) to see the
+        # environment the step is launched with during a real round.
+        from unittest import mock
+
+        from landing_queue import gate as gate_module
+
+        seen = []
+        real = gate_module.gate_step_env
+
+        def spy(env, global_config):
+            result = real(env, global_config)
+            seen.append(result)
+            return result
+
+        queue = self.pinned_queue()
+        queue.start()
+        self.branch("a")
+        with mock.patch.object(gate_module, "gate_step_env", spy):
+            queue.round()
+        self.assertTrue(seen, "no gate step was launched")
+        for env in seen:
+            self.assertNotEqual(env["GIT_CONFIG_GLOBAL"], str(self.pinned))
+            self.assertNotIn("GIT_CONFIG_PARAMETERS", env)

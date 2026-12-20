@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1166,13 +1167,16 @@ class RunnerTest(GateFixture):
         self.assertEqual(runner.run(tip, base).kind, TIMEOUT)
         self.assertEqual(list((self.root / "work").glob("*.scratch")), [])
 
-    def test_the_check_still_sees_the_users_global_settings(self) -> None:
+    def test_the_check_never_sees_the_queue_s_global_configuration(self) -> None:
+        # The gate runs candidate code: it gets a global configuration of
+        # its own, never the one the queue's process reads (with the switch
+        # on, the pinned file holding the queue's credential helper).
         global_config = self.root / "user-gitconfig"
         global_config.write_text("[user]\n\tname = Queue\n")
         self.wrapped_check(
             "name = subprocess.run(['git', 'config', '--includes', '--global', 'user.name'],"
             " capture_output=True, text=True).stdout.strip()\n"
-            "if name != 'Queue':\n    raise SystemExit(2)\n"
+            "if name:\n    raise SystemExit(2)\n"
         )
         with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(global_config)}):
             runner = self.runner(())
@@ -1385,3 +1389,25 @@ class VerifiedModeSignatureTest(GateFixture):
         self.assertNotEqual(outcome.kind, LANDED, outcome)
         self.assertIn("does not verify against its pinned signing key", str(outcome))
         self.assertEqual(self.origin_main(), base)
+
+
+class GateStepEnvTest(unittest.TestCase):
+    """The gate step runs candidate code, so it never inherits the queue's
+    pinned global configuration (which holds the queue's credential
+    helper), nor any GIT_* variable the gate-user design does not name."""
+
+    def test_only_the_named_git_variables_reach_the_step(self) -> None:
+        directory = Path(tempfile.mkdtemp(prefix="landing-queue-stepenv-"))
+        self.addCleanup(shutil.rmtree, directory, True)
+        parent = {"GIT_CONFIG_GLOBAL": "/etc/landing-queue/gitconfig",
+                  "GIT_CONFIG_PARAMETERS": "'credential.helper'='store'",
+                  "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.hooksPath",
+                  "GIT_CONFIG_VALUE_0": "/tmp/h", "GIT_ASKPASS": "false",
+                  "GIT_DIR": "/elsewhere", "PATH": "/bin", "HOME": "/home/q"}
+        env = gate.gate_step_env(parent, directory / "gate-gitconfig")
+        self.assertEqual({k: v for k, v in env.items() if k.startswith("GIT_")},
+                         {"GIT_CONFIG_NOSYSTEM": "1",
+                          "GIT_CONFIG_GLOBAL": str(directory / "gate-gitconfig"),
+                          "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"})
+        self.assertEqual((directory / "gate-gitconfig").read_text(), "")
+        self.assertEqual((env["PATH"], env["HOME"]), ("/bin", "/home/q"))
