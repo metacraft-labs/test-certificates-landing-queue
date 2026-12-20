@@ -143,5 +143,28 @@ class DesignFormsTest(unittest.TestCase):
             validate((GOOD + "[gpg]\n\tprogram = " + GPG + "\n").encode(), HOSTS)
 
 
+class NoCredentialTest(unittest.TestCase):
+    """The pinned file holds no credential: a value shaped like a token, a
+    URL carrying user information, or an authorization header refuses it.
+    The fake tokens are built here at run time, never written whole."""
+
+    def test_each_credential_shape_refuses(self) -> None:
+        body = "x" * 36
+        shapes = [prefix + "_" + body for prefix in ("ghp", "gho", "ghu", "ghs", "ghr")]
+        shapes += ["github" + "_pat_" + body, "x-access" + "-token",
+                   "https://user:" + "pw@github.com/o/r", "Authorization" + ": basic abc",
+                   "Bear" + "er abc"]
+        for shape in shapes:
+            with self.subTest(shape=shape[:12]):
+                text = GOOD.replace("name = Landing Queue", f"name = q {shape}")
+                with self.assertRaises(PinnedConfigError) as caught:
+                    validate(text.encode(), HOSTS)
+                self.assertIn("credential", str(caught.exception))
+                self.assertNotIn(shape, str(caught.exception))
+
+    def test_ordinary_values_pass(self) -> None:
+        validate(GOOD.encode(), HOSTS)
+
+
 if __name__ == "__main__":
     unittest.main()

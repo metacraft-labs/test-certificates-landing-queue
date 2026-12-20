@@ -38,6 +38,13 @@ from landing_queue import gitcmd
 
 _STORE_PROGRAM = re.compile(r"/nix/store/[0-9a-z]{32}-[^/\s]+/bin/(?P<name>[^/\s]+)")
 _CREDENTIAL = re.compile(r"credential\.https://(?P<host>[^/\s]+)\.helper")
+#: Values the pinned file must never hold, since it is readable by the gate
+#: user: GitHub token prefixes, the x-access-token user, a URL carrying
+#: user information, and an authorization header.
+_CREDENTIAL_SHAPE = re.compile(
+    r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]|\bgithub_pat_|x-access-token"
+    r"|[A-Za-z][A-Za-z0-9+.-]*://[^/\s@]+@|authorization\s*:|\bbearer\s",
+    re.IGNORECASE)
 _SSH_KEYS = ("user.name", "user.email", "user.signingkey", "commit.gpgsign", "gpg.format",
              "gpg.ssh.program")
 _OPENPGP_KEYS = ("user.name", "user.email", "user.signingkey", "commit.gpgsign", "gpg.program")
@@ -88,6 +95,10 @@ def validate(data: bytes, hosts: tuple[str, ...]) -> dict[str, str]:
     for key, value in _parse(data):
         if key in settings:
             raise PinnedConfigError(f"{key} is given twice")
+        if _CREDENTIAL_SHAPE.search(value):
+            # Never echoed: the value may be a live secret.
+            raise PinnedConfigError(f"{key} holds what looks like a credential; the pinned "
+                                    "configuration never holds one")
         settings[key] = value
     ssh = "gpg.ssh.program" in settings or settings.get("gpg.format") == "ssh"
     openpgp = "gpg.program" in settings
