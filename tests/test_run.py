@@ -1429,8 +1429,9 @@ PINNED = """[user]
 
 
 #: The root install check a switch-on unit runs before the queue.
-VERIFY_INSTALL_PRE = ("ExecStartPre=+/usr/bin/env /p/python -B -m landing_queue.cli "
-                      "verify-install --install-record-sha256 " + "e" * 64 + "\n")
+PINNED_PYTHON = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-python3-3.12.8/bin/python3"
+VERIFY_INSTALL_PRE = ("ExecStartPre=+" + PINNED_PYTHON + " -I /var/lib/landing-queue-root/"
+                      "installcheck.py verify-install --install-record-sha256 " + "e" * 64 + "\n")
 
 
 class PinnedGitConfigStartTest(LoopFixture):
@@ -1476,8 +1477,7 @@ class PinnedGitConfigStartTest(LoopFixture):
         queue = self.queue()
         # The switch on needs its installed unit: one giving these flags.
         unit = self.pinned_dir / "installed-landing-queue@.service"
-        unit.write_text("[Service]\nExecStartPre=+/usr/bin/env /p/python -B -m landing_queue.cli "
-                        f"verify-install --install-record-sha256 {'e' * 64}\n"
+        unit.write_text("[Service]\n" + VERIFY_INSTALL_PRE +
                         "ExecStart=/usr/bin/env /p/python -m landing_queue.cli run "
                         f"--pinned-git-config {path or self.pinned} "
                         f"--pinned-git-config-sha256 {digest or self.digest} "
@@ -1491,6 +1491,9 @@ class PinnedGitConfigStartTest(LoopFixture):
         queue.trusted_group = os.getgid()
         # The switch's parts are tested before the queue-side push exists.
         queue.switch_on_supported = True
+        # As a unit runs it (python -s): the test runner itself loads the
+        # user site, which a switch-on queue refuses.
+        queue.user_site_enabled = False
         # A clean install of the test's own, so the test never depends on
         # the modes of the checkout it runs from.
         install = self.root / "clean-install"
@@ -1731,6 +1734,9 @@ class ManagedHooksDriftTest(FlagDriftTest):
         queue.trusted_group = os.getgid()
         # The switch's parts are tested before the queue-side push exists.
         queue.switch_on_supported = True
+        # As a unit runs it (python -s): the test runner itself loads the
+        # user site, which a switch-on queue refuses.
+        queue.user_site_enabled = False
         # A clean install of the test's own, so the test never depends on
         # the modes of the checkout it runs from.
         install = self.root / "clean-install"
@@ -2073,27 +2079,45 @@ class VerifyInstallLineTest(PinnedGitConfigStartTest):
 
     def test_the_check_must_run_as_root(self) -> None:
         with self.assertRaises(ConfigError):
-            self.start_with("ExecStartPre=/p/python -m landing_queue.cli verify-install "
+            self.start_with("ExecStartPre=" + PINNED_PYTHON + " -I /var/lib/landing-queue-root/installcheck.py verify-install "
                             f"--install-record-sha256 {'e' * 64}\n")
 
     def test_the_check_needs_the_record_sha(self) -> None:
         with self.assertRaises(ConfigError):
-            self.start_with("ExecStartPre=+/p/python -m landing_queue.cli verify-install\n")
+            self.start_with("ExecStartPre=+" + PINNED_PYTHON + " -I /var/lib/landing-queue-root/"
+                            "installcheck.py verify-install\n")
 
     def test_the_variable_in_the_environment_refuses(self) -> None:
         with self.assertRaises(ConfigError):
             InstanceConfig.from_env({**self.env, "LANDING_INSTALL_RECORD_SHA256": "e" * 64})
 
 
+    def test_only_the_isolated_pinned_script_form_passes(self) -> None:
+        sha = "e" * 64
+        for command in (
+            f"/usr/bin/env /p/python -B -m landing_queue.cli verify-install "
+            f"--install-record-sha256 {sha}",
+            f"/usr/bin/python3 -I /var/lib/q/installcheck.py verify-install "
+            f"--install-record-sha256 {sha}",
+            f"{PINNED_PYTHON} /var/lib/q/installcheck.py verify-install "
+            f"--install-record-sha256 {sha}",
+            f"{PINNED_PYTHON} -I relative/installcheck.py verify-install "
+            f"--install-record-sha256 {sha}",
+            f"{PINNED_PYTHON} -I -m landing_queue.cli verify-install --install-record-sha256 {sha}",
+        ):
+            with self.subTest(command=command[:50]), self.assertRaises(ConfigError):
+                self.start_with(f"ExecStartPre=+{command}\n")
+
     def test_any_prefix_but_exactly_root_refuses(self) -> None:
         # "-" makes systemd ignore the check's failure and start anyway.
         for prefix in ("-+", "+-", "-", "@+", "!", "+!"):
             with self.subTest(prefix=prefix), self.assertRaises(ConfigError):
-                self.start_with(f"ExecStartPre={prefix}/p/python -m landing_queue.cli "
-                                f"verify-install --install-record-sha256 {'e' * 64}\n")
+                self.start_with(f"ExecStartPre={prefix}{PINNED_PYTHON} -I /var/lib/landing-queue-"
+                                f"root/installcheck.py verify-install --install-record-sha256 "
+                                f"{'e' * 64}\n")
 
     def test_two_install_check_lines_refuse(self) -> None:
-        line = ("ExecStartPre=+/p/python -m landing_queue.cli verify-install "
+        line = ("ExecStartPre=+" + PINNED_PYTHON + " -I /var/lib/landing-queue-root/installcheck.py verify-install "
                 f"--install-record-sha256 {'e' * 64}\n")
         with self.assertRaises(ConfigError):
             self.start_with(line + line)
@@ -2125,3 +2149,16 @@ class InstallCheckNotYetTest(UnitShapesTest):
 
     def test_a_switch_off_unit_without_it_starts(self) -> None:
         self.off_queue(self.unit("")).start()
+
+
+
+class UserSiteTest(PinnedGitConfigStartTest):
+    """With the switch on, the queue's own process must not load the user
+    site (python -s or -I): the next start then loads only the install."""
+
+    def test_a_switch_on_queue_with_the_user_site_refuses(self) -> None:
+        queue = self.pinned_queue()
+        queue.user_site_enabled = True
+        with self.assertRaises(ConfigError) as caught:
+            queue.start()
+        self.assertIn("user site", str(caught.exception))

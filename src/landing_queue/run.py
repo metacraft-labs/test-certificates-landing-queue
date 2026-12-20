@@ -64,6 +64,7 @@ import os
 import re
 import shlex
 import signal
+import site
 import socket
 import stat
 import time
@@ -185,40 +186,44 @@ def _trusted_unit_text(path: Path, owners: tuple[int, ...]) -> str:
     return text
 
 
+#: The interpreter root runs the install check with: pinned by its store path.
+_PINNED_PYTHON = re.compile(r"/nix/store/[0-9a-z]{32}-python3[^/\s]*/bin/python3(?:\.\d+)?")
+
+
 def _names_install_check(command: str) -> bool:
-    """Whether an ExecStartPre= command is the install check, whatever its
-    prefix (so that a second one, or one with a wrong prefix, is seen)."""
-    try:
-        words = shlex.split(command.lstrip("-@:+!|"))
-    except ValueError:
-        return "verify-install" in command
-    return any((word == "landing_queue.cli" or os.path.basename(word) == "landing-queue")
-               and index + 1 < len(words) and words[index + 1] == "verify-install"
-               for index, word in enumerate(words))
+    """Whether an ExecStartPre= command is (or tries to be) the install
+    check, whatever its form or prefix, so that a second one or one in a
+    wrong form is seen."""
+    return "verify-install" in command or "installcheck" in command
 
 
 def _runs_install_check(command: str) -> bool:
-    """Whether an ExecStartPre= command runs the install check as root,
-    with exactly the ``+`` prefix (``-`` would let a failed check start the
-    queue anyway), and a record sha256."""
+    """Whether an ExecStartPre= command runs the install check as it must:
+    as root with exactly the ``+`` prefix (``-`` would let a failed check
+    start the queue), by a Python pinned by its store path, isolated (``-I``:
+    no user site, no working directory, no environment's PYTHON*), on a
+    script named by its absolute path (a root-owned copy of
+    ``installcheck.py``, never imported from the install), with the record's
+    sha256."""
     prefix = command[:len(command) - len(command.lstrip("-@:+!|"))]
     if prefix != "+":
         return False
     try:
-        words = shlex.split(command.lstrip("-@:+!"))
+        words = shlex.split(command[len(prefix):])
     except ValueError:
         return False
-    for index, word in enumerate(words[:-1]):
-        if (word == "landing_queue.cli" or os.path.basename(word) == "landing-queue") \
-                and words[index + 1] == "verify-install":
-            rest = words[index + 2:]
-            for position, value in enumerate(rest):
-                name, equals, given = value.partition("=")
-                if name == "--install-record-sha256":
-                    given = given if equals else (rest[position + 1]
-                                                   if position + 1 < len(rest) else "")
-                    return re.fullmatch(r"[0-9a-f]{64}", given) is not None
-            return False
+    if len(words) < 4 or _PINNED_PYTHON.fullmatch(words[0]) is None or words[1] != "-I":
+        return False
+    script = words[2]
+    if not script.startswith("/") or os.path.basename(script) != "installcheck.py" \
+            or words[3] != "verify-install":
+        return False
+    rest = words[4:]
+    for position, value in enumerate(rest):
+        name, equals, given = value.partition("=")
+        if name == "--install-record-sha256":
+            given = given if equals else (rest[position + 1] if position + 1 < len(rest) else "")
+            return re.fullmatch(r"[0-9a-f]{64}", given) is not None
     return False
 
 
@@ -605,6 +610,8 @@ class Queue:
         # queue makes the landing push itself. Tests of the switch's parts
         # set it, since they exercise those parts before that lands.
         self.switch_on_supported = False
+        # Whether this process loads the user site (no python -s or -I).
+        self.user_site_enabled = bool(site.ENABLE_USER_SITE)
         # The installed program: the checkout this package runs from.
         self.install_dir = Path(__file__).resolve().parents[2]
         self.pinned_settings: dict[str, str] | None = None
@@ -659,6 +666,7 @@ class Queue:
         self._check_remote()
         self._check_pinned_git_config()
         self._make_signer()
+        self._check_user_site()
         self._check_install()
         self._check_flag_drift()
         self._refuse_switch_on_without_queue_push()
@@ -1395,6 +1403,19 @@ class Queue:
             # it checks, so root must not run it while the switch is off.
             raise ConfigError(f"the installed unit {unit} runs verify-install, which is not yet "
                               "safe to run as root; remove that line while the switch is off")
+
+    def _check_user_site(self) -> None:
+        """With the switch on, refuse to run with the user site loaded: its
+        .pth files and modules, which candidate code could write while the
+        switch was off, would load with the queue. The unit runs the queue
+        with python -s (or -I).
+
+        Raises:
+            ConfigError: the switch is on and the user site is loaded.
+        """
+        if self.signer is not None and self.user_site_enabled:
+            raise ConfigError("the gate-user switch is on, but this queue loads the user site; "
+                              "run it with python -s (the unit's run line)")
 
     def _check_install(self) -> None:
         """D2: with the switch on, refuse an installed program that someone
