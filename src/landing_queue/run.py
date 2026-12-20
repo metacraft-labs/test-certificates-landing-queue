@@ -64,8 +64,10 @@ import grp
 import os
 import pwd
 import re
+import shlex
 import signal
 import socket
+import stat
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -74,7 +76,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from landing_queue import gitcmd, hookset, keystore, localconfig, pinnedconfig
-from landing_queue.trusted import TrustedFileError, read_pinned_file
+from landing_queue.trusted import TrustedFileError, parent_chain_problems, read_pinned_file
 from landing_queue.batch import gate_writable_problem
 from landing_queue.batch import Postponed
 from landing_queue.bounces import BounceRecord, from_postponed
@@ -147,6 +149,28 @@ ROLES = ("primary", "standby")
 # An instance name: it goes into the lease, the hold refs and the waiting
 # note, so it holds no quote, space or control character.
 _INSTANCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9@:._-]*")
+
+
+def _run_flags(unit_text: str, flags: tuple[str, ...]) -> dict[str, str]:
+    """The values ``flags`` have on the unit's ``run`` command line
+    (``ExecStart=``), as ``--flag value`` or ``--flag=value``."""
+    values: dict[str, str] = {}
+    for line in unit_text.splitlines():
+        line = line.strip()
+        if not line.startswith("ExecStart=") or "landing_queue.cli" not in line:
+            continue
+        try:
+            words = shlex.split(line[len("ExecStart="):].lstrip("-@:+!"))
+        except ValueError:
+            continue
+        for index, word in enumerate(words):
+            name, equals, value = word.partition("=")
+            if name in flags:
+                if equals:
+                    values[name] = value
+                elif index + 1 < len(words):
+                    values[name] = words[index + 1]
+    return values
 
 
 def _group_members(gid: int) -> set[str]:
@@ -547,6 +571,7 @@ class Queue:
         take the lease (settling any batch in flight)."""
         self._check_remote()
         self._check_pinned_git_config()
+        self._check_flag_drift()
         self._status["hooks_check"] = (
             f"on: {self.config.managed_hooks}" if self.manifest is not None
             else hookset.off_message())
@@ -1194,6 +1219,49 @@ class Queue:
             self.pinned_settings = pinnedconfig.validate(data, hosts)
         except (TrustedFileError, pinnedconfig.PinnedConfigError) as error:
             raise ConfigError(f"the pinned git configuration: {error}") from error
+
+    #: The security flags of ``run`` whose running values must be the
+    #: installed unit's.
+    PINNED_FLAGS = ("--pinned-git-config", "--pinned-git-config-sha256")
+
+    def _check_flag_drift(self) -> None:
+        """Refuse to start when the running pin differs from the installed
+        unit's ``run`` command, flag by flag, or the unit file could have
+        been written by someone other than root.
+
+        Raises:
+            ConfigError: naming the flag, or the unit file's problem.
+        """
+        unit = self.config.unit_file
+        if unit is None:
+            return
+        problems = parent_chain_problems(unit, self.trusted_owners)
+        try:
+            info = os.lstat(unit)
+            if not stat.S_ISREG(info.st_mode):
+                problems.append(f"{unit} is not a regular file")
+            elif info.st_uid not in self.trusted_owners:
+                problems.append(f"{unit} is owned by uid {info.st_uid}, not a trusted owner")
+            elif info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                problems.append(f"{unit} is writable by its group or others")
+            fd = os.open(unit, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            try:
+                text = os.read(fd, 256 * 1024).decode("utf-8", "replace")
+            finally:
+                os.close(fd)
+        except OSError as error:
+            raise ConfigError(f"cannot read the installed unit {unit}: {error}") from error
+        if problems:
+            raise ConfigError(f"the installed unit cannot be trusted: {'; '.join(problems)}")
+        installed = _run_flags(text, self.PINNED_FLAGS)
+        running = {"--pinned-git-config": (str(self.config.pinned_git_config)
+                                           if self.config.pinned_git_config else None),
+                   "--pinned-git-config-sha256": self.config.pinned_git_config_sha256}
+        for flag in self.PINNED_FLAGS:
+            if installed.get(flag) != running[flag]:
+                raise ConfigError(f"{flag} is {running[flag]!r} here but "
+                                  f"{installed.get(flag)!r} in the installed unit {unit}: the "
+                                  "queue runs only with the flags its unit gives")
 
     def _remote_urls(self) -> list[str]:
         """The https remote urls of the gate checkout and the store, read as

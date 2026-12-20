@@ -1514,3 +1514,57 @@ class RunFlagsTest(unittest.TestCase):
     def env_minimal(self) -> dict[str, str]:
         return {"LANDING_CHECKOUT": "/c", "LANDING_STORE": "/s", "LANDING_STATE_DIR": "/d",
                 "LANDING_REPO": "proj", "LANDING_INSTANCE": "gate@t"}
+
+
+class FlagDriftTest(PinnedGitConfigStartTest):
+    """The running pin must be the one the installed unit gives: a drifted
+    install cannot run quietly without the check it should have."""
+
+    def unit(self, flags: str) -> Path:
+        unit = self.pinned_dir / "landing-queue@gate.service"
+        unit.write_text("[Service]\nExecStart=/usr/bin/env PYTHONPATH=/p/src /p/python "
+                        f"-m landing_queue.cli run {flags}\n")
+        unit.chmod(0o644)
+        return unit
+
+    def drift_queue(self, unit: Path) -> Queue:
+        import dataclasses
+
+        queue = self.pinned_queue()
+        queue.config = dataclasses.replace(queue.config, unit_file=unit)
+        return queue
+
+    def test_matching_flags_pass(self) -> None:
+        unit = self.unit(f"--pinned-git-config {self.pinned} "
+                         f"--pinned-git-config-sha256 {self.digest}")
+        self.drift_queue(unit).start()
+
+    def test_a_different_digest_in_the_unit_refuses(self) -> None:
+        unit = self.unit(f"--pinned-git-config {self.pinned} --pinned-git-config-sha256 {'b' * 64}")
+        with self.assertRaises(ConfigError) as caught:
+            self.drift_queue(unit).start()
+        self.assertIn("--pinned-git-config-sha256", str(caught.exception))
+
+    def test_a_unit_without_the_pin_refuses(self) -> None:
+        with self.assertRaises(ConfigError) as caught:
+            self.drift_queue(self.unit("")).start()
+        self.assertIn("--pinned-git-config", str(caught.exception))
+
+    def test_a_pin_in_the_unit_but_not_running_refuses(self) -> None:
+        import dataclasses
+
+        unit = self.unit(f"--pinned-git-config {self.pinned} "
+                         f"--pinned-git-config-sha256 {self.digest}")
+        queue = self.drift_queue(unit)
+        queue.config = dataclasses.replace(queue.config, pinned_git_config=None,
+                                           pinned_git_config_sha256=None)
+        with self.assertRaises(ConfigError):
+            queue.start()
+
+    def test_a_writable_unit_file_refuses(self) -> None:
+        unit = self.unit(f"--pinned-git-config {self.pinned} "
+                         f"--pinned-git-config-sha256 {self.digest}")
+        unit.chmod(0o666)
+        with self.assertRaises(ConfigError) as caught:
+            self.drift_queue(unit).start()
+        self.assertIn("writable", str(caught.exception))
