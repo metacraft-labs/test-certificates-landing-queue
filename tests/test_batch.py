@@ -836,6 +836,26 @@ class SubmoduleTest(BatchTest):
         self.assertEqual([(o.reason, o.paths) for o in batch.left_out],
                          [("submodule-url", ("sub",))])
 
+    def test_changing_an_entry_already_bad_on_the_tip_is_judged(self) -> None:
+        # The landing tip already carries a bad entry (its update is a
+        # command). A candidate that only pins a new commit is not bounced
+        # for it; one that changes the entry, here its url to ssh, chose
+        # the new value and is.
+        git(self.seed, "switch", "--quiet", "main")
+        git(self.seed, "config", "-f", ".gitmodules", "submodule.sub.update", "!true")
+        git(self.seed, "commit", "--quiet", "-am", "a bad entry on the tip")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        git(self.gate, "fetch", "--quiet", "origin")
+        self.base = git(self.seed, "rev-parse", "main")
+        pin = self.pin_branch("pin", self.sub_commit(push=True))
+        changed = self.pin_branch("chg", self.published, url="ssh://h.example/sub.git")
+        alone = self.build([self.candidate("pin", pin)], submodule_hosts=["h.example"])
+        self.assertEqual(alone.left_out, ())
+        self.assertEqual([m.branch for m in alone.merged], ["pin"])
+        batch = self.build([self.candidate("chg", changed)], submodule_hosts=["h.example"])
+        self.assertEqual([(o.branch, o.reason) for o in batch.left_out],
+                         [("chg", "submodule-url")])
+
     def test_admission_refuses_an_update_other_than_checkout(self) -> None:
         snap = self.pin_branch("up", self.sub_commit(push=True))
         git(self.seed, "config", "-f", ".gitmodules", "submodule.sub.update", "!sh -c id")
