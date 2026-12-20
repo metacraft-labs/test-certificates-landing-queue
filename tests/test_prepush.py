@@ -315,14 +315,19 @@ class ModeTest(HookFixture):
         self.push("HEAD:main")
         self.assertEqual(git(self.records, "for-each-ref", "refs/landing-queue/store/"), "")
 
-    def test_a_store_that_is_a_linked_worktree(self) -> None:
+    def test_a_store_that_is_a_linked_worktree_is_refused(self) -> None:
+        # A linked worktree shares its common directory (objects, refs,
+        # configuration, hooks) with another repository, so the store must
+        # be a plain clone; the hook cannot read it and says why.
         set_mode(self.store, "proj", "queue")
         linked = self.root / "records-linked"
         git(self.records, "worktree", "add", "--quiet", "--detach", str(linked))
         self.commit("a.txt")
         done = self.push("HEAD:main", env={"LANDING_STORE": str(linked),
                                            "LANDING_STORE_BRANCH": "main"})
-        self.assertIn("in queue mode", done.stderr)
+        self.assertIn("cannot read the record store", done.stderr)
+        self.assertIn("must be a plain clone", done.stderr)
+        self.assertNotIn("in queue mode", done.stderr)
 
     def test_the_mode_file(self) -> None:
         self.assertEqual(read_mode(self.store, "proj"), "direct")

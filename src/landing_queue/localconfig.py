@@ -193,7 +193,10 @@ def find_git_dir(checkout: Path) -> Path:
     root = Path(os.path.normpath(os.path.abspath(checkout)))
     target = Path(os.path.normpath(root / lines[0][len("gitdir: "):]))
     if root not in target.parents:
-        raise LocalConfigError(f"{dot_git} points outside the checkout, at {target}")
+        raise LocalConfigError(
+            f"{dot_git} points outside the checkout, at {target}: each of the queue's "
+            "checkouts must be a plain clone with its own .git directory (a linked worktree "
+            "shares its configuration, refs and hooks with another repository)")
     # Every component from the checkout down must be a real directory.
     walk = root
     for part in target.relative_to(root).parts:
