@@ -1572,25 +1572,38 @@ class QueuePushTest(GateFixture):
     def test_a_planted_fsmonitor_is_refused_before_any_queue_git(self) -> None:
         # The queue's git runs with its credentials: a key candidate code
         # could have planted in the checkout's .git/config must be refused,
-        # read as data, before the first git command of the push.
+        # read as data, before the first git command of the push. Two are
+        # planted: core.fsmonitor, and a redirect of the push's URL to an
+        # ext:: transport, which the push itself would run (the queue's own
+        # git reads no index, so the fsmonitor alone could never fire here).
         from test_fastpath import throwaway_signer
 
         signer = throwaway_signer(self.root)
         runner = self.runner(())
         runner.signer = signer
         tip, base = self.signed_batch_tip(signer)
-        marker = self.root / "fsmonitor-ran"
-        planted = self.root / "fsmonitor"
+        marker = self.root / "planted-ran"
+        planted = self.root / "planted"
         planted.write_text(f"#!/bin/sh\ntouch {marker}\nexit 1\n")
         planted.chmod(0o755)
         git(self.gate_dir, "config", "core.fsmonitor", str(planted))
+        git(self.gate_dir, "config", f"url.ext::{planted}.insteadOf", str(self.origin))
+        git(self.gate_dir, "config", "protocol.ext.allow", "always")
+        # The marker can fire: a plain push to that URL runs the planted
+        # program (so its absence below means it never ran).
+        subprocess.run(["git", "-C", str(self.gate_dir), "push", str(self.origin),
+                        f"{tip}:refs/heads/scratch"], capture_output=True, check=False)
+        self.assertTrue(marker.exists(), "the planted program cannot fire: the test is vacuous")
+        marker.unlink()
         tree = git(self.gate_dir, "rev-parse", f"{tip}^{{tree}}")
         judged = gate.GateOutcome(gate.READY, "", "ready", tree=tree)
         outcome = runner._queue_push(judged, str(self.origin), tip, base)
         self.assertEqual(outcome.kind, gate.QUEUE_ERROR, outcome)
-        self.assertIn("core.fsmonitor", outcome.message + " ".join(outcome.lines))
+        said = outcome.message + " ".join(outcome.lines)
+        self.assertIn("core.fsmonitor", said)
+        self.assertIn(".insteadof", said)
         self.assertEqual(self.origin_main(), base)
-        self.assertFalse(marker.exists(), "the planted fsmonitor ran as the queue")
+        self.assertFalse(marker.exists(), "a planted program ran as the queue")
 
     def test_a_replace_ref_never_passes_off_an_unsigned_tip(self) -> None:
         # A planted refs/replace/<tip> pointing at a signed commit would make

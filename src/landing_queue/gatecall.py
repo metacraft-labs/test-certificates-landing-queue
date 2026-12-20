@@ -5,7 +5,9 @@ With the gate-user switch on, the queue never runs a gate command itself.
 For each one it:
 
 1. makes a fresh id, ``<40-hex tip>-<32-hex nonce>`` (the nonce from
-   :mod:`secrets`, so a verdict file names the one call that asked);
+   :mod:`secrets`, so a verdict file names the one call that asked; it is
+   fresh, not secret: the gate can learn it, and only root can write a
+   verdict);
 2. writes the **commands file** ``<state dir>/commands/<id>.json``, its own
    user's, mode 0600, created exclusively without following a link, in a
    directory that is its own user's, mode 0700;

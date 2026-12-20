@@ -52,11 +52,17 @@ root-written **verdict file**, ``<exchange>/verdict/<id>``, one line::
 exit status), ``leftover-killed`` or ``refused``; ``<status>`` is the exit
 status or ``-``. ``<tip>`` and ``<nonce>`` are the id's, ``<tree>`` the
 tree the commands file names, and ``<args>`` the sha256 of the arguments
-file the command ran from (which names the id), or ``-``. So a verdict
-binds the exact command, tip and tree the queue asked about, and a nonce
-only that command's caller knows. The queue decides only from this file,
-never from the runner's exit status or output, which candidate code can
-shape.
+file the command ran from (which names the id), or ``-``. The runner
+never checks ``<tree>``: it echoes the queue's own claim, so the queue
+can tell a verdict for this exact command from one for another tree of
+the same tip; that the attempt really holds that tree is the queue's to
+check, never the runner's. So a verdict is bound to the exact command,
+tip and tree the queue asked about. The nonce makes each id fresh, never
+reused, so no verdict can answer another call. It is NOT a secret from
+the gate, which can read its id from its own unit name and arguments
+file; nothing relies on the gate not knowing it, because only root can
+write a verdict. The queue decides only from this file, never from the
+runner's exit status or output, which candidate code can shape.
 """
 
 from __future__ import annotations
@@ -264,6 +270,22 @@ class KindSpec:
     network: tuple[str, ...]
 
 
+def _never_allowed():
+    import ipaddress
+
+    return tuple(ipaddress.ip_network(n) for n in (
+        "127.0.0.0/8", "0.0.0.0/8", "::1/128", "::/128", "::ffff:0:0/96"))
+
+
+#: What no kind's network may overlap: the host's loopback, the
+#: unspecified addresses (which reach the host), and IPv4-mapped IPv6
+#: (which can spell either).
+_NEVER_ALLOWED = _never_allowed()
+#: The widest prefix a kind may name, by IP version: a few prefixes must
+#: never add up to all of the internet (0.0.0.0/1 with 128.0.0.0/1).
+_SHORTEST_PREFIX = {4: 8, 6: 16}
+
+
 def _parse_kind(kind: str, table: object) -> KindSpec:
     import ipaddress
 
@@ -294,9 +316,15 @@ def _parse_kind(kind: str, table: object) -> KindSpec:
         except ValueError as error:
             raise GateRunError(f"kinds.{kind}.network: {prefix!r} is not an address "
                                "prefix") from error
-        if str(parsed) != prefix or parsed.is_loopback or parsed.prefixlen == 0:
-            raise GateRunError(f"kinds.{kind}.network: {prefix!r} must be a canonical, "
-                               "non-loopback prefix, never all addresses")
+        if str(parsed) != prefix:
+            raise GateRunError(f"kinds.{kind}.network: {prefix!r} must be written canonically")
+        if any(parsed.overlaps(n) for n in _NEVER_ALLOWED if n.version == parsed.version):
+            raise GateRunError(f"kinds.{kind}.network: {prefix!r} reaches the host itself "
+                               "(loopback, unspecified or IPv4-mapped addresses)")
+        if parsed.prefixlen < _SHORTEST_PREFIX[parsed.version]:
+            raise GateRunError(f"kinds.{kind}.network: {prefix!r} is wider than "
+                               f"/{_SHORTEST_PREFIX[parsed.version]}: name the hosts the "
+                               "kind needs, never a share of the internet")
     return KindSpec(tuple(argv), frozenset(slots), tuple(network))
 
 
@@ -474,39 +502,92 @@ class Host:
     #: The service's cgroup directory, by unit name.
     cgroup_root: Path = Path("/sys/fs/cgroup/system.slice")
     proc: Path = Path("/proc")
-    kill: Callable[[int, int], None] = os.kill
+    #: Kills a process if it is still one of the uid's: ``(pid, uid)``.
+    kill: Callable[[int, int], None] = None  # type: ignore[assignment]
     sleep: Callable[[float], None] = time.sleep
     #: The uid that stands on disk for a configured uid (tests only: one
     #: account plays the queue's and the gate's user). Empty for real.
     uid_map: dict[int, int] = field(default_factory=dict)
+    #: Where systemd-logind records the users that linger.
+    linger_dir: Path = Path("/var/lib/systemd/linger")
+
+    def __post_init__(self) -> None:
+        if self.kill is None:
+            proc = self.proc
+            self.kill = lambda pid, uid: kill_if_uid(proc, pid, uid)
 
     def on_disk(self, uid: int) -> int:
         return self.uid_map.get(uid, uid)
 
 
+class Interrupted(BaseException):
+    """The runner was told to stop (SIGTERM, SIGHUP): it ends the service
+    and writes a ``refused`` verdict on its way out."""
+
+
+def _uid_fields(status: str) -> list[str]:
+    for line in status.splitlines():
+        if line.startswith("Uid:"):
+            return line.split()[1:5]
+    return []
+
+
+def kill_if_uid(proc: Path, pid: int, uid: int) -> None:
+    """SIGKILL ``pid`` if it is still a process of ``uid``, through a pidfd:
+    the pidfd pins the process, so the uid read after opening it is that
+    process's, never a later one's that reused the number."""
+    try:
+        pidfd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return
+    try:
+        try:
+            status = (proc / str(pid) / "status").read_text()
+        except OSError:
+            return
+        if str(uid) in _uid_fields(status):
+            try:
+                signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    finally:
+        os.close(pidfd)
+
+
 def _service_runner(argv: list[str], timeout: int) -> int:
     """Run ``systemd-run`` and copy its output to the runner's, capped."""
-    copied = 0
-    dropped = 0
     with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT) as process:
-        assert process.stdout is not None
-        while True:
-            chunk = process.stdout.read1(65536) if hasattr(process.stdout, "read1") \
-                else process.stdout.read(65536)
-            if not chunk:
-                break
-            if copied + len(chunk) <= OUTPUT_CAP:
-                sys.stdout.buffer.write(chunk)
-                copied += len(chunk)
-            else:
-                dropped += len(chunk)
-        returncode = process.wait(timeout=timeout + 120)
+        try:
+            _copy_output(process)
+            return process.wait(timeout=timeout + 120)
+        except BaseException:
+            # Interrupted: stop waiting for systemd-run (the service goes on
+            # until _end kills its cgroup), so leaving the block does not
+            # wait the service out.
+            process.kill()
+            raise
+
+
+def _copy_output(process: subprocess.Popen) -> None:
+    """Copy ``process``'s output to the runner's, up to :data:`OUTPUT_CAP`
+    bytes, and say how much was dropped."""
+    assert process.stdout is not None
+    copied = 0
+    dropped = 0
+    while True:
+        chunk = process.stdout.read1(65536)
+        if not chunk:
+            break
+        if copied + len(chunk) <= OUTPUT_CAP:
+            sys.stdout.buffer.write(chunk)
+            copied += len(chunk)
+        else:
+            dropped += len(chunk)
     if dropped:
         sys.stdout.buffer.write(f"gaterun: output past {OUTPUT_CAP} bytes dropped "
                                 f"({dropped} bytes)\n".encode())
     sys.stdout.flush()
-    return returncode
 
 
 def gate_processes(proc: Path, uid: int) -> list[int]:
@@ -525,18 +606,16 @@ def gate_processes(proc: Path, uid: int) -> list[int]:
             text = (proc / name / "status").read_text()
         except OSError:
             continue
-        for line in text.splitlines():
-            if line.startswith("Uid:"):
-                if str(uid) in line.split()[1:5]:
-                    found.append(int(name))
-                break
+        if str(uid) in _uid_fields(text):
+            found.append(int(name))
     return found
 
 
 def _end(config: Config, unit: str, host: Host) -> bool:
     """End what the service left: its cgroup killed whole, then no gate-uid
-    process anywhere. Returns whether one had to be killed after the
-    cgroup was gone.
+    process anywhere, killing every one found on each pass (one forked
+    while the last pass killed is found on the next). Returns whether one
+    had to be killed after the cgroup was gone.
 
     Raises:
         GateRunError: the cgroup or a process cannot be ended.
@@ -553,20 +632,16 @@ def _end(config: Config, unit: str, host: Host) -> bool:
             host.sleep(0.05)
         else:
             raise GateRunError(f"the service's cgroup {cgroup} did not go")
-    left = gate_processes(host.proc, config.gate_uid)
-    for pid in left:
-        try:
-            host.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-    if left:
-        for _ in range(100):
-            if not gate_processes(host.proc, config.gate_uid):
-                break
-            host.sleep(0.05)
-        else:
-            raise GateRunError("a process of the gate user would not end")
-    return bool(left)
+    killed = False
+    for _ in range(100):
+        left = gate_processes(host.proc, config.gate_uid)
+        if not left:
+            return killed
+        killed = True
+        for pid in left:
+            host.kill(pid, config.gate_uid)
+        host.sleep(0.05)
+    raise GateRunError("a process of the gate user would not end")
 
 
 # --- Root-written files ---------------------------------------------------
@@ -755,8 +830,24 @@ def service_argv(config: Config, command_id: str, arguments: Path | None,
         "PrivateDevices=yes",
         "NoNewPrivileges=yes",
         None if probe else "ProtectSystem=strict",
-        None if probe else "ProtectHome=read-only",
+        # /home, /root and /run/user are hidden, not only read-only: the
+        # gate's root, its checkouts and its PATH must live elsewhere, or
+        # its commands fail (closed).
+        None if probe else "ProtectHome=yes",
         "ProtectProc=invisible",
+        # No System V IPC or POSIX message queue is shared with the host
+        # or kept between attempts (a shared /dev/shm is PrivateTmp='s and
+        # PrivateDevices='s), and the kernel's knobs stay out of reach.
+        "PrivateIPC=yes",
+        "RemoveIPC=yes",
+        "ProtectKernelTunables=yes",
+        "ProtectKernelModules=yes",
+        "ProtectKernelLogs=yes",
+        "ProtectControlGroups=yes",
+        "ProtectClock=yes",
+        "ProtectHostname=yes",
+        "RestrictRealtime=yes",
+        "SystemCallArchitectures=native",
         "CapabilityBoundingSet=",
         "RestrictSUIDSGID=yes",
         "LockPersonality=yes",
@@ -899,7 +990,16 @@ def _service(config: Config, command: Command | None, command_id: str, host: Hos
     try:
         argv = service_argv(config, command_id, arguments,
                             None if command is None else command.kind)
-        status = (host.run_service or _service_runner)(argv, config.gate_timeout_seconds)
+        try:
+            status = (host.run_service or _service_runner)(argv, config.gate_timeout_seconds)
+        except BaseException:
+            # Interrupted, or systemd-run failed: whatever the service
+            # started still ends before the runner goes.
+            try:
+                _end(config, unit_name(command_id, command is None), host)
+            except GateRunError as error:
+                print(f"gaterun: {error}", file=sys.stderr)
+            raise
     finally:
         if command is not None:
             _remove_root_file(args_dir, command_id, host)
@@ -935,6 +1035,18 @@ def execute(config: Config, command_id: str, host: Host) -> Outcome:
         return _execute(config, command_id, tip, nonce, host)
     finally:
         os.close(lock)
+
+
+def _exists_no_follow(directory: Path, name: str) -> bool:
+    """Whether ``directory`` holds an entry ``name``, of any type, looked
+    at without following a link; a missing directory holds none."""
+    try:
+        os.stat(directory / name, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    except OSError as error:
+        raise GateRunError(f"cannot look at {directory / name}: {error}") from error
+    return True
 
 
 def _lock(config: Config, host: Host) -> int:
@@ -992,6 +1104,15 @@ def _execute(config: Config, command_id: str, tip: str, nonce: str, host: Host) 
         finally:
             os.close(dirfd)
         prune(directory, 2 * config.gate_timeout_seconds, host)
+    if _exists_no_follow(verdict_dir, command_id):
+        # An id is fresh for each command: one with a verdict already ran.
+        raise GateRunError("this id has a verdict already: a command runs once")
+    if _exists_no_follow(host.linger_dir, config.gate_user):
+        # A lingering user has a user manager of its own, outside the
+        # service's cgroup, that would start gate processes between
+        # commands.
+        raise GateRunError(f"the gate user {config.gate_user} lingers (loginctl "
+                           "disable-linger it)")
     result = Outcome("refused", None)
     try:
         if gate_processes(host.proc, config.gate_uid):
@@ -1026,6 +1147,10 @@ def main(argv: list[str] | None = None, host: Host | None = None) -> int:
     is for people; the queue reads the verdict file."""
     args = list(sys.argv[1:] if argv is None else argv)
     host = Host() if host is None else host
+    # SIGTERM and SIGHUP (sudo forwards both) become Interrupted, so the
+    # service is ended and a refused verdict written; SIGINT already
+    # raises KeyboardInterrupt, which takes the same path.
+    previous = {sig: signal.signal(sig, _interrupt) for sig in (signal.SIGTERM, signal.SIGHUP)}
     try:
         if len(args) != 6 or args[0] != "--config" or args[2] != "--config-sha256" \
                 or args[4] != "run" or re.fullmatch(r"[0-9a-f]{64}", args[3]) is None:
@@ -1039,7 +1164,17 @@ def main(argv: list[str] | None = None, host: Host | None = None) -> int:
     except GateRunError as error:
         print(f"gaterun: {error}", file=sys.stderr)
         return 2
+    except (Interrupted, KeyboardInterrupt):
+        print("gaterun: interrupted; the service was ended", file=sys.stderr)
+        return 2
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
     return 0 if outcome.outcome == "passed" else 1
+
+
+def _interrupt(signum: int, frame: object) -> None:
+    raise Interrupted(signal.Signals(signum).name)
 
 
 if __name__ == "__main__":

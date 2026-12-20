@@ -19,9 +19,11 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -105,7 +107,8 @@ class Fixture(unittest.TestCase):
         self.host = Host(root_owners=(0, ME), run_service=self.run_service,
                          cgroup_root=self.root / "cgroup", proc=self.root / "proc",
                          kill=self.kill, sleep=lambda _: None,
-                         uid_map={GATE_UID: ME, QUEUE_UID: ME})
+                         uid_map={GATE_UID: ME, QUEUE_UID: ME},
+                         linger_dir=self.root / "linger")
         self.config = gaterun.parse_config(config_text(self.root).encode())
 
     def run_service(self, argv: list[str], timeout: int) -> int:
@@ -119,7 +122,8 @@ class Fixture(unittest.TestCase):
             (pid / "status").write_text(f"Name:\tx\nUid:\t1\t1\t{GATE_UID}\t1\n")
         return self.status
 
-    def kill(self, pid: int, sig: int) -> None:
+    def kill(self, pid: int, uid: int) -> None:
+        self.assertEqual(uid, GATE_UID)
         shutil.rmtree(self.root / "proc" / str(pid), True)
 
     def commands(self, kind: str = "check", command_id: str = ID, mode: int = 0o600,
@@ -140,6 +144,13 @@ class Fixture(unittest.TestCase):
 
     def verdict(self, command_id: str = ID) -> str:
         return (self.root / "exchange/verdict" / command_id).read_text()
+
+
+#: The IPC and kernel protections every service carries.
+HARDENING = ("PrivateIPC=yes", "RemoveIPC=yes", "ProtectKernelTunables=yes",
+             "ProtectKernelModules=yes", "ProtectKernelLogs=yes", "ProtectControlGroups=yes",
+             "ProtectClock=yes", "ProtectHostname=yes", "RestrictRealtime=yes",
+             "SystemCallArchitectures=native")
 
 
 class IdTest(unittest.TestCase):
@@ -205,6 +216,12 @@ class ConfigTest(unittest.TestCase):
     def test_kinds_are_pinned_templates(self) -> None:
         config = self.parse(kinds={"check": {"argv": [STEP, "{tip}"], "network": []}})
         self.assertEqual(config.kinds["check"].slots, {"tip"})
+        # The narrowest allowed widths, and single hosts, pass.
+        for network in (["10.0.0.0/8"], ["2001::/16"], ["192.0.2.7/32"],
+                        ["2001:db8::1/128"], ["128.0.0.0/8"], ["126.0.0.0/8"]):
+            with self.subTest(network=network):
+                self.assertEqual(self.parse(kinds={"check": {"argv": [STEP], "network": network}})
+                                 .kinds["check"].network, tuple(network))
         bad = [
             {"shell": {"argv": [STEP], "network": []}},
             {"check": {"argv": ["/run/current-system/sw/bin/make"], "network": []}},
@@ -221,6 +238,20 @@ class ConfigTest(unittest.TestCase):
             {"check": {"argv": [STEP], "network": ["127.0.0.0/8"]}},
             {"check": {"argv": [STEP], "network": ["10.0.0.1/8"]}},
             {"check": {"argv": [STEP], "network": ["any"]}},
+            # Wide prefixes that add up to the internet, or reach the host.
+            {"check": {"argv": [STEP], "network": ["0.0.0.0/1", "128.0.0.0/1"]}},
+            {"check": {"argv": [STEP], "network": ["128.0.0.0/1"]}},
+            {"check": {"argv": [STEP], "network": ["126.0.0.0/7"]}},
+            {"check": {"argv": [STEP], "network": ["127.0.0.1/32"]}},
+            {"check": {"argv": [STEP], "network": ["0.0.0.0/32"]}},
+            {"check": {"argv": [STEP], "network": ["::/1"]}},
+            {"check": {"argv": [STEP], "network": ["8000::/1"]}},
+            {"check": {"argv": [STEP], "network": ["::1/128"]}},
+            {"check": {"argv": [STEP], "network": ["::/128"]}},
+            {"check": {"argv": [STEP], "network": ["::ffff:127.0.0.1/128"]}},
+            {"check": {"argv": [STEP], "network": ["::ffff:0.0.0.0/96"]}},
+            {"check": {"argv": [STEP], "network": ["10.0.0.0/7"]}},
+            {"check": {"argv": [STEP], "network": ["2001::/15"]}},
             {},
         ]
         for kinds in bad:
@@ -333,8 +364,9 @@ class ServiceArgvTest(Fixture):
         for wanted in ("User=lq-gate", "Group=lq-gate", "KillMode=control-group",
                        "KillSignal=SIGKILL", "RuntimeMaxSec=600", "MemoryMax=8G",
                        "PrivateTmp=yes", "PrivateDevices=yes", "NoNewPrivileges=yes",
-                       "ProtectSystem=strict", "ProtectHome=read-only",
+                       "ProtectSystem=strict", "ProtectHome=yes",
                        "ProtectProc=invisible", "CapabilityBoundingSet=",
+                       *HARDENING,
                        "RestrictSUIDSGID=yes", "LockPersonality=yes", "RestrictNamespaces=yes",
                        "PrivateNetwork=yes", "RestrictAddressFamilies=AF_UNIX",
                        f"ReadWritePaths={self.root}/gate/attempt",
@@ -358,8 +390,16 @@ class ServiceArgvTest(Fixture):
                        "ReadWritePaths="):
             self.assertFalse([p for p in properties if p.startswith(prefix)], prefix)
         for kept in ("User=lq-gate", "NoNewPrivileges=yes", "CapabilityBoundingSet=",
-                     "PrivateNetwork=yes"):
+                     "PrivateNetwork=yes", *HARDENING):
             self.assertIn(kept, properties)
+
+    def test_every_service_is_hardened_alike(self) -> None:
+        # The reset and every kind carry the IPC and kernel protections.
+        for argv in (self.argv(arguments=None), self.argv(kind="pre-push"),
+                     self.argv(kind="prepare")):
+            properties = self.properties(argv)
+            for wanted in HARDENING:
+                self.assertIn(wanted, properties)
 
     def test_the_signing_key_and_the_nix_socket_are_inaccessible(self) -> None:
         inaccessible = [p for p in self.properties(self.argv())
@@ -499,6 +539,43 @@ class ExecuteTest(Fixture):
         self.assertEqual(killed, [1])
         self.assertFalse(cgroup.exists())
 
+    def test_a_process_forked_while_killing_is_killed_on_the_next_pass(self) -> None:
+        self.commands()
+        self.leftover = True
+        forked = []
+
+        def kill(pid, uid):
+            shutil.rmtree(self.root / "proc" / str(pid), True)
+            if not forked:
+                # It forked before it died.
+                child = self.root / "proc/4343"
+                child.mkdir()
+                (child / "status").write_text(f"Uid:\t1\t{GATE_UID}\t1\t1\n")
+            forked.append(pid)
+
+        self.host.kill = kill
+        self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "leftover-killed")
+        self.assertEqual(forked, [4242, 4343])
+
+    def test_an_interrupted_service_is_ended(self) -> None:
+        self.commands()
+        cgroup = self.root / "cgroup" / gaterun.unit_name(ID)
+
+        def interrupted(argv, timeout):
+            cgroup.mkdir()
+            raise gaterun.Interrupted("SIGTERM")
+
+        def sleep(_):
+            if (cgroup / "cgroup.kill").exists():
+                shutil.rmtree(cgroup, True)
+
+        self.host.run_service = interrupted
+        self.host.sleep = sleep
+        with self.assertRaises(gaterun.Interrupted):
+            gaterun.execute(self.config, ID, self.host)
+        self.assertFalse(cgroup.exists())
+        self.assertIn(" refused check - ", self.verdict())
+
     def test_a_cgroup_that_will_not_go_refuses(self) -> None:
         self.commands()
         (self.root / "cgroup" / gaterun.unit_name(ID)).mkdir()
@@ -545,6 +622,36 @@ class ExecuteTest(Fixture):
             gaterun.execute(self.config, ID, self.host)
         fcntl.flock(fd, fcntl.LOCK_UN)
         self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "passed")
+
+    def test_a_reused_id_refuses_before_its_command_runs(self) -> None:
+        self.commands()
+        self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "passed")
+        first = self.verdict()
+        ran = len(self.ran)
+        self.commands()
+        with self.assertRaises(GateRunError) as caught:
+            gaterun.execute(self.config, ID, self.host)
+        self.assertIn("runs once", str(caught.exception))
+        self.assertEqual(len(self.ran), ran)
+        self.assertEqual(self.verdict(), first)
+        # A link planted in the verdict's place counts as a verdict too.
+        other = "c" * 40 + "-" + "d" * 32
+        (self.root / "exchange/verdict" / other).symlink_to(self.root / "nowhere")
+        self.commands(command_id=other)
+        with self.assertRaises(GateRunError):
+            gaterun.execute(self.config, other, self.host)
+        self.assertEqual(len(self.ran), ran)
+
+    def test_a_lingering_gate_user_refuses(self) -> None:
+        self.commands()
+        (self.root / "linger").mkdir()
+        (self.root / "linger" / "lq-other").write_text("")
+        self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "passed")
+        (self.root / "linger" / "lq-gate").write_text("")
+        self.commands(command_id="e" * 40 + "-" + "f" * 32)
+        with self.assertRaises(GateRunError) as caught:
+            gaterun.execute(self.config, "e" * 40 + "-" + "f" * 32, self.host)
+        self.assertIn("lingers", str(caught.exception))
 
     def test_a_lock_others_can_write_refuses(self) -> None:
         self.commands()
@@ -695,6 +802,74 @@ class MainTest(Fixture):
         self.assertEqual(gaterun.main(["--config", str(path), "--config-sha256", digest,
                                        "run", ID], self.host), 2)
         self.assertEqual(self.ran, [])
+
+
+    def test_sigterm_ends_the_service_and_leaves_a_refused_verdict(self) -> None:
+        path, digest = self.write_config()
+        self.commands()
+        cgroup = self.root / "cgroup" / gaterun.unit_name(ID)
+
+        def interrupted(argv, timeout):
+            # The service is running, with a process of the gate's, when the
+            # runner is told to stop.
+            cgroup.mkdir()
+            pid = self.root / "proc/4242"
+            pid.mkdir()
+            (pid / "status").write_text(f"Uid:\t{GATE_UID}\t{GATE_UID}\t{GATE_UID}\t{GATE_UID}\n")
+            os.kill(os.getpid(), signal.SIGTERM)
+            self.fail("SIGTERM did not interrupt the runner")
+
+        def sleep(_):
+            if (cgroup / "cgroup.kill").exists():
+                shutil.rmtree(cgroup, True)
+
+        self.host.run_service = interrupted
+        self.host.sleep = sleep
+        # A handler of the test's own, which main must put back.
+        before = signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        self.addCleanup(signal.signal, signal.SIGTERM, before)
+        sentinel = signal.default_int_handler
+        signal.signal(signal.SIGTERM, sentinel)
+        before = sentinel
+        self.assertEqual(gaterun.main(["--config", str(path), "--config-sha256", digest, "run",
+                                       ID], self.host), 2)
+        self.assertFalse(cgroup.exists())
+        self.assertFalse((self.root / "proc/4242").exists())
+        self.assertIn(" refused check - ", self.verdict())
+        self.assertFalse(list((self.root / "exchange/args").iterdir()))
+        self.assertIs(signal.getsignal(signal.SIGTERM), before)
+
+
+class KillTest(unittest.TestCase):
+    """The real kill, on a real child process of this test's own uid."""
+
+    def child(self) -> subprocess.Popen:
+        process = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(process.wait)
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        return process
+
+    def test_it_kills_a_process_of_the_uid(self) -> None:
+        process = self.child()
+        gaterun.kill_if_uid(Path("/proc"), process.pid, os.getuid())
+        self.assertEqual(process.wait(timeout=10), -signal.SIGKILL)
+
+    def test_it_spares_a_process_of_another_uid(self) -> None:
+        process = self.child()
+        gaterun.kill_if_uid(Path("/proc"), process.pid, 2**31 - 7)
+        time.sleep(0.2)
+        self.assertIsNone(process.poll())
+
+    def test_a_gone_process_is_no_error(self) -> None:
+        process = self.child()
+        process.kill()
+        process.wait()
+        gaterun.kill_if_uid(Path("/proc"), process.pid, os.getuid())
+
+    def test_the_host_kills_through_it_by_default(self) -> None:
+        process = self.child()
+        Host().kill(process.pid, os.getuid())
+        self.assertEqual(process.wait(timeout=10), -signal.SIGKILL)
 
 
 class StandaloneTest(unittest.TestCase):
