@@ -202,6 +202,18 @@ class PinnedGlobalTest(unittest.TestCase):
         self.assertEqual(gitcmd.git(self.dir / "repo", "config", "--global", "landingqueue.marker"),
                          "pinned")
 
+    def test_the_pin_outranks_a_later_environment_change(self) -> None:
+        # pin_global also writes the process environment, but that can be
+        # changed afterwards (by a library, a test, a hook runner): every git
+        # command still reads the pinned file.
+        other = self.dir / "other-gitconfig"
+        other.write_text("[landingqueue]\n\tmarker = other\n")
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(other)}):
+            self.assertEqual(gitcmd.git_env(self.dir / "repo")["GIT_CONFIG_GLOBAL"],
+                             str(self.pinned))
+            self.assertEqual(gitcmd.git(self.dir / "repo", "config", "--global",
+                                        "landingqueue.marker"), "pinned")
+
     def test_a_pin_that_no_longer_checks_refuses_the_command(self) -> None:
         self.good = False
         with self.assertRaises(gitcmd.GitError) as caught:

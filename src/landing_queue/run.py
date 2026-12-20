@@ -1554,18 +1554,12 @@ class Queue:
             files += sorted(path for path in dropins.iterdir() if path.name.endswith(".conf"))
         commands: list[str] = []
         pre_commands: list[str] = []
-        instance_files: list[Path] = []
         for path in files:
             # A line ending in a backslash continues on the next
             # (systemd.syntax(7)).
             text = re.sub(r"\\\n[ \t]*", " ", _trusted_unit_text(path, owners))
             for line in text.splitlines():
                 line = line.strip()
-                if line.startswith("EnvironmentFile="):
-                    # A leading "-" only makes a missing file not an error.
-                    named = line[len("EnvironmentFile="):].strip().lstrip("-")
-                    if named:
-                        instance_files.append(Path(named))
                 if line.startswith("ExecStartPre="):
                     value = line[len("ExecStartPre="):].strip()
                     pre_commands = [] if not value else pre_commands + [value]
@@ -1574,8 +1568,11 @@ class Queue:
                     commands = [] if not value else commands + [value]
         checks = [command for command in pre_commands if _names_install_check(command)]
         own_unit = self.own_unit() if self.signer is not None else ""
+        instance_files: list[Path] = []
         if self.signer is not None:
-            # As systemd loads them, specifiers (%E, %i, ...) expanded.
+            # As systemd loads them, specifiers (%E, %i, ...) expanded: the
+            # unit's own EnvironmentFile= lines name them only through
+            # specifiers, so they are never parsed from its text.
             instance_files = _environment_file_paths(
                 self.systemd_get(own_unit, SERVICE, "EnvironmentFiles"))
         if self.signer is not None:

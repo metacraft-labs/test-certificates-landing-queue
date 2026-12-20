@@ -139,8 +139,11 @@ class DesignFormsTest(unittest.TestCase):
             validate(OPENPGP.replace(GPG, "/usr/bin/gpg").encode(), HOSTS)
 
     def test_the_two_forms_never_mix(self) -> None:
-        with self.assertRaises(PinnedConfigError):
+        with self.assertRaises(PinnedConfigError) as caught:
             validate((GOOD + "[gpg]\n\tprogram = " + GPG + "\n").encode(), HOSTS)
+        # The key list would refuse gpg.program here too; the mixed-forms
+        # check comes first so the refusal says what is actually wrong.
+        self.assertIn("mixed", str(caught.exception))
 
 
 class NoCredentialTest(unittest.TestCase):

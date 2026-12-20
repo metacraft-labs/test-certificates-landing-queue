@@ -13,6 +13,7 @@ import os
 import shutil
 import subprocess
 import unittest
+import unittest.mock
 from pathlib import Path
 
 from gitfixture import Scratch, git, pin_git_environment
@@ -57,6 +58,19 @@ class SignerTest(unittest.TestCase):
         commit = self.commit(signer)
         self.assertIn("gpgsig", git(self.repo, "cat-file", "commit", commit))
         signer.verify(self.repo, commit)
+
+    def test_the_ambient_global_configuration_does_not_reach_the_format_check(self) -> None:
+        # The %G?/%GF read must see only git's own output: an ambient global
+        # setting such as log.showSignature puts the verifier's report ahead
+        # of the format line, and a good commit would then not verify.
+        signer = self.signer()
+        commit = self.commit(signer)
+        ambient = self.scratch.root / "ambient-gitconfig"
+        ambient.write_text("[log]\n\tshowSignature = true\n")
+        with unittest.mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(ambient)}):
+            # The setting takes effect: git prints a report before the line.
+            self.assertNotEqual(git(self.repo, "log", "-1", "--format=%H", commit), commit)
+            signer.verify(self.repo, commit)
 
     def test_a_signing_failure_refuses(self) -> None:
         with self.assertRaises(SigningError):

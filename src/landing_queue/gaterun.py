@@ -416,8 +416,10 @@ def parse_config(data: bytes) -> Config:
         _plain_path(table[key], key)
     for key in _STORE_KEYS:
         # What root runs, or hands the gate to run, is pinned by its store
-        # path: nobody can change a store path's content in place.
-        if _STORE_PROGRAM.fullmatch(table[key]) is None or ".." in table[key].split("/"):
+        # path: nobody can change a store path's content in place. A ".."
+        # that would climb out of the store is already refused above: every
+        # store key is a path key, and a path must be normalized.
+        if _STORE_PROGRAM.fullmatch(table[key]) is None:
             raise GateRunError(f"{key} must be a program in /nix/store")
     for key in _LIST_KEYS:
         if not all(isinstance(item, str) for item in table[key]):

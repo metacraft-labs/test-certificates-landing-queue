@@ -55,6 +55,13 @@ class ParseRecordTest(unittest.TestCase):
             with self.subTest(text=text[:60]), self.assertRaises(InstallCheckError):
                 parse_record(text.encode())
 
+    def test_a_carriage_return_is_named(self) -> None:
+        # Each value check would refuse a trailing "\r" too; the line-ending
+        # check comes first so the refusal says what is actually wrong.
+        with self.assertRaises(InstallCheckError) as caught:
+            parse_record(self.good().replace("\n", "\r\n").encode())
+        self.assertIn("LF-ended", str(caught.exception))
+
     def test_a_credential_shaped_value_refuses(self) -> None:
         token = "ghp" + "_" + "y" * 36
         with self.assertRaises(InstallCheckError) as caught:
