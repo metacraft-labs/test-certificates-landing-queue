@@ -302,7 +302,7 @@ class ModeTest(HookFixture):
         set_mode(other, "proj", "queue")
         clone = self.root / "records-other"
         git(self.root, "clone", "--quiet", "-b", "other",
-            str(self.root / "origins" / "records.git"), str(clone))
+            (self.root / "origins" / "records.git").resolve().as_uri(), str(clone))
         self.commit("a.txt")
         done = self.push("HEAD:main", env={"LANDING_STORE": str(clone)})
         self.assertIn("in queue mode", done.stderr)
@@ -510,9 +510,13 @@ class RecordPushTest(HookFixture):
     def setUp(self) -> None:
         super().setUp()
         # The same hook, installed in the record store's clone, as a
-        # session or the queue would have it.
-        hooks = self.root / "hooks"
-        git(self.records, "config", "core.hooksPath", str(hooks))
+        # session or the queue would have it: copied into its own hooks
+        # directory (a core.hooksPath in the clone's configuration is not on
+        # the queue's local-configuration allow-list).
+        own = self.records / ".git" / "hooks"
+        for hook in (self.root / "hooks").iterdir():
+            if hook.is_file():
+                shutil.copy2(hook, own / hook.name)
         self.base = git(self.work, "rev-parse", "origin/main")
 
     def store_push(self, *refspecs: str, env=None) -> subprocess.CompletedProcess:
