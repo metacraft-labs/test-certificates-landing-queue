@@ -188,5 +188,22 @@ class KeyFileTest(SignerTest):
         self.assertEqual(set(glob.glob(pattern)), before)
 
 
+class SignatureHeaderTest(unittest.TestCase):
+    """The SSH form is judged from the commit's gpgsig header alone."""
+
+    def test_the_header_is_found(self) -> None:
+        from landing_queue.signing import signature_header
+
+        raw = (b"tree abc\nauthor A <a@b> 1 +0000\ngpgsig -----BEGIN SSH SIGNATURE-----\n"
+               b" U1NIU0lH\n -----END SSH SIGNATURE-----\n\nmessage\n")
+        self.assertIn(b"BEGIN SSH SIGNATURE", signature_header(raw))
+
+    def test_a_marker_in_the_message_is_not_a_signature(self) -> None:
+        from landing_queue.signing import signature_header
+
+        raw = (b"tree abc\nauthor A <a@b> 1 +0000\n\n-----BEGIN SSH SIGNATURE-----\n")
+        self.assertEqual(signature_header(raw), b"")
+
+
 if __name__ == "__main__":
     unittest.main()

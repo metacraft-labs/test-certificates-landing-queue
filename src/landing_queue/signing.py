@@ -35,6 +35,23 @@ class SigningError(Exception):
     """A commit could not be signed, or does not verify against the pinned key."""
 
 
+def signature_header(raw: bytes) -> bytes:
+    """The ``gpgsig`` header of a raw commit object, continuation lines
+    included; empty when it has none. Only the headers before the first
+    blank line count, so a marker in the message is never a signature
+    (git-commit-tree(1); gitformat-signature(5))."""
+    headers = raw.split(b"\n\n", 1)[0].split(b"\n")
+    value: list[bytes] = []
+    for line in headers:
+        if line.startswith(b"gpgsig "):
+            value = [line[len(b"gpgsig "):]]
+        elif value and line.startswith(b" "):
+            value.append(line[1:])
+        elif value:
+            break
+    return b"\n".join(value)
+
+
 def signature_is_pinned(status: str, fingerprint: str, ssh_signed: bool, pinned: str) -> bool:
     """Whether a commit's signature, as git reports it, is the pinned SSH
     key's: good (``%G?`` is ``G``), in SSH form, and by exactly the pinned
@@ -188,11 +205,11 @@ class Signer:
             os.unlink(signers.name)
         status, _, found = gitcmd.text(shown.stdout).partition("\0")
         raw = gitcmd.run(cwd, "cat-file", "commit", commit)
-        ssh_signed = b"-----BEGIN SSH SIGNATURE-----" in raw.stdout
+        ssh_signed = b"-----BEGIN SSH SIGNATURE-----" in signature_header(raw.stdout)
         if shown.returncode != 0 or not signature_is_pinned(status, found, ssh_signed,
                                                             self.fingerprint()):
             raise SigningError(f"{commit[:12]} is not signed by the queue's pinned SSH key "
                                f"(status {status or '?'}, key {found or 'none'})")
 
 
-__all__ = ["Signer", "SigningError", "signature_is_pinned"]
+__all__ = ["Signer", "SigningError", "signature_header", "signature_is_pinned"]
