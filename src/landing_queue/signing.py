@@ -88,14 +88,16 @@ class Signer:
                 "-c", f"gpg.ssh.program={self.program}"]
 
     def commit_tree(self, cwd: Path, tree: str, args: list[str],
-                    extra_env: dict[str, str] | None = None) -> str:
+                    extra_env: dict[str, str] | None = None,
+                    input_bytes: bytes | None = None) -> str:
         """``git commit-tree -S <tree> <args>``, signed; return the commit.
 
         Raises:
             SigningError: git could not sign or make it. Never unsigned.
         """
         done = gitcmd.run(cwd, *self._config(), "commit-tree", "-S", tree, *args,
-                          extra_env={**(extra_env or {}), **self._env()})
+                          extra_env={**(extra_env or {}), **self._env()},
+                          input_bytes=input_bytes)
         commit = gitcmd.text(done.stdout)
         if done.returncode != 0 or not commit:
             raise SigningError(f"cannot sign the queue's commit: {gitcmd.text(done.stderr)}")

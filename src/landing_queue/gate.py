@@ -145,6 +145,7 @@ from pathlib import Path
 import landing_queue
 from landing_queue import certificates, gitcmd, hookset, localconfig, processes
 from landing_queue.refguard import guard_ref_move
+from landing_queue.signing import Signer, SigningError
 from landing_queue.derived import DerivedSettings
 from landing_queue.hold import HoldKeeper, store_env
 from landing_queue.refnames import is_commit_id
@@ -423,6 +424,9 @@ class StepRequest:
             the queue says so at start and in ``status``).
         store: The queue's record store, named to the landing push's hooks
             (``LANDING_STORE``): a queue push always names its store.
+        signer: The queue's signer with the switch on: the regeneration
+            amend is signed, and the queue's commits are verified against
+            the pinned key before the landing push. ``None``: unsigned.
     """
 
     checkout: Path
@@ -443,6 +447,7 @@ class StepRequest:
     mode: str | None = None
     managed_hooks: hookset.Manifest | None = None
     store: Path | None = None
+    signer: Signer | None = None
 
 
 #: The values of :attr:`StepRequest.mode`.
@@ -972,14 +977,24 @@ def _regenerate(
                 if done.returncode != 0:
                     raise gitcmd.GitError(f"cannot stage {path}: {gitcmd.text(done.stderr)}")
             tree = gitcmd.git(checkout, "write-tree", extra_env=env)
-        args = ["commit-tree", "--no-gpg-sign", tree]
-        for parent in parents:
-            args += ["-p", parent]
-        done = gitcmd.run(checkout, *args, "-F", "-", input_bytes=message, timeout=timeout,
-                          extra_env=gitcmd.queue_commit_env(checkout))
-        amended = gitcmd.text(done.stdout)
-        if done.returncode != 0 or not is_commit_id(amended):
-            raise gitcmd.GitError(f"git commit-tree failed: {gitcmd.text(done.stderr)}")
+        parent_args = [arg for parent in parents for arg in ("-p", parent)]
+        if request.signer is not None:
+            # The switch on: signed and verified against the pinned key;
+            # a failure ends the gate, never with an unsigned amend.
+            try:
+                amended = request.signer.commit_tree(
+                    checkout, tree, [*parent_args, "-F", "-"], input_bytes=message,
+                    extra_env=gitcmd.queue_commit_env(checkout))
+                request.signer.verify(checkout, amended)
+            except SigningError as error:
+                raise gitcmd.GitError(f"the regeneration amend: {error}") from error
+        else:
+            done = gitcmd.run(checkout, "commit-tree", "--no-gpg-sign", tree, *parent_args,
+                              "-F", "-", input_bytes=message, timeout=timeout,
+                              extra_env=gitcmd.queue_commit_env(checkout))
+            amended = gitcmd.text(done.stdout)
+            if done.returncode != 0 or not is_commit_id(amended):
+                raise gitcmd.GitError(f"git commit-tree failed: {gitcmd.text(done.stderr)}")
         # commit-tree runs no hook (the landing policy: this commit stays
         # plumbing), so the commit itself is checked before anything else
         # uses it: the tip's parents and message, and a tree that differs
@@ -1038,6 +1053,7 @@ def _push_once(
     if problems:
         return GateOutcome(QUEUE_ERROR, "push", "the gate checkout is not as the queue "
                            "left it", lines=tuple(problems))
+
     # The pinned hooks directory: a check cannot switch the pre-push gate
     # off by pointing core.hooksPath elsewhere.
     argv = ["git", "-c", f"core.hooksPath={hooks}", "push", "--porcelain",
@@ -1923,6 +1939,8 @@ class GateRunner:
         self.managed_hooks: Path | None = None
         # The queue's record store, named to the landing push's hooks.
         self.store: Path | None = None
+        # The queue's signer with the switch on; None: unsigned.
+        self.signer: Signer | None = None
         self._tick = tick or (lambda: None)
         self._clock = clock
         self._wait_report = wait_report
@@ -2484,6 +2502,11 @@ class GateRunner:
             argv += ["--managed-hooks", str(self.managed_hooks)]
         if self.store is not None:
             argv += ["--store", str(self.store)]
+        if self.signer is not None:
+            argv += ["--signing-key", str(self.signer.key),
+                     "--signing-program", str(self.signer.program),
+                     "--signing-email", self.signer.email,
+                     "--signing-key-sha256", self.signer.public_sha256]
         argv += ["--scratch", str(self._scratch)]
         if self.plugin_revision is not None:
             argv += ["--plugin-revision", self.plugin_revision]

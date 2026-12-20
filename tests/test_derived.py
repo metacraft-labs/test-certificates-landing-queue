@@ -14,6 +14,8 @@ fixed verdict use them too, so nothing here is scripted.
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 import stat
 import sys
 import textwrap
@@ -139,10 +141,10 @@ class DerivedFixture(unittest.TestCase):
     def plugin(self):
         return load_plugin(self.gate, self.base())
 
-    def build(self, candidates):
+    def build(self, candidates, **more):
         plugin = self.plugin()
         return build_batch(self.gate, self.base(), candidates, self.sessions, "main", 4,
-                           self.root / "cache", derived=plugin.derived)
+                           self.root / "cache", derived=plugin.derived, **more)
 
     def runner(self) -> GateRunner:
         plugin = self.plugin()
@@ -859,3 +861,47 @@ class RenameGuardBeyondTheDiffLimitTest(DerivedFixture):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(shutil.which("ssh-keygen"), "ssh-keygen is not on PATH")
+class SignedRegenerationTest(StepRegenerationTest):
+    """With a signer (the switch on), the batch's merges and the
+    regeneration amend are signed, and the landing push goes only when the
+    queue's first-parent commits verify against the pinned key."""
+
+    def signer(self, program: str | None = None):
+        import hashlib
+
+        from landing_queue.signing import Signer
+
+        keygen = shutil.which("ssh-keygen")
+        key = self.root / "keys" / "queue"
+        if not key.exists():
+            key.parent.mkdir(mode=0o700)
+            subprocess.run([keygen, "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+        pub_sha = hashlib.sha256(Path(f"{key}.pub").read_bytes().split()[1]).hexdigest()
+        return Signer(key, Path(program or keygen), "queue@example.invalid", pub_sha)
+
+    def test_a_signed_batch_lands_with_a_signed_amend(self) -> None:
+        signer = self.signer()
+        a = self.candidate("a", {"tests/a_test": "a\n"})
+        b = self.candidate("b", {"tests/b_test": "b\n"}, 1)
+        base = self.base()
+        batch = self.build([a, b], signer=signer)
+        outcome = self.step(batch.tip, base, signer=signer)
+        self.assertEqual(outcome.kind, LANDED, outcome)
+        landed = git(self.origin, "rev-parse", "main")
+        self.assertNotEqual(landed, batch.tip, "the tip was amended")
+        for commit in git(self.gate, "rev-list", "--first-parent", f"{base}..{landed}").split():
+            signer.verify(self.gate, commit)
+
+    def test_a_signing_failure_on_the_amend_lands_nothing(self) -> None:
+        a = self.candidate("a", {"tests/a_test": "a\n"})
+        b = self.candidate("b", {"tests/b_test": "b\n"}, 1)
+        base = self.base()
+        batch = self.build([a, b], signer=self.signer())
+        outcome = self.step(batch.tip, base, signer=self.signer(program="/bin/false"))
+        self.assertNotEqual(outcome.kind, LANDED, outcome)
+        # Refused at the amend itself, not only by the check before the push.
+        self.assertIn("regeneration amend", str(outcome))
+        self.assertEqual(git(self.origin, "rev-parse", "main"), base)

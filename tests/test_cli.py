@@ -222,7 +222,28 @@ class StepManagedHooksTest(unittest.TestCase):
         self.assertEqual(len(seen), 1)
         self.assertEqual(seen[0].store, self.dir / "records")
 
+    def test_the_signer_reaches_the_request(self) -> None:
+        seen = self.request_for("--signing-key", str(self.dir / "key"),
+                                "--signing-program", "/nix/store/x-openssh/bin/ssh-keygen",
+                                "--signing-email", "queue@example.invalid",
+                                "--signing-key-sha256", "a" * 64)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual((seen[0].signer.key, seen[0].signer.public_sha256),
+                         (self.dir / "key", "a" * 64))
+
+    def test_a_partial_signer_refuses(self) -> None:
+        from landing_queue import cli
+
+        args = cli._parser().parse_args(
+            ["step", "--checkout", str(self.dir), "--tip", "a" * 40, "--base", "b" * 40,
+             "--branch", "main", "--url", "https://h.example/r.git", "--state-dir",
+             str(self.dir), "--status", str(self.dir / "s"), "--log", str(self.dir / "l"),
+             "--signing-key", str(self.dir / "key")])
+        with self.assertRaises(cli.CliError):
+            cli._signer(args)
+
     def test_without_it_the_request_has_none(self) -> None:
         seen = self.request_for()
         self.assertEqual(len(seen), 1)
         self.assertIsNone(seen[0].managed_hooks)
+        self.assertIsNone(seen[0].signer)

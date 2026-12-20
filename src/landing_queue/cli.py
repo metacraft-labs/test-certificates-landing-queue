@@ -62,6 +62,25 @@ class CliError(Exception):
     """A problem the user can fix, reported as one line."""
 
 
+def _signer(args: argparse.Namespace):
+    """The step's signer from its four signing arguments: all, or none.
+
+    Raises:
+        CliError: some are given and others not.
+    """
+    from landing_queue.signing import Signer
+
+    values = (args.signing_key, args.signing_program, args.signing_email,
+              args.signing_key_sha256)
+    if all(value is None for value in values):
+        return None
+    if any(value is None for value in values):
+        raise CliError("give --signing-key, --signing-program, --signing-email and "
+                       "--signing-key-sha256 together")
+    return Signer(args.signing_key, args.signing_program, args.signing_email,
+                  args.signing_key_sha256)
+
+
 def _manifest(path: Path | None):
     """The managed-hooks manifest at ``path``, or None when not given.
 
@@ -128,6 +147,10 @@ def _parser() -> argparse.ArgumentParser:
                       help="a path no sibling pin may name (repeatable)")
     step.add_argument("--allow-file-urls", action="store_true", help=argparse.SUPPRESS)
     step.add_argument("--store", type=Path, help="the queue's record store, named to the push's hooks")
+    step.add_argument("--signing-key", type=Path, help="the queue's signing key (switch on)")
+    step.add_argument("--signing-program", type=Path, help="the pinned ssh-keygen")
+    step.add_argument("--signing-email", help="the signer's principal")
+    step.add_argument("--signing-key-sha256", help="the pinned public key's sha256")
     step.add_argument("--managed-hooks", type=Path,
                       help="the managed-hooks manifest; without it the hooks check is off")
     step.add_argument("--ack", type=Path, help="wait for this file before checking (the hold)")
@@ -408,7 +431,7 @@ def _step(args: argparse.Namespace) -> None:
         scratch=args.scratch, plugin_revision=args.plugin_revision,
         regenerate_only=args.regenerate_only, repair_index=args.repair_index,
         mode=args.mode,
-        managed_hooks=_manifest(args.managed_hooks), store=args.store,
+        managed_hooks=_manifest(args.managed_hooks), store=args.store, signer=_signer(args),
     )
     status = StatusWriter(args.status)
     try:
