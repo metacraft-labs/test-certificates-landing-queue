@@ -2078,3 +2078,28 @@ class VerifyInstallLineTest(PinnedGitConfigStartTest):
     def test_the_variable_in_the_environment_refuses(self) -> None:
         with self.assertRaises(ConfigError):
             InstanceConfig.from_env({**self.env, "LANDING_INSTALL_RECORD_SHA256": "e" * 64})
+
+
+    def test_any_prefix_but_exactly_root_refuses(self) -> None:
+        # "-" makes systemd ignore the check's failure and start anyway.
+        for prefix in ("-+", "+-", "-", "@+", "!", "+!"):
+            with self.subTest(prefix=prefix), self.assertRaises(ConfigError):
+                self.start_with(f"ExecStartPre={prefix}/p/python -m landing_queue.cli "
+                                f"verify-install --install-record-sha256 {'e' * 64}\n")
+
+    def test_two_install_check_lines_refuse(self) -> None:
+        line = ("ExecStartPre=+/p/python -m landing_queue.cli verify-install "
+                f"--install-record-sha256 {'e' * 64}\n")
+        with self.assertRaises(ConfigError):
+            self.start_with(line + line)
+
+    def test_a_drop_in_reset_that_removes_it_refuses(self) -> None:
+        import dataclasses
+
+        queue = self.pinned_queue()
+        dropins = Path(f"{queue.config.unit_file}.d")
+        dropins.mkdir()
+        (dropins / "reset.conf").write_text("[Service]\nExecStartPre=\n")
+        with self.assertRaises(ConfigError) as caught:
+            queue.start()
+        self.assertIn("verify-install", str(caught.exception))

@@ -185,11 +185,24 @@ def _trusted_unit_text(path: Path, owners: tuple[int, ...]) -> str:
     return text
 
 
+def _names_install_check(command: str) -> bool:
+    """Whether an ExecStartPre= command is the install check, whatever its
+    prefix (so that a second one, or one with a wrong prefix, is seen)."""
+    try:
+        words = shlex.split(command.lstrip("-@:+!|"))
+    except ValueError:
+        return "verify-install" in command
+    return any((word == "landing_queue.cli" or os.path.basename(word) == "landing-queue")
+               and index + 1 < len(words) and words[index + 1] == "verify-install"
+               for index, word in enumerate(words))
+
+
 def _runs_install_check(command: str) -> bool:
-    """Whether an ExecStartPre= command runs the install check as root
-    (the ``+`` prefix) with a record sha256."""
-    prefix = command[:len(command) - len(command.lstrip("-@:+!"))]
-    if "+" not in prefix:
+    """Whether an ExecStartPre= command runs the install check as root,
+    with exactly the ``+`` prefix (``-`` would let a failed check start the
+    queue anyway), and a record sha256."""
+    prefix = command[:len(command) - len(command.lstrip("-@:+!|"))]
+    if prefix != "+":
         return False
     try:
         words = shlex.split(command.lstrip("-@:+!"))
@@ -1348,13 +1361,14 @@ class Queue:
                 if line.startswith("ExecStart="):
                     value = line[len("ExecStart="):].strip()
                     commands = [] if not value else commands + [value]
-        if self.signer is not None and not any(_runs_install_check(command)
-                                               for command in pre_commands):
+        checks = [command for command in pre_commands if _names_install_check(command)]
+        if self.signer is not None and (len(checks) != 1 or not _runs_install_check(checks[0])):
             # D1: with the switch on, root checks the install against a
             # fresh clone before every start.
             raise ConfigError(f"the gate-user switch is on, but the installed unit {unit} does "
-                              "not run 'verify-install --install-record-sha256 <sha256>' as "
-                              "root before the queue (ExecStartPre=+)")
+                              "not run 'verify-install --install-record-sha256 <sha256>' "
+                              "exactly once, as root, before the queue (ExecStartPre=+, with "
+                              "no other prefix: '-' would start the queue after a failed check)")
         if self.signer is not None:
             # With the switch on, the instance file is root's like the unit
             # (D2): candidate code must not be able to rewrite what the next
