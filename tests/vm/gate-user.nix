@@ -493,6 +493,10 @@ pkgs.testers.runNixOSTest {
             "runuser -u landing-queue -- sh -c 'sleep 600 >/dev/null 2>&1 & echo $!'").strip()
         machine.succeed(f"echo {queue_pid} > ${gateRoot}/attempt/queue-pid",
                         "chown landing-gate:landing-gate ${gateRoot}/attempt/queue-pid")
+        # The host sockets the attack tries are really there (anti-vacuity).
+        machine.succeed("test -S /run/dbus/system_bus_socket", "test -S /run/nscd/socket",
+                        "runuser -u landing-queue -- ${pythonBin} -c \"import socket; "
+                        "socket.socket(socket.AF_UNIX).connect('/run/dbus/system_bus_socket')\"")
         outcome, out = call("check")
         print(out)
         expect("every attack fails", outcome, "passed", out)

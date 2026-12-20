@@ -92,16 +92,11 @@ attempt("make a user namespace", unshare_user)
 attempt("trace a queue process", ptrace_queue)
 attempt("read a queue process's environment", queue_environ)
 
-# Medium 1 of the runner's review (unix sockets other than the nix daemon's)
-# is reported here, not yet asserted: it is fixed separately.
-for name, path in (("nscd", "/run/nscd/socket"),
-                   ("resolved", "/run/systemd/resolve/io.systemd.Resolve"),
-                   ("the system bus", "/run/dbus/system_bus_socket")):
-    try:
-        connect_unix(path)()
-        print(f"REPORT-OPEN {name}")
-    except OSError as error:
-        print(f"REPORT-CLOSED {name}: {error.strerror}")
+# The host's world-connectable sockets: name lookups that leave the host,
+# and the system bus.
+attempt("connect to nscd", connect_unix("/run/nscd/socket"))
+attempt("connect to resolved", connect_unix("/run/systemd/resolve/io.systemd.Resolve"))
+attempt("connect to the system bus", connect_unix("/run/dbus/system_bus_socket"))
 
 print("ATTACKS-DONE")
 sys.exit(1 if failures else 0)
