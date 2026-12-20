@@ -1198,7 +1198,10 @@ class _Publication:
             return "unpublished", (".gitmodules",), f".gitmodules does not parse: {broken}"
         # The submodule-url rule, on every entry the gate would init from,
         # before any of them reaches git's configuration.
-        breaks = self._url_rule_breaks(tree)
+        # Only what the candidate chose: an entry that already broke the
+        # rule on the landing tip is not this candidate's to answer for.
+        landed = set(self._url_rule_breaks(f"{before}^{{tree}}"))
+        breaks = [b for b in self._url_rule_breaks(tree) if b not in landed]
         if breaks:
             return "submodule-url", tuple(p for p, _ in breaks), "; ".join(d for _, d in breaks)
         # A pin published at the old url need not exist at a new one, so a

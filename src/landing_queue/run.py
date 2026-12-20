@@ -951,7 +951,7 @@ class Queue:
                     config.landing_branch, plugin.batch_max, config.state_dir / "cache",
                     self.state.strikes, remote=config.remote,
                     submodule_hosts=plugin.submodule_hosts, diagnostics=plugin.diagnostics,
-                    merge_budget=MERGE_BUDGET, tick=self.tick, derived=plugin.derived,
+                    gate_identity=self.gate_identity, merge_budget=MERGE_BUDGET, tick=self.tick, derived=plugin.derived,
                     regenerate_base=self._counted(runner, runner.regenerate),
                     repairs=plugin.repairs, repair=self._counted(runner, runner.repair),
                     repairs_tried=self.state.repairs_tried, checks=checks,

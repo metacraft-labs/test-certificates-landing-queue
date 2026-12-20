@@ -19,7 +19,7 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
-from gitfixture import Scratch, git, pin_git_environment
+from gitfixture import TEST_GATE_IDENTITY, Scratch, git, pin_git_environment
 
 from landing_queue.batch import LeftOut, Postponed, build_batch
 from landing_queue.bounces import from_left_out, parse_record, serialize_record
@@ -344,7 +344,7 @@ class IsolationTest(ChecksFixture):
         git(subseed, "push", "--quiet", "origin", "HEAD:main")
         git(self.seed, "switch", "--quiet", "main")
         git(self.seed, "-c", "protocol.file.allow=always", "submodule", "add", "--quiet",
-            str(sub), "sub")
+            sub.resolve().as_uri(), "sub")
         git(self.seed / "sub", "checkout", "--quiet", first)
         git(self.seed, "add", "sub")
         git(self.seed, "commit", "--quiet", "-m", "sub")
@@ -615,7 +615,7 @@ class RedSubmoduleBumpTest(ChecksFixture):
         second = git(sub_seed, "rev-parse", "HEAD")
         self.assertNotEqual(first, second)
         git(self.seed, "-c", "protocol.file.allow=always", "submodule", "add", "--quiet",
-            str(sub), "sub")
+            sub.resolve().as_uri(), "sub")
         git(self.seed / "sub", "checkout", "--quiet", first)
         git(self.seed, "add", "sub")
         git(self.seed, "commit", "--quiet", "-m", "add sub")
@@ -637,7 +637,7 @@ class RedSubmoduleBumpTest(ChecksFixture):
                             lambda line: None, poll=0.05, allow_file_urls=True)
         result = land(self.gate, runner.run, [bump], self.sessions, "main", 4,
                       self.root / "cache", Strikes(), allow_file_urls=True,
-                      checks=self.checks())
+                      gate_identity=TEST_GATE_IDENTITY, checks=self.checks())
         self.assertEqual([(b.candidate.branch, b.reason) for b in result.bounces],
                          [("bump", "red")], result)
         # The next round: an unrelated candidate.

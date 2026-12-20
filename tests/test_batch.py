@@ -806,8 +806,14 @@ class SubmoduleTest(BatchTest):
         # The path is the candidate's choice: ../sub.git under the file://
         # superproject remote resolves into a directory the gate user can
         # write.
-        (self.scratch.root / "origins").chmod(0o777)
-        snap = self.pin_branch("relw", self.sub_commit(push=True))
+        # The candidate's own relative url, into a directory under the
+        # superproject remote's parent that the gate user can write.
+        open_dir = self.scratch.root / "origins" / "open"
+        open_dir.mkdir()
+        open_dir.chmod(0o777)
+        git(self.scratch.root, "clone", "--quiet", "--bare",
+            str(self.scratch.root / "origins" / "sub.git"), str(open_dir / "sub.git"))
+        snap = self.pin_branch("relw", self.published, url="../open/sub.git")
         batch = self.build([self.candidate("relw", snap)])
         self.assertEqual([(o.reason, o.paths) for o in batch.left_out],
                          [("submodule-url", ("sub",))])
