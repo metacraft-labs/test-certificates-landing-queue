@@ -836,7 +836,7 @@ class SubmoduleTest(BatchTest):
         self.assertEqual([(o.reason, o.paths) for o in batch.left_out],
                          [("submodule-url", ("sub",))])
 
-    def test_changing_an_entry_already_bad_on_the_tip_is_judged(self) -> None:
+    def test_a_bad_tip_entry_postpones_until_a_candidate_corrects_it(self) -> None:
         # The landing tip already carries a bad entry (its update is a
         # command). A candidate that only pins a new commit is not bounced
         # for it; one that changes the entry, here its url to ssh, chose
@@ -847,14 +847,22 @@ class SubmoduleTest(BatchTest):
         git(self.seed, "push", "--quiet", "origin", "main")
         git(self.gate, "fetch", "--quiet", "origin")
         self.base = git(self.seed, "rev-parse", "main")
+        # The bad tip entry is the queue's own state: a candidate that
+        # keeps it is postponed as queue-config, never bounced.
         pin = self.pin_branch("pin", self.sub_commit(push=True))
+        kept = self.build([self.candidate("pin", pin)], submodule_hosts=["h.example"])
+        self.assertEqual(kept.left_out, ())
+        self.assertEqual([(p.branch, p.kind) for p in kept.postponed], [("pin", "queue-config")])
+        self.assertIn("submodule sub", kept.postponed[0].detail)
+        # One that changes the entry to another bad value chose it: bounced.
         changed = self.pin_branch("chg", self.published, url="ssh://h.example/sub.git")
-        alone = self.build([self.candidate("pin", pin)], submodule_hosts=["h.example"])
-        self.assertEqual(alone.left_out, ())
-        self.assertEqual([m.branch for m in alone.merged], ["pin"])
         batch = self.build([self.candidate("chg", changed)], submodule_hosts=["h.example"])
         self.assertEqual([(o.branch, o.reason) for o in batch.left_out],
                          [("chg", "submodule-url")])
+        # One that corrects it (the update line gone) is the way out: admitted.
+        fixed = self.pin_branch("fix", self.sub_commit(push=True), url="../sub.git")
+        way_out = self.build([self.candidate("fix", fixed)], submodule_hosts=["h.example"])
+        self.assertEqual([m.branch for m in way_out.merged], ["fix"])
 
     def test_admission_refuses_an_update_other_than_checkout(self) -> None:
         snap = self.pin_branch("up", self.sub_commit(push=True))

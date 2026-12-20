@@ -1012,6 +1012,10 @@ class Queue:
         # A postponement by the queue's own configuration is logged the
         # round it starts, naming the conflict; the alert follows after an
         # hour if it does not clear.
+        # The status carries the standing ones each round, so whoever reads
+        # it sees what the queue waits on.
+        self._status["queue_config"] = sorted({item.detail for item in result.postponed
+                                               if item.kind == "queue-config"})
         for item in result.postponed:
             if item.kind == "queue-config" and \
                     self.state.postponed_since.get((item.branch, item.snapshot)) == now:

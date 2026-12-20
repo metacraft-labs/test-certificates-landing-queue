@@ -135,9 +135,12 @@ class ChecksFixture(unittest.TestCase):
                                **more)
 
     def build(self, candidates, checks: CandidateChecks | None = None):
+        # The scratch submodules are file:// repositories: file urls on, and
+        # the test gate identity, so they conform to the submodule-url rule.
         return build_batch(self.gate, self.base(), candidates, self.sessions, "main", 4,
-                           self.root / "cache", checks=checks if checks is not None
-                           else self.checks())
+                           self.root / "cache", allow_file_urls=True,
+                           gate_identity=TEST_GATE_IDENTITY,
+                           checks=checks if checks is not None else self.checks())
 
     def clean(self, where: Path | None = None) -> str:
         return git(where or self.gate, "status", "--porcelain", "--untracked-files=all",

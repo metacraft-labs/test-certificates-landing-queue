@@ -1198,12 +1198,9 @@ class _Publication:
             return "unpublished", (".gitmodules",), f".gitmodules does not parse: {broken}"
         # The submodule-url rule, on every entry the gate would init from,
         # before any of them reaches git's configuration.
-        # Only what the candidate chose: an entry that already broke the
-        # rule on the landing tip is not this candidate's to answer for.
-        landed = set(self._url_rule_breaks(f"{before}^{{tree}}"))
-        breaks = [b for b in self._url_rule_breaks(tree) if b not in landed]
-        if breaks:
-            return "submodule-url", tuple(p for p, _ in breaks), "; ".join(d for _, d in breaks)
+        verdict = self._url_rule_verdict(before, tree)
+        if verdict is not None:
+            return verdict
         # A pin published at the old url need not exist at a new one, so a
         # gitlink whose url the merge changes is checked too.
         old_urls, _ = self._submodule_urls(f"{before}^{{tree}}")
@@ -1265,54 +1262,85 @@ class _Publication:
             return "unpublished", f"{path} pins {commit}, which no branch or tag of {resolved} contains"
         return None
 
-    def _url_rule_breaks(self, tree: str) -> list[tuple[str, str]]:
-        """``(path, detail)`` for each ``.gitmodules`` entry of ``tree`` that
-        breaks the submodule-url rule: its url, resolved against the
-        superproject's remote when relative, is not ``https://`` or a
-        ``file://`` path the gate user cannot write, or carries user
-        information; or its ``update`` is not ``checkout``."""
+    def _entries(self, tree: str) -> dict[str, dict[str, tuple[str, ...]]]:
+        """Every ``submodule.<name>.*`` key of ``tree``'s ``.gitmodules``, by
+        submodule name: ``{name: {key: values}}``. No file gives none."""
         if gitcmd.run(self.checkout, "cat-file", "-e", f"{tree}:.gitmodules",
                       timeout=STEP_TIMEOUT).returncode != 0:
-            return []
+            return {}
         done = gitcmd.run(self.checkout, "config", "-z", "--blob", f"{tree}:.gitmodules",
-                          "--get-regexp", r"^submodule\..*\.(path|url|update)$",
-                          timeout=STEP_TIMEOUT)
-        entries: dict[str, dict[str, str]] = {}
+                          "--get-regexp", r"^submodule\.", timeout=STEP_TIMEOUT)
+        entries: dict[str, dict[str, tuple[str, ...]]] = {}
         for record in done.stdout.split(b"\0"):
             key, _, value = _display(record).partition("\n")
             name, dot, field = key[len("submodule."):].rpartition(".")
             if dot:
-                entries.setdefault(name, {})[field] = value
-        breaks = []
-        for name, entry in sorted(entries.items()):
-            path = entry.get("path", name)
-            update = entry.get("update")
-            if update is not None and update != "checkout":
-                breaks.append((path, f"submodule {path}: update = {update!r}, not 'checkout'"))
-            url = entry.get("url")
-            if url is None:
-                continue
-            if url.startswith(("./", "../")):
-                # A relative url inherits the superproject remote's scheme
-                # and host, so a break of the scheme rule there is the
-                # queue's own remote, never the candidate's: the start check
-                # refuses such a remote, and one changed under a running
-                # queue is postponed as queue-config by the publication
-                # check. The candidate chose only the path, which matters
-                # for a file:// remote: it must not land somewhere the gate
-                # user can write.
-                base = urlsplit(self._superproject())
-                if base.scheme.lower() != "file" or not self.allow_file:
-                    continue
-            try:
-                resolved = resolve_submodule_url(self._superproject(), url)
-            except (ValueError, BatchError) as error:
-                breaks.append((path, f"submodule {path}: {_redact(url)}: {error}"))
-                continue
-            problem = submodule_url_problem(resolved, self.allow_file, self.gate_identity)
-            if problem is not None:
-                breaks.append((path, f"submodule {path}: {_redact(resolved)} {problem}"))
+                fields = entries.setdefault(name, {})
+                fields[field] = fields.get(field, ()) + (value,)
+        return entries
+
+    def _entry_breaks(self, name: str, fields: dict[str, tuple[str, ...]]) -> list[tuple[str, str]]:
+        """``(path, detail)`` for each way one ``.gitmodules`` entry breaks
+        the submodule-url rule: its url, resolved against the
+        superproject's remote when relative, is not ``https://`` or a
+        ``file://`` path the gate user cannot write, or carries user
+        information; or its ``update`` is not ``checkout``."""
+        entry = {key: values[-1] for key, values in fields.items()}
+        breaks: list[tuple[str, str]] = []
+        path = entry.get("path", name)
+        update = entry.get("update")
+        if update is not None and update != "checkout":
+            breaks.append((path, f"submodule {path}: update = {update!r}, not 'checkout'"))
+        url = entry.get("url")
+        if url is None:
+            return breaks
+        if url.startswith(("./", "../")):
+            # A relative url inherits the superproject remote's scheme
+            # and host, so a break of the scheme rule there is the
+            # queue's own remote, never the candidate's: the start check
+            # refuses such a remote, and one changed under a running
+            # queue is postponed as queue-config by the publication
+            # check. The candidate chose only the path, which matters
+            # for a file:// remote: it must not land somewhere the gate
+            # user can write.
+            base = urlsplit(self._superproject())
+            if base.scheme.lower() != "file" or not self.allow_file:
+                return breaks
+        try:
+            resolved = resolve_submodule_url(self._superproject(), url)
+        except (ValueError, BatchError) as error:
+            breaks.append((path, f"submodule {path}: {_redact(url)}: {error}"))
+            return breaks
+        problem = submodule_url_problem(resolved, self.allow_file, self.gate_identity)
+        if problem is not None:
+            breaks.append((path, f"submodule {path}: {_redact(resolved)} {problem}"))
         return breaks
+
+    def _url_rule_verdict(self, before: str, tree: str):
+        """The submodule-url rule on ``tree`` against the landing tip
+        ``before``, per submodule name, or ``None`` when nothing breaks it.
+
+        An entry the candidate adds, renames, or changes in any key is its
+        choice: a break there bounces it (``submodule-url``). An entry the
+        tip already has, unchanged, is the queue's own state: a break there
+        postpones the candidate (``queue-config``), so that only a
+        candidate that removes or corrects the entry gets through. A
+        removed entry is never judged.
+        """
+        tip = self._entries(f"{before}^{{tree}}")
+        bounce: list[tuple[str, str]] = []
+        standing: list[tuple[str, str]] = []
+        for name, fields in sorted(self._entries(tree).items()):
+            breaks = self._entry_breaks(name, fields)
+            (standing if tip.get(name) == fields else bounce).extend(breaks)
+        if bounce:
+            return "submodule-url", tuple(p for p, _ in bounce), "; ".join(d for _, d in bounce)
+        if standing:
+            return ("queue-config", tuple(p for p, _ in standing),
+                    "the landing tip's .gitmodules breaks the submodule-url rule, so the "
+                    "queue waits for a candidate that removes or corrects the entry: "
+                    + "; ".join(d for _, d in standing))
+        return None
 
     def require_usable_remote_for(self, tree: str) -> None:
         """Raise :class:`BatchError` if ``tree``'s ``.gitmodules`` has a

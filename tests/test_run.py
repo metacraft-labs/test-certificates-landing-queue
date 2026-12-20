@@ -1290,6 +1290,9 @@ class QueueConfigPostponementLogTest(LoopFixture):
         self.assertEqual(len(lines), 1, self.logged[logged:])
         self.assertIn("submodule file urls are off", lines[0])
         self.assertIn("rel at", lines[0])
+        # And the land status says what the queue waits on.
+        self.assertTrue(any("submodule file urls are off" in notice
+                            for notice in queue._status["queue_config"]), queue._status)
         # Once, the round it starts: the next round, still postponed, logs
         # nothing new (the hour's alert follows if it does not clear).
         self.clock.now += 60
