@@ -245,6 +245,45 @@ def install_listing(install: Path) -> dict[str, tuple[str, str]]:
     return listing
 
 
+def ownership_problems(install: Path, owners: tuple[int, ...], group: int) -> list[str]:
+    """What others could change in ``install`` (all but its top-level
+    ``.git``): every entry, the top included, must be a trusted owner's, in
+    ``group``, with no group or other write (a link's own mode aside), and
+    every file must have exactly one link (a hard link elsewhere could be
+    written through)."""
+    problems: list[str] = []
+
+    def judge(path: Path, info: os.stat_result) -> None:
+        relative = os.path.relpath(path, install)
+        if info.st_uid not in owners:
+            problems.append(f"{relative} is owned by uid {info.st_uid}")
+        if info.st_gid != group:
+            problems.append(f"{relative} has group {info.st_gid}")
+        if not stat.S_ISLNK(info.st_mode) and info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            problems.append(f"{relative} is writable by its group or others")
+        if stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
+            problems.append(f"{relative} has {info.st_nlink} links")
+
+    def walk(directory: Path, top: bool) -> None:
+        try:
+            names = sorted(os.listdir(directory))
+        except OSError as error:
+            problems.append(f"cannot list {directory}: {error}")
+            return
+        for name in names:
+            if top and name == ".git":
+                continue
+            path = directory / name
+            info = os.lstat(path)
+            judge(path, info)
+            if stat.S_ISDIR(info.st_mode):
+                walk(path, False)
+
+    judge(Path(install), os.lstat(install))
+    walk(Path(install), True)
+    return problems
+
+
 def _git_env(home: Path, global_config: Path, credential: bytes | None) -> dict[str, str]:
     env = {"HOME": str(home), "GNUPGHOME": str(home), "PATH": "/nonexistent",
            "GIT_NO_REPLACE_OBJECTS": "1", "GIT_CONFIG_NOSYSTEM": "1",
@@ -319,6 +358,10 @@ def verify_install(install: Path, record_path: Path, record_sha256: str, work_ro
             tree[path] = (mode, object_id)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
+    owned = ownership_problems(install, owners, group)
+    if owned:
+        shown = "; ".join(owned[:10]) + (" and more" if len(owned) > 10 else "")
+        raise InstallCheckError(f"the install can be changed by others: {shown}")
     have = install_listing(install)
     differences = sorted(path for path in set(tree) | set(have) if tree.get(path) != have.get(path))
     if differences:
@@ -351,8 +394,8 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-__all__ = ["InstallCheckError", "Record", "install_listing", "main", "parse_record",
-           "verify_install"]
+__all__ = ["InstallCheckError", "Record", "install_listing", "main", "ownership_problems",
+           "parse_record", "verify_install"]
 
 
 if __name__ == "__main__":

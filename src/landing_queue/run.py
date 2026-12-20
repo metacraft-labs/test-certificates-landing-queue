@@ -75,6 +75,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from landing_queue import gitcmd, hookset, keystore, localconfig, pinnedconfig
+from landing_queue.installcheck import ownership_problems
 from landing_queue.signing import Signer, SigningError
 from landing_queue.trusted import TrustedFileError, parent_chain_problems, read_pinned_file
 from landing_queue.batch import gate_writable_problem
@@ -1442,8 +1443,12 @@ class Queue:
             problems.append(f"{install} is owned by uid {info.st_uid}, not a trusted owner")
         elif info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
             problems.append(f"{install} is writable by its group or others")
+        if not problems:
+            # Every entry, not only the top: a module others can write
+            # would load with the queue.
+            problems = ownership_problems(install, self.trusted_owners, self.trusted_group)
         if problems:
-            raise ConfigError("the install cannot be trusted: " + "; ".join(problems))
+            raise ConfigError("the install cannot be trusted: " + "; ".join(problems[:10]))
 
     def _refuse_switch_on_without_queue_push(self) -> None:
         """With the switch on, the gate runs with none of the queue's

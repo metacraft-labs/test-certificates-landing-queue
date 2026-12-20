@@ -2016,6 +2016,17 @@ class InstallOwnershipTest(PinnedGitConfigStartTest):
             queue.start()
         self.assertIn("not a real directory", str(caught.exception))
 
+    def test_a_writable_entry_inside_the_install_refuses(self) -> None:
+        install = self.install()
+        inner = install / "src" / "module.py"
+        inner.write_text("x = 1\n")
+        inner.chmod(0o666)
+        queue = self.pinned_queue()
+        queue.install_dir = install
+        with self.assertRaises(ConfigError) as caught:
+            queue.start()
+        self.assertIn("module.py", str(caught.exception))
+
     def test_with_the_switch_off_the_install_is_not_checked(self) -> None:
         install = self.install()
         install.chmod(0o777)

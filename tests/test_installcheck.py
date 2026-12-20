@@ -130,6 +130,22 @@ class VerifyInstallTest(unittest.TestCase):
         (self.install / "src" / "main.py").unlink()
         (self.install / "src" / "main.py").symlink_to(target)
 
+    def test_an_entry_others_can_change_refuses(self) -> None:
+        for make in (lambda: (self.install / "src" / "main.py").chmod(0o664),
+                     lambda: (self.install / "src").chmod(0o777),
+                     lambda: os.link(self.install / "src" / "main.py",
+                                     self.scratch.root / "outside-link")):
+            with self.subTest(make=make):
+                shutil.rmtree(self.install)
+                outside = self.scratch.root / "outside-link"
+                if outside.exists():
+                    outside.unlink()
+                self.install = self.scratch.clone("prog", self.scratch.root / "install")
+                make()
+                with self.assertRaises(InstallCheckError) as caught:
+                    self.verify()
+                self.assertIn("install", str(caught.exception))
+
     def test_the_clone_reads_no_queue_configuration(self) -> None:
         # A planted replace ref in the install's own repository cannot make
         # the check read a candidate's bytes: it never reads that repository.
