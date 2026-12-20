@@ -2548,7 +2548,22 @@ class GateRunner:
         no hook at all (an empty hooks directory of the queue's own): a hook
         would read candidate content with the queue's credentials, and the
         gate's verdict on this exact tip is what the push relies on.
+
+        Before its first git command, the checkout's local configuration
+        and hooks are read as data and must be on the allow-list: every git
+        command here runs with the queue's credentials, so a key candidate
+        code could have planted (``core.fsmonitor``, say) must never run.
         """
+        try:
+            manifest = (hookset.parse_manifest(self.managed_hooks)
+                        if self.managed_hooks is not None else None)
+            planted = guard_ref_move(self.checkout, manifest)
+        except hookset.HookSetError as error:
+            planted = [str(error)]
+        if planted:
+            return _with(outcome, kind=QUEUE_ERROR, detail="checkout",
+                         message=f"{tip[:12]} cannot be pushed: the gate checkout is not as "
+                                 "the queue left it", lines=tuple(planted))
         try:
             tree = gitcmd.git(self.checkout, "rev-parse", f"{tip}^{{tree}}")
             commits = gitcmd.git(self.checkout, "rev-list", "--first-parent",

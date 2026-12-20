@@ -1568,6 +1568,29 @@ class QueuePushTest(GateFixture):
         self.assertEqual(outcome.kind, gate.QUEUE_ERROR, outcome)
         self.assertEqual(self.origin_main(), base)
 
+    def test_a_planted_fsmonitor_is_refused_before_any_queue_git(self) -> None:
+        # The queue's git runs with its credentials: a key candidate code
+        # could have planted in the checkout's .git/config must be refused,
+        # read as data, before the first git command of the push.
+        from test_fastpath import throwaway_signer
+
+        signer = throwaway_signer(self.root)
+        runner = self.runner(())
+        runner.signer = signer
+        tip, base = self.signed_batch_tip(signer)
+        marker = self.root / "fsmonitor-ran"
+        planted = self.root / "fsmonitor"
+        planted.write_text(f"#!/bin/sh\ntouch {marker}\nexit 1\n")
+        planted.chmod(0o755)
+        git(self.gate_dir, "config", "core.fsmonitor", str(planted))
+        tree = git(self.gate_dir, "rev-parse", f"{tip}^{{tree}}")
+        judged = gate.GateOutcome(gate.READY, "", "ready", tree=tree)
+        outcome = runner._queue_push(judged, str(self.origin), tip, base)
+        self.assertEqual(outcome.kind, gate.QUEUE_ERROR, outcome)
+        self.assertIn("core.fsmonitor", outcome.message + " ".join(outcome.lines))
+        self.assertEqual(self.origin_main(), base)
+        self.assertFalse(marker.exists(), "the planted fsmonitor ran as the queue")
+
     def test_queue_pushes_without_the_switch_refuses(self) -> None:
         # READY is for a switch-on gate only: without a signer the step
         # never leaves a tip for the queue to push.
