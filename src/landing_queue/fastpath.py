@@ -87,6 +87,7 @@ from pathlib import Path
 
 from landing_queue import certnotes, gitcmd, keystore, signatures
 from landing_queue.batch import BatchError, merge_commit
+from landing_queue.signing import Signer
 from landing_queue.checks import CandidateChecks, CheckError
 from landing_queue.collect import Candidate
 from landing_queue.gate import (
@@ -223,6 +224,7 @@ def try_fast_path(
     sample: Callable[[], float] = random.random,
     protected: frozenset[str] = frozenset({PLUGIN_FILE}),
     held: frozenset[str] = frozenset(),
+    signer: Signer | None = None,
 ) -> FastResult:
     """Land at most one candidate on the fast path; see the module notes.
 
@@ -308,8 +310,12 @@ def try_fast_path(
                                        f"judged ({', '.join(sorted(verdict))})"))
                 continue
         try:
+            # Signed and verified with the switch on, like every merge the
+            # queue makes: the landing branch never moves to a commit the
+            # queue did not make and sign.
             merge = merge_commit(checkout, base, candidate.snapshot, tree, candidate.branch,
-                                 landing_branch, sessions.get(candidate.branch))
+                                 landing_branch, sessions.get(candidate.branch),
+                                 signer=signer)
         except (gitcmd.GitError, BatchError) as error:
             result.alerts.append(f"the fast path cannot merge {candidate.branch}: {error}")
             return result

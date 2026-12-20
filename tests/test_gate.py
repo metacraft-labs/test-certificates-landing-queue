@@ -1371,3 +1371,17 @@ class QueuePushNamesItsStoreTest(GateFixture):
         outcome = self.step(tip, base, store=store)
         self.assertEqual(outcome.kind, LANDED, outcome)
         self.assertEqual(seen.read_text(), str(store))
+
+
+class VerifiedModeSignatureTest(GateFixture):
+    """The verified mode lands a merge the queue made, so with a signer it
+    is verified like every queue commit before the push."""
+
+    def test_an_unsigned_merge_in_verified_mode_is_refused(self) -> None:
+        from test_fastpath import throwaway_signer
+
+        tip, base = self.batch_tip()
+        outcome = self.step(tip, base, mode="verified", signer=throwaway_signer(self.root))
+        self.assertNotEqual(outcome.kind, LANDED, outcome)
+        self.assertIn("does not verify against its pinned signing key", str(outcome))
+        self.assertEqual(self.origin_main(), base)

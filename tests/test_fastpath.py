@@ -1039,3 +1039,53 @@ class AuditStarvedTest(FastPathFixture):
 if __name__ == "__main__":
     import unittest
     unittest.main()
+
+
+def throwaway_signer(directory: Path):
+    """A Signer over a throwaway ed25519 key made in ``directory``."""
+    import hashlib
+    import shutil
+    import subprocess
+
+    from landing_queue.signing import Signer
+
+    keygen = shutil.which("ssh-keygen")
+    key = directory / "signing-key"
+    subprocess.run([keygen, "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+    pub_sha = hashlib.sha256(Path(f"{key}.pub").read_bytes().split()[1]).hexdigest()
+    return Signer(key, Path(keygen), "queue@example.invalid", pub_sha)
+
+
+class SignedFastPathTest(FastPathFixture):
+    """With the switch on, the fast path's merge is signed with the queue's
+    key and verified before it lands: the landing branch never moves to a
+    commit the queue did not make and sign."""
+
+    def test_the_fast_merge_is_signed_and_verifies(self) -> None:
+        snapshot = self.fast_branch("a")
+        from unittest import mock
+
+        from landing_queue import fastpath
+
+        queue = self.queue()
+        queue.start()
+        queue.signer = throwaway_signer(self.root)
+        # merge_commit is wrapped by a spy (the one mock here): the step may
+        # amend the fast path's merge before it lands, so the merge the fast
+        # path itself made is observed, and must be signed too.
+        made = []
+        real = fastpath.merge_commit
+
+        def spy(*args, **kwargs):
+            made.append(real(*args, **kwargs))
+            return made[-1]
+
+        with mock.patch.object(fastpath, "merge_commit", spy):
+            report = queue.round()
+        self.assertEqual(report.landed, [("a", snapshot)])
+        main = self.origin_main()
+        self.assertEqual(git(self.origin, "rev-parse", f"{main}^2"), snapshot)
+        queue.signer.verify(self.origin, main)
+        self.assertTrue(made)
+        for merge in made:
+            queue.signer.verify(self.gate, merge)

@@ -825,3 +825,19 @@ class DocsParkedTest(DocsFixture):
 if __name__ == "__main__":
     import unittest
     unittest.main()
+
+
+class SignedDocsLaneTest(DocsFixture):
+    """With the switch on, the docs lane's merge is signed and verified."""
+
+    def test_the_docs_merge_is_signed_and_verifies(self) -> None:
+        from test_fastpath import throwaway_signer
+
+        queue = self.queue()
+        queue.start()
+        self.queue_lands_a_batch(queue)
+        queue.signer = throwaway_signer(self.root)
+        d = self.docs_branch("d", {"docs/guide.md": "a better guide"})
+        report = queue.round()
+        self.assertEqual(report.landed, [("d", d)])
+        queue.signer.verify(self.origin, self.origin_main())

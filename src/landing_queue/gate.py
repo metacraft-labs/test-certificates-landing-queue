@@ -1043,12 +1043,13 @@ def _unverified_queue_commits(request: StepRequest) -> list[str]:
     way from the base to the tip do not all verify against the pinned key;
     empty when they do, or when there is no signer.
 
-    The batch's first-parent history from ``base`` to ``tip`` is the
-    queue's: its merges and its regeneration amend. The fast path's
-    ``verified`` mode lands a candidate's own tip, so it is not checked
-    here.
+    The first-parent history from ``base`` to ``tip`` is the queue's: the
+    batch's merges and its regeneration amend, or the fast path's and the
+    docs lane's merge (the ``verified`` mode lands a merge the queue made,
+    not a candidate's own tip). With the switch on, the landing branch
+    never moves to a commit the queue did not make and sign.
     """
-    if request.signer is None or request.mode == "verified":
+    if request.signer is None:
         return []
     try:
         commits = gitcmd.git(request.checkout, "rev-list", "--first-parent",
