@@ -344,7 +344,11 @@ def verify_install(install: Path, record_path: Path, record_sha256: str, work_ro
     if not git.is_absolute():
         raise InstallCheckError("git must be named by an absolute path")
     # Root writes under the work root and runs this git: neither may be
-    # anyone else's to change.
+    # anyone else's to change. Nor may the install, its parent directories
+    # included: a directory above it that someone else can write would let
+    # them swap the tree between this check and the queue's import, and an
+    # install that is a link (never followed) could be re-pointed.
+    _require_root_owned(Path(os.path.abspath(install)), "the install", owners, directory=True)
     _require_root_owned(Path(work_root), "the work root", owners, directory=True)
     _require_root_owned(Path(os.path.realpath(git)), "git", owners, directory=False)
     try:

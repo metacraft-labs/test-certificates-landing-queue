@@ -152,6 +152,29 @@ class VerifyInstallTest(unittest.TestCase):
                     self.verify()
                 self.assertIn("install", str(caught.exception))
 
+    def test_an_install_below_a_directory_others_can_write_refuses(self) -> None:
+        # Someone who can write a parent could swap the tree between this
+        # check and the queue's import.
+        parent = self.scratch.root / "shared"
+        parent.mkdir()
+        moved = parent / "install"
+        self.install.rename(moved)
+        self.install = moved
+        self.verify()
+        parent.chmod(0o777)
+        with self.assertRaises(InstallCheckError) as caught:
+            self.verify()
+        self.assertIn("the install can be changed by others", str(caught.exception))
+        self.assertIn(str(parent), str(caught.exception))
+
+    def test_an_install_named_through_a_link_refuses(self) -> None:
+        link = self.scratch.root / "install-link"
+        link.symlink_to(self.install)
+        self.install = link
+        with self.assertRaises(InstallCheckError) as caught:
+            self.verify()
+        self.assertIn("not a real directory", str(caught.exception))
+
     def test_a_work_root_others_can_write_refuses(self) -> None:
         self.work.chmod(0o777)
         with self.assertRaises(InstallCheckError) as caught:
