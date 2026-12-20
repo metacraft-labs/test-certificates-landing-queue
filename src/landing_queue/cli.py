@@ -147,6 +147,10 @@ def _parser() -> argparse.ArgumentParser:
                       help="a path no sibling pin may name (repeatable)")
     step.add_argument("--allow-file-urls", action="store_true", help=argparse.SUPPRESS)
     step.add_argument("--store", type=Path, help="the queue's record store, named to the push's hooks")
+    step.add_argument("--push-user-config", action="store_true",
+                      help="give the landing push the user's own global git configuration")
+    step.add_argument("--push-user-global",
+                      help="the queue's GIT_CONFIG_GLOBAL, for the landing push only")
     step.add_argument("--signing-key", type=Path, help="the queue's signing key (switch on)")
     step.add_argument("--signing-program", type=Path, help="the pinned ssh-keygen")
     step.add_argument("--signing-email", help="the signer's principal")
@@ -435,6 +439,7 @@ def _step(args: argparse.Namespace) -> None:
         regenerate_only=args.regenerate_only, repair_index=args.repair_index,
         mode=args.mode,
         managed_hooks=_manifest(args.managed_hooks), store=args.store, signer=_signer(args),
+        push_user_config=args.push_user_config, push_user_global=args.push_user_global,
     )
     status = StatusWriter(args.status)
     try:

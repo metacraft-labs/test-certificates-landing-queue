@@ -424,6 +424,11 @@ class StepRequest:
             the queue says so at start and in ``status``).
         store: The queue's record store, named to the landing push's hooks
             (``LANDING_STORE``): a queue push always names its store.
+        push_user_config: With the switch off, the landing push's hooks get
+            a copy of the queue user's own global configuration (its
+            credential helper), though the step itself, which runs candidate
+            code, gets none: from the user's own files, or
+        push_user_global: the queue's ``GIT_CONFIG_GLOBAL`` when it had one.
         signer: The queue's signer with the switch on: the regeneration
             amend is signed, and the queue's commits are verified against
             the pinned key before the landing push. ``None``: unsigned.
@@ -448,6 +453,8 @@ class StepRequest:
     managed_hooks: hookset.Manifest | None = None
     store: Path | None = None
     signer: Signer | None = None
+    push_user_config: bool = False
+    push_user_global: str | None = None
 
 
 #: The values of :attr:`StepRequest.mode`.
@@ -756,10 +763,18 @@ def _run_step(
                                   f"{request.tip[:12]} does not descend from {request.base[:12]}",
                                   tree=tree))
     status.write("phase", name="push")
-    # The push's hooks may run candidate code too; they get a fresh copy,
-    # which still names the user's credential helpers.
+    # The push needs the queue user's credential helper, which the step's
+    # own environment no longer carries (the check must not see it): with
+    # the switch off, the push's copy is made from the user's own global
+    # configuration. The push's hooks may run candidate code too, so they
+    # get a fresh copy, never the file itself.
+    source = env
+    if request.push_user_config:
+        source = {key: value for key, value in env.items() if key != "GIT_CONFIG_GLOBAL"}
+        if request.push_user_global is not None:
+            source["GIT_CONFIG_GLOBAL"] = request.push_user_global
     try:
-        push_env = {"GIT_CONFIG_GLOBAL": str(throwaway_global_config(request.scratch, env)),
+        push_env = {"GIT_CONFIG_GLOBAL": str(throwaway_global_config(request.scratch, source)),
                     **store_env(request.store)}
     except OSError as error:
         return finish(GateOutcome(NO_VERDICT, "environment",
@@ -2564,6 +2579,13 @@ class GateRunner:
             argv += ["--managed-hooks", str(self.managed_hooks)]
         if self.store is not None:
             argv += ["--store", str(self.store)]
+        if self.signer is None:
+            # The switch off: the landing push (only) gets the queue user's
+            # own global configuration, from which the step's environment
+            # is scrubbed.
+            argv.append("--push-user-config")
+            if "GIT_CONFIG_GLOBAL" in os.environ:
+                argv += ["--push-user-global", os.environ["GIT_CONFIG_GLOBAL"]]
         if self.signer is not None:
             argv += ["--signing-key", str(self.signer.key),
                      "--signing-program", str(self.signer.program),

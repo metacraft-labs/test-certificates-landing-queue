@@ -1184,6 +1184,33 @@ class RunnerTest(GateFixture):
             self.assertEqual(runner.run(tip, base).kind, LANDED)
         self.assertEqual(list((self.root / "work").glob("*.scratch")), [])
 
+    def test_the_push_gets_the_user_s_helper_and_the_check_does_not(self) -> None:
+        # With the switch off, the landing push needs the queue user's own
+        # credential helper (an https remote has nothing else); the check
+        # runs candidate code and must not see it.
+        global_config = self.root / "user-gitconfig"
+        global_config.write_text("[credential]\n\thelper = landing-queue-test-helper\n")
+        self.wrapped_check(
+            "helper = subprocess.run(['git', 'config', '--global', 'credential.helper'],"
+            " capture_output=True, text=True).stdout.strip()\n"
+            "if helper:\n    raise SystemExit(2)\n"
+        )
+        seen = self.root / "push-saw-helper"
+        hooks = Path(git(self.gate_dir, "rev-parse", "--git-path", "hooks"))
+        hooks = hooks if hooks.is_absolute() else self.gate_dir / hooks
+        (hooks / "pre-push").write_text(
+            # Only the landing push (to main) is recorded: the hold push,
+            # made by the queue's own process with copies of these hooks,
+            # is not the one under test.
+            "#!/bin/sh\nif grep -q ' refs/heads/main ' ; then\n"
+            f"  git config --global credential.helper > {seen}\nfi\nexit 0\n")
+        (hooks / "pre-push").chmod(0o755)
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(global_config)}):
+            runner = self.runner(())
+            tip, base = self.batch_tip()
+            self.assertEqual(runner.run(tip, base).kind, LANDED)
+        self.assertEqual(seen.read_text().strip(), "landing-queue-test-helper")
+
     def test_a_hung_wrap_without_result_times_out(self) -> None:
         # The "step" here only announces its start and hangs; the runner's
         # ceiling plus its grace stops it.
