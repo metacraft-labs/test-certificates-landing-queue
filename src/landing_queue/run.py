@@ -58,9 +58,11 @@ program checkout runs, the target checkout is gated (:class:`InstanceConfig`).
 
 from __future__ import annotations
 
-import functools
-import os
 import dataclasses
+import functools
+import grp
+import os
+import pwd
 import re
 import signal
 import socket
@@ -71,7 +73,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from landing_queue import gitcmd, hookset, keystore, localconfig
+from landing_queue import gitcmd, hookset, keystore, localconfig, pinnedconfig
+from landing_queue.trusted import TrustedFileError, read_pinned_file
 from landing_queue.batch import gate_writable_problem
 from landing_queue.batch import Postponed
 from landing_queue.bounces import BounceRecord, from_postponed
@@ -146,6 +149,14 @@ ROLES = ("primary", "standby")
 _INSTANCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9@:._-]*")
 
 
+def _group_members(gid: int) -> set[str]:
+    """Every user in group ``gid``: its listed members and the users whose
+    primary group it is."""
+    members = set(grp.getgrgid(gid).gr_mem)
+    members |= {user.pw_name for user in pwd.getpwall() if user.pw_gid == gid}
+    return members
+
+
 class ConfigError(Exception):
     """The instance configuration is missing a value, or holds a bad one."""
 
@@ -179,6 +190,10 @@ class InstanceConfig:
             most every 10 minutes.
         max_staleness: R3's limit (``LANDING_MAX_STALENESS_HOURS``, 24).
         unit_file: The installed unit, for Q7's check (``LANDING_UNIT_FILE``).
+        pinned_git_config: The pinned global git configuration, and
+        pinned_git_config_sha256: its recorded digest. Both come only from
+            the unit's argv (``run --pinned-git-config``), never from the
+            environment, which a hand-started session could have set.
         managed_hooks: The managed-hooks manifest (``LANDING_MANAGED_HOOKS``):
             with it, each repository's hooks directory must hold exactly
             its managed set before every ref move; without it that check is
@@ -207,6 +222,8 @@ class InstanceConfig:
     unit_file: Path | None = None
     keys: Path | None = None
     managed_hooks: Path | None = None
+    pinned_git_config: Path | None = None
+    pinned_git_config_sha256: str | None = None
 
     @property
     def keys_path(self) -> Path:
@@ -478,6 +495,11 @@ class Queue:
         # Who must not be able to write the gate remote's file:// path
         # (J18-P4): the gate user (uid, group ids); by default this process.
         self.gate_identity = gate_identity or (os.geteuid(), tuple(os.getgroups()))
+        # Who may own a trusted file (root), and the members of a group by
+        # id; tests replace both, since they cannot make root-owned files.
+        self.trusted_owners: tuple[int, ...] = (0,)
+        self.group_members: Callable[[int], set[str]] = _group_members
+        self.pinned_settings: dict[str, str] | None = None
         self._clock = clock
         self._log = log
         self._poll = poll
@@ -524,6 +546,7 @@ class Queue:
         """Load the state, count the restart, tell systemd it is ready, and
         take the lease (settling any batch in flight)."""
         self._check_remote()
+        self._check_pinned_git_config()
         self._status["hooks_check"] = (
             f"on: {self.config.managed_hooks}" if self.manifest is not None
             else hookset.off_message())
@@ -1138,6 +1161,53 @@ class Queue:
         self.plugin = plugin
         self._plugin_revision = landing_tip
         return plugin
+
+    def _check_pinned_git_config(self) -> None:
+        """Read the pinned global git configuration as a trusted file and
+        check it against its key list, before the queue reports ready.
+
+        Its group must be a dedicated one whose sole member is the queue's
+        user; the file must be owned by root, in that group, mode 0640,
+        reached through no link or writable directory, and hash to the
+        recorded sha256.
+
+        Raises:
+            ConfigError: any check fails; the message names it.
+        """
+        path = self.config.pinned_git_config
+        if path is None:
+            return
+        user = pwd.getpwuid(os.geteuid()).pw_name
+        try:
+            gid = os.lstat(path).st_gid
+        except OSError as error:
+            raise ConfigError(f"cannot read the pinned git configuration {path}: {error}") from error
+        members = self.group_members(gid)
+        if members != {user}:
+            raise ConfigError(f"the pinned git configuration's group {gid} must have the queue's "
+                              f"user {user!r} as its sole member, not {sorted(members)}")
+        try:
+            data = read_pinned_file(path, self.config.pinned_git_config_sha256 or "",
+                                    owners=self.trusted_owners, group=gid, mode=0o640)
+            hosts = tuple(sorted({urlsplit(url).hostname or "" for url in self._remote_urls()}
+                                 - {""}))
+            self.pinned_settings = pinnedconfig.validate(data, hosts)
+        except (TrustedFileError, pinnedconfig.PinnedConfigError) as error:
+            raise ConfigError(f"the pinned git configuration: {error}") from error
+
+    def _remote_urls(self) -> list[str]:
+        """The https remote urls of the gate checkout and the store, read as
+        data: the hosts a pinned credential helper may be scoped to."""
+        urls = []
+        for checkout in (self.config.checkout, self.config.store):
+            try:
+                pairs = localconfig.read_config(localconfig.find_git_dir(checkout) / "config")
+            except localconfig.LocalConfigError:
+                continue
+            urls += [value for key, value in pairs
+                     if key.lower().startswith("remote.") and key.lower().endswith(".url")
+                     and value.startswith("https://")]
+        return urls
 
     def _check_remote(self) -> None:
         """Refuse to start on a gate remote that breaks the remote rule:

@@ -41,8 +41,10 @@ arguments and reports errors.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import getpass
 import os
+import re
 import signal
 import socket
 import sys
@@ -165,6 +167,10 @@ def _parser() -> argparse.ArgumentParser:
 
     run = commands.add_parser("run", help="run the queue (the unit's command)")
     run.add_argument("--once", action="store_true", help="run one round and stop")
+    run.add_argument("--pinned-git-config", type=Path,
+                     help="the pinned global git configuration (with its sha256)")
+    run.add_argument("--pinned-git-config-sha256",
+                     help="the pinned configuration's recorded sha256")
     run.set_defaults(run=_run)
 
     status = commands.add_parser("status", help="show what the queue is doing")
@@ -240,13 +246,43 @@ def _pre_push_check(args: argparse.Namespace) -> int:
     return prepush.main(argv, sys.stdin, os.environ)
 
 
-def _run(args: argparse.Namespace) -> int:
-    from landing_queue.run import ConfigError, InstanceConfig, Queue
+def _pinned(args: argparse.Namespace) -> tuple[Path | None, str | None]:
+    """The pinned git configuration and its digest from ``run``'s argv:
+    both, or neither.
+
+    Raises:
+        CliError: only one is given, or the digest is not 64 hex digits.
+    """
+    path, digest = args.pinned_git_config, args.pinned_git_config_sha256
+    if (path is None) != (digest is None):
+        raise CliError("give --pinned-git-config and --pinned-git-config-sha256 together")
+    if digest is not None and re.fullmatch(r"[0-9a-fA-F]{64}", digest) is None:
+        raise CliError("--pinned-git-config-sha256 is not a sha256")
+    return path, digest
+
+
+def run_config(args: argparse.Namespace, environ):
+    """The instance configuration for ``run``: the instance file's values
+    from the environment, and the pinned git configuration only from the
+    argv, which the unit (root-written) gives.
+
+    Raises:
+        CliError: the configuration is incomplete or the pin is malformed.
+    """
+    from landing_queue.run import ConfigError, InstanceConfig
 
     try:
-        config = InstanceConfig.from_env(os.environ)
+        config = InstanceConfig.from_env(environ)
     except ConfigError as error:
         raise CliError(str(error)) from error
+    path, digest = _pinned(args)
+    return dataclasses.replace(config, pinned_git_config=path, pinned_git_config_sha256=digest)
+
+
+def _run(args: argparse.Namespace) -> int:
+    from landing_queue.run import Queue
+
+    config = run_config(args, os.environ)
     queue = Queue(config, log=lambda line: print(line, flush=True))
     if args.once:
         queue.start()

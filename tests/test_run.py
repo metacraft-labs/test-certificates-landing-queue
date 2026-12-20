@@ -1399,3 +1399,118 @@ class HoldPushNamesTheStoreTest(LoopFixture):
         self.assertTrue(envs, "no hold push was seen")
         for env in envs:
             self.assertEqual(env.get("LANDING_STORE"), str(queue.config.store))
+
+
+PINNED = """[user]
+\tname = Landing Queue
+\temail = queue@example.invalid
+\tsigningkey = /var/lib/landing-queue/.ssh/signing/id_ed25519
+[commit]
+\tgpgsign = true
+[gpg]
+\tformat = ssh
+[gpg "ssh"]
+\tprogram = /nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh-9.9/bin/ssh-keygen
+"""
+
+
+class PinnedGitConfigStartTest(LoopFixture):
+    """--pinned-git-config is read at start as a trusted file and checked
+    against its key list. The test user stands in for root as the owner,
+    and the group lookup is given (the queue user as its sole member),
+    since tests cannot make root-owned files or groups."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        import grp
+        import hashlib
+        import pwd
+
+        self.me = pwd.getpwuid(os.getuid()).pw_name
+        self.pinned_dir = self.root / "pinned"
+        self.pinned_dir.mkdir(mode=0o755)
+        self.pinned = self.pinned_dir / "gitconfig"
+        self.pinned.write_text(PINNED)
+        self.pinned.chmod(0o640)
+        self.digest = hashlib.sha256(PINNED.encode()).hexdigest()
+        self.members = {self.me}
+
+    def pinned_queue(self, path=None, digest=None) -> Queue:
+        import dataclasses
+
+        queue = self.queue()
+        queue.config = dataclasses.replace(
+            queue.config, pinned_git_config=path or self.pinned,
+            pinned_git_config_sha256=digest or self.digest)
+        queue.trusted_owners = (0, os.getuid())
+        queue.group_members = lambda gid: set(self.members)
+        return queue
+
+    def test_the_pinned_config_passes(self) -> None:
+        queue = self.pinned_queue()
+        queue.start()
+        self.assertEqual(queue.pinned_settings["gpg.format"], "ssh")
+
+    def test_a_wrong_digest_refuses(self) -> None:
+        with self.assertRaises(ConfigError) as caught:
+            self.pinned_queue(digest="0" * 64).start()
+        self.assertIn("sha256", str(caught.exception))
+
+    def test_a_symlinked_config_refuses(self) -> None:
+        link = self.pinned_dir / "link"
+        link.symlink_to(self.pinned)
+        with self.assertRaises(ConfigError):
+            self.pinned_queue(path=link).start()
+
+    def test_another_member_in_the_group_refuses(self) -> None:
+        self.members = {self.me, "gate"}
+        with self.assertRaises(ConfigError) as caught:
+            self.pinned_queue().start()
+        self.assertIn("sole member", str(caught.exception))
+
+    def test_a_key_outside_the_list_refuses(self) -> None:
+        import hashlib
+
+        text = PINNED + "[core]\n\tfsmonitor = /bin/true\n"
+        self.pinned.chmod(0o640)
+        self.pinned.write_text(text)
+        with self.assertRaises(ConfigError) as caught:
+            self.pinned_queue(digest=hashlib.sha256(text.encode()).hexdigest()).start()
+        self.assertIn("core.fsmonitor", str(caught.exception))
+
+
+class RunFlagsTest(unittest.TestCase):
+    """The pin comes only from the unit's argv, both flags together."""
+
+    def test_both_flags_parse(self) -> None:
+        from landing_queue import cli
+
+        args = cli._parser().parse_args(["run", "--pinned-git-config", "/etc/q/gitconfig",
+                                         "--pinned-git-config-sha256", "a" * 64])
+        self.assertEqual(args.pinned_git_config, Path("/etc/q/gitconfig"))
+        self.assertEqual(args.pinned_git_config_sha256, "a" * 64)
+
+    def test_one_without_the_other_is_refused(self) -> None:
+        from landing_queue import cli
+
+        args = cli._parser().parse_args(["run", "--pinned-git-config", "/etc/q/gitconfig"])
+        with self.assertRaises(cli.CliError):
+            cli._pinned(args)
+
+    def test_run_puts_the_argv_pin_on_the_config(self) -> None:
+        from landing_queue import cli
+
+        args = cli._parser().parse_args(["run", "--pinned-git-config", "/etc/q/gitconfig",
+                                         "--pinned-git-config-sha256", "a" * 64])
+        config = cli.run_config(args, self.env_minimal())
+        self.assertEqual((config.pinned_git_config, config.pinned_git_config_sha256),
+                         (Path("/etc/q/gitconfig"), "a" * 64))
+
+    def test_the_environment_is_never_read_for_it(self) -> None:
+        config = InstanceConfig.from_env({**self.env_minimal(),
+                                          "LANDING_PINNED_GIT_CONFIG": "/etc/q/gitconfig"})
+        self.assertIsNone(config.pinned_git_config)
+
+    def env_minimal(self) -> dict[str, str]:
+        return {"LANDING_CHECKOUT": "/c", "LANDING_STORE": "/s", "LANDING_STATE_DIR": "/d",
+                "LANDING_REPO": "proj", "LANDING_INSTANCE": "gate@t"}
