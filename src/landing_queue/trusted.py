@@ -20,6 +20,7 @@ import hashlib
 import hmac
 import os
 import stat
+from collections.abc import Callable
 from pathlib import Path
 
 #: The largest pinned file read.
@@ -53,8 +54,12 @@ def parent_chain_problems(path: Path, owners: tuple[int, ...] = (0,)) -> list[st
 
 
 def read_pinned_file(path: Path, sha256: str, *, owners: tuple[int, ...] = (0,),
-                     group: int, mode: int) -> bytes:
+                     group: int, mode: int,
+                     _after_read: Callable[[], None] | None = None) -> bytes:
     """The bytes of the pinned file at ``path``, after every check above.
+
+    ``_after_read`` is a test seam, called between the read and the final
+    checks, so a test can swap or rewrite the file at that moment.
 
     Raises:
         TrustedFileError: any check fails; the message names it.
@@ -87,13 +92,24 @@ def read_pinned_file(path: Path, sha256: str, *, owners: tuple[int, ...] = (0,),
             data += chunk
             if len(data) > MAX_BYTES:
                 raise TrustedFileError(f"{path} is larger than {MAX_BYTES} bytes")
+        if _after_read is not None:
+            _after_read()
         after = os.fstat(fd)
+        try:
+            # What the path names now: a file renamed over it while it was
+            # read leaves the descriptor on the old inode, which fstat alone
+            # would not notice.
+            named = os.lstat(path)
+        except OSError as error:
+            raise TrustedFileError(f"{path} changed while it was read: {error}") from error
     finally:
         os.close(fd)
-    same = (before.st_ino, before.st_dev, before.st_size, before.st_mtime_ns) == \
-        (after.st_ino, after.st_dev, after.st_size, after.st_mtime_ns)
-    if not same or len(data) != after.st_size:
-        raise TrustedFileError(f"{path} changed while it was read")
+    unchanged = (before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns) \
+        and len(data) == after.st_size
+    if not unchanged:
+        raise TrustedFileError(f"{path} was rewritten while it was read")
+    if (named.st_ino, named.st_dev) != (before.st_ino, before.st_dev):
+        raise TrustedFileError(f"{path} was replaced while it was read")
     actual = hashlib.sha256(data).hexdigest()
     if not hmac.compare_digest(actual, sha256.lower()):
         raise TrustedFileError(f"{path} does not hash to its recorded sha256")

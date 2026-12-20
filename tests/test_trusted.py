@@ -95,6 +95,25 @@ class PinnedFileTest(unittest.TestCase):
         with self.assertRaises(TrustedFileError):
             self.read(fifo)
 
+    def test_a_file_replaced_during_the_read_refuses(self) -> None:
+        other = self.dir / "other"
+        other.write_bytes(self.data)
+        other.chmod(0o640)
+        with self.assertRaises(TrustedFileError) as caught:
+            read_pinned_file(self.file, self.digest, owners=OWNERS, group=os.getgid(),
+                             mode=0o640, _after_read=lambda: os.replace(other, self.file))
+        self.assertIn("replaced", str(caught.exception))
+
+    def test_a_file_rewritten_during_the_read_refuses(self) -> None:
+        def rewrite() -> None:
+            with open(self.file, "ab") as handle:
+                handle.write(b"\tsigningkey = /elsewhere\n")
+
+        with self.assertRaises(TrustedFileError) as caught:
+            read_pinned_file(self.file, self.digest, owners=OWNERS, group=os.getgid(),
+                             mode=0o640, _after_read=rewrite)
+        self.assertIn("rewritten", str(caught.exception))
+
     def test_a_writable_parent_refuses(self) -> None:
         self.dir.chmod(0o777)
         with self.assertRaises(TrustedFileError) as caught:
