@@ -36,10 +36,22 @@ read_only = ["/var/lib/landing-queue/checkouts/main"]
 # One table per kind the queue may run. argv[0] is a /nix/store path; a
 # slot ({tip}, {base}, {tree}, {index}, {remote_name}, {remote_url}) is a
 # whole word the commands file fills with a value of its shape, and no
-# other word comes from the queue. network: the address prefixes the kind
-# may reach; empty means a network namespace of its own.
+# other word comes from the queue.
+#
+# network: the address prefixes the kind may reach; empty means a network
+# namespace of its own. It is EMPTY FOR EVERY KIND by default:
+# - check: a project that really needs the network gets an explicit list
+#   of prefixes here, reviewed like code, never taken from the
+#   repository's own content;
+# - pre-push (verify-only): empty, unless a measured run shows it must
+#   fetch; then exactly the remote's (or substituter's) prefixes, each
+#   named in a comment, with the measurement recorded beside it.
 [kinds.prepare]
 argv = ["/nix/store/<hash>-landing-queue/bin/gate-prepare", "{tip}"]
+network = []
+
+[kinds.pre-push]
+argv = ["/nix/store/<hash>-landing-queue/bin/gate-pre-push", "{remote_name}", "{remote_url}"]
 network = []
 
 [kinds.check]

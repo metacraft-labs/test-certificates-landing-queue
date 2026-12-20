@@ -663,14 +663,14 @@ def arguments_file(command: Command, config: Config) -> bytes:
     """What the exec program reads: the command's id (it refuses a file for
     another), the working directory, then the program and its arguments,
     each ended by NUL. The probe's arguments end with every protected path
-    (:func:`inaccessible_paths`), which it must find closed to the gate
+    (:func:`protected_paths`), which it must find closed to the gate
     user."""
     attempt_dir = config.attempt_dir
     cwd = str(attempt_dir / command.cwd) if command.cwd else str(attempt_dir)
     argv = list(command.argv)
     if command.kind == "probe":
         cwd = "/"
-        argv += inaccessible_paths(config)
+        argv += protected_paths(config)
     data = "".join(word + "\0" for word in (command.id, cwd, *argv)).encode("utf-8")
     if len(data) > _MAX_ARGUMENTS:
         raise GateRunError("the command is larger than the arguments file allows")
@@ -681,15 +681,24 @@ def unit_name(command_id: str, reset: bool = False) -> str:
     return f"lq-gate-{command_id}{'-reset' if reset else ''}.service"
 
 
-def inaccessible_paths(config: Config) -> list[str]:
-    """What the gate may neither read nor write: the configured list, the
-    signing key always, and the nix daemon's socket unless the gate builds
-    through it."""
+def protected_paths(config: Config) -> list[str]:
+    """What the queue protects from the gate user by plain permissions as
+    well as by the sandbox: the configured list and the signing key always.
+    The probe checks these."""
     paths = list(config.inaccessible)
-    for path in (str(config.signing_key),
-                 *(() if config.nix_daemon else (NIX_DAEMON_SOCKET,))):
-        if path not in paths:
-            paths.append(path)
+    if str(config.signing_key) not in paths:
+        paths.append(str(config.signing_key))
+    return paths
+
+
+def inaccessible_paths(config: Config) -> list[str]:
+    """What the sandbox hides from the gate: the protected paths, and the nix
+    daemon's socket unless the gate builds through it. The socket is open
+    to every user by design, so only the sandbox keeps the gate from it, and
+    the probe never asks about it."""
+    paths = protected_paths(config)
+    if not config.nix_daemon and NIX_DAEMON_SOCKET not in paths:
+        paths.append(NIX_DAEMON_SOCKET)
     return paths
 
 

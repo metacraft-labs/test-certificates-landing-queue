@@ -416,8 +416,11 @@ class ExecuteTest(Fixture):
         words = self.arguments_seen.split(b"\0")
         self.assertEqual(words[:3], [ID.encode(), b"/", PROBE.encode()])
         self.assertEqual([w.decode() for w in words[3:-1]],
-                         gaterun.inaccessible_paths(self.config))
-        self.assertIn(f"{self.root}/state/keys/signing", gaterun.inaccessible_paths(self.config))
+                         gaterun.protected_paths(self.config))
+        self.assertIn(f"{self.root}/state/keys/signing", gaterun.protected_paths(self.config))
+        # The nix daemon's socket is world-reachable by design: only the
+        # sandbox keeps the gate from it, so the probe never asks about it.
+        self.assertNotIn(gaterun.NIX_DAEMON_SOCKET.encode(), words)
 
     def test_the_working_directory_is_a_real_one_inside_the_attempt(self) -> None:
         outside = self.root / "outside"
@@ -641,7 +644,10 @@ class ExampleTest(unittest.TestCase):
             "<version>", "3.12.8")
         config = gaterun.parse_config(text.encode())
         self.assertIn("probe", config.kinds)
-        self.assertIn(str(config.signing_key), gaterun.inaccessible_paths(config))
+        # No network for any kind unless a reviewed root configuration says.
+        self.assertEqual({kind: spec.network for kind, spec in config.kinds.items()},
+                         {kind: () for kind in config.kinds})
+        self.assertIn(str(config.signing_key), gaterun.protected_paths(config))
 
     def test_the_sudo_rule_allows_exactly_run_and_an_id(self) -> None:
         import re
