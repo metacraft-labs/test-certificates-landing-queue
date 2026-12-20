@@ -274,6 +274,42 @@ def _pinned_queue_command(entry: tuple[str, list[str], set[str]]) -> bool:
             and argv[1:5] == ["-s", "-P", "-m", "landing_queue.cli"])
 
 
+#: The only keys the install-check unit's files may set, by section.
+#: A key the bus check does not read could still skip the check without
+#: failing the queue's Requires= (Condition*=, ExecCondition=), make a
+#: refusal count as success (SuccessExitStatus=) or change what it sees
+#: (file-system namespace settings), so every other key refuses.
+_CHECK_UNIT_KEYS = {"Unit": frozenset({"Description", "Documentation"}),
+                    "Service": frozenset({"Type", "RemainAfterExit", "WorkingDirectory",
+                                          "ExecStart"})}
+
+
+def _check_unit_key_problem(text: str) -> str | None:
+    """What in a unit file's text the install-check unit may not have, or
+    ``None``: a section other than [Unit] and [Service], a key outside
+    :data:`_CHECK_UNIT_KEYS`, or a line that is neither (systemd.syntax(7):
+    ``#`` and ``;`` start comments, a trailing backslash continues a line)."""
+    section = None
+    for line in re.sub(r"\\\n[ \t]*", " ", text).splitlines():
+        line = line.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1]
+            if section not in _CHECK_UNIT_KEYS:
+                return f"has a [{section}] section"
+            continue
+        key, equals, _ = line.partition("=")
+        key = key.strip()
+        if not equals or not key:
+            return f"has a line that is not a setting: {line[:60]!r}"
+        if section is None:
+            return f"sets {key}= outside any section"
+        if key not in _CHECK_UNIT_KEYS[section]:
+            return f"sets {section}.{key}=, which the check unit may not set"
+    return None
+
+
 def _busctl_value(shown: str, signature: str) -> list:
     """The value of a ``busctl --json=short get-property`` answer, which must
     have D-Bus type ``signature``.
@@ -1712,7 +1748,9 @@ class Queue:
         for path in files:
             if not isinstance(path, str) or not path.startswith("/"):
                 raise ConfigError(f"systemd names no unit file for {name}")
-            _trusted_unit_text(Path(path), owners)
+            problem = _check_unit_key_problem(_trusted_unit_text(Path(path), owners))
+            if problem is not None:
+                raise ConfigError(f"the install-check unit {name}'s file {path} {problem}")
         wanted = {("Type", "s"): "oneshot", ("RemainAfterExit", "b"): False,
                   ("User", "s"): "", ("Group", "s"): "", ("DynamicUser", "b"): False}
         for (prop, signature), value in wanted.items():
@@ -1737,6 +1775,26 @@ class Queue:
             raise ConfigError(f"the install-check unit {name} does not run '<python> -I -S "
                               "<installcheck.py in the store> verify-install ...' as its one "
                               "command, with no prefix")
+        # Its last run is this start's, and it passed. A skipped
+        # condition, or a failure systemd counts as success, would not fail
+        # the Requires= dependent.
+        for (interface, prop, signature), want in (
+                ((UNIT, "ConditionResult", "b"), True), ((SERVICE, "Result", "s"), "success"),
+                ((SERVICE, "ExecMainCode", "i"), 1), ((SERVICE, "ExecMainStatus", "i"), 0)):
+            value = scalar(name, interface, prop, signature)
+            if type(value) is not type(want) or value != want:
+                raise ConfigError(f"the install-check unit {name}'s last run has {prop} "
+                                  f"{value!r}, not {want!r}: the check did not pass for this "
+                                  "start")
+        previous_stop = max(scalar(own_unit, UNIT, "InactiveEnterTimestampMonotonic", "t"),
+                            scalar(own_unit, UNIT, "ActiveExitTimestampMonotonic", "t"))
+        began = scalar(name, SERVICE, "ExecMainStartTimestampMonotonic", "t")
+        ended = scalar(name, SERVICE, "ExecMainExitTimestampMonotonic", "t")
+        queue_began = scalar(own_unit, SERVICE, "ExecMainStartTimestampMonotonic", "t")
+        if not (0 < began and previous_stop < began <= ended and 0 < ended <= queue_began):
+            raise ConfigError(f"the install-check unit {name} did not run for this start: it "
+                              f"ran from {began} to {ended} (monotonic), the queue last stopped "
+                              f"at {previous_stop} and started at {queue_began}")
         options = _install_check_options(entries[0][1][5:]) or {}
         script = Path(entries[0][1][3])
         try:

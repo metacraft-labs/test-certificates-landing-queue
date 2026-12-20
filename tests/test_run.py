@@ -1501,6 +1501,17 @@ class FakeSystemd:
                                                        for p in self.instance_files]),
             **{(OWN_UNIT, prop): self.entries() for prop in OTHER_COMMANDS},
             (OWN_UNIT, "WorkingDirectory"): ("s", "/"),
+            # The queue's previous stop, and its main process's start.
+            (OWN_UNIT, "InactiveEnterTimestampMonotonic"): ("t", 1_000),
+            (OWN_UNIT, "ActiveExitTimestampMonotonic"): ("t", 900),
+            (OWN_UNIT, "ExecMainStartTimestampMonotonic"): ("t", 5_000),
+            # The check's last run: after that stop, done before the start.
+            (CHECK_UNIT, "ConditionResult"): ("b", True),
+            (CHECK_UNIT, "Result"): ("s", "success"),
+            (CHECK_UNIT, "ExecMainCode"): ("i", 1),
+            (CHECK_UNIT, "ExecMainStatus"): ("i", 0),
+            (CHECK_UNIT, "ExecMainStartTimestampMonotonic"): ("t", 2_000),
+            (CHECK_UNIT, "ExecMainExitTimestampMonotonic"): ("t", 3_000),
             (OWN_UNIT, "Requires"): ("as", ["sysinit.target", CHECK_UNIT]),
             (OWN_UNIT, "After"): ("as", ["network.target", CHECK_UNIT]),
             (OWN_UNIT, "ExecStartEx"): self.entries((PINNED_PYTHON, [*RUN_ARGV, "--once"], [])),
@@ -2595,6 +2606,84 @@ class RootInstallUnitTest(PinnedGitConfigStartTest):
                 self.refuses(lambda fake, queue, p=prop, s=signature, v=value:
                              fake.set(CHECK_UNIT, p, s, v), "no environment")
 
+    def test_the_check_unit_files_hold_only_allowed_keys(self) -> None:
+        # Keys the bus check does not read could skip the check or make
+        # a refusal count as success.
+        allowed = ("# a comment\n; another\n[Unit]\nDescription=Check the install\n"
+                   "Documentation=man:x\n\n[Service]\nType=oneshot\nRemainAfterExit=no\n"
+                   "WorkingDirectory=/\nExecStart=/nix/store/x/bin/python3 -I -S \\\n"
+                   "    /nix/store/y/installcheck.py verify-install\n")
+        dropin = self.pinned_dir / "dropin.conf"
+
+        def with_text(where: str, text: str):
+            def change(fake, queue):
+                target = fake.fragment if where == "fragment" else dropin
+                target.write_text(text)
+                target.chmod(0o644)
+                if where == "drop-in":
+                    fake.set(CHECK_UNIT, "DropInPaths", "as", [str(dropin)])
+            return change
+
+        for where in ("fragment", "drop-in"):
+            with self.subTest(where=where, text="the allowed keys"):
+                self.start_with(with_text(where, allowed))
+            for line in ("ConditionPathExists=/nonexistent", "AssertPathExists=/x",
+                         "ConditionHost=other", "ExecCondition=/bin/false",
+                         "SuccessExitStatus=1", "TemporaryFileSystem=/etc",
+                         "BindPaths=/tmp:/etc", "ReadOnlyPaths=/", "RootDirectory=/srv",
+                         "Restart=on-failure", "User=root", "EnvironmentFile=-/x.env"):
+                section = "Unit" if line.startswith(("Condition", "Assert")) else "Service"
+                with self.subTest(where=where, line=line):
+                    self.refuses(with_text(where, f"[{section}]\n{line}\n"),
+                                 f"{section}.{line.split('=')[0]}")
+            for text in ("[Install]\nWantedBy=multi-user.target\n",
+                         "[X-Mine]\nDescription=x\n", "Description=before any section\n",
+                         "[Service]\nnot a key line\n"):
+                with self.subTest(where=where, text=text):
+                    self.refuses(with_text(where, text), "the install-check unit")
+
+    def test_the_check_ran_for_this_start_and_passed(self) -> None:
+        for prop, signature, value in (
+                ("ConditionResult", "b", False), ("Result", "s", "exit-code"),
+                ("Result", "s", "timeout"), ("ExecMainCode", "i", 2),
+                ("ExecMainCode", "i", 0), ("ExecMainStatus", "i", 1),
+                ("ExecMainStatus", "i", 10)):
+            with self.subTest(prop=prop, value=value):
+                self.refuses(lambda fake, queue, p=prop, s=signature, v=value:
+                             fake.set(CHECK_UNIT, p, s, v), prop)
+        # A value of another JSON type under the right signature: Python's
+        # True == 1 and 0 == False must not pass for an exit code or a
+        # condition.
+        for prop, signature, value in (("ExecMainCode", "i", True), ("ExecMainStatus", "i", False),
+                                       ("ConditionResult", "b", 1)):
+            with self.subTest(prop=prop, value=value):
+                self.refuses(lambda fake, queue, p=prop, s=signature, v=value:
+                             fake.set(CHECK_UNIT, p, s, v), prop)
+        for prop, signature, value in (("Result", "b", True), ("ExecMainCode", "s", "1")):
+            with self.subTest(prop=prop, signature=signature):
+                self.refuses(lambda fake, queue, p=prop, s=signature, v=value:
+                             fake.set(CHECK_UNIT, p, s, v), prop)
+
+    def test_the_check_ran_after_the_previous_stop(self) -> None:
+        for unit, prop, value in (
+                # A run from before the previous stop (the inactive entry).
+                (CHECK_UNIT, "ExecMainStartTimestampMonotonic", 1_000),
+                (CHECK_UNIT, "ExecMainStartTimestampMonotonic", 500),
+                # A stop by Restart=, with no inactive entry since.
+                (OWN_UNIT, "ActiveExitTimestampMonotonic", 2_500),
+                # Never ran, or never exited.
+                (CHECK_UNIT, "ExecMainStartTimestampMonotonic", 0),
+                (CHECK_UNIT, "ExecMainExitTimestampMonotonic", 0),
+                # Exited after the queue started.
+                (CHECK_UNIT, "ExecMainExitTimestampMonotonic", 5_001)):
+            with self.subTest(unit=unit, prop=prop, value=value):
+                self.refuses(lambda fake, queue, u=unit, p=prop, v=value:
+                             fake.set(u, p, "t", v), "this start")
+        # The first start ever: no previous stop at all.
+        self.start_with(lambda fake, queue: (
+            fake.set(OWN_UNIT, "InactiveEnterTimestampMonotonic", "t", 0),
+            fake.set(OWN_UNIT, "ActiveExitTimestampMonotonic", "t", 0)))
+
     def test_the_check_unit_runs_nothing_else(self) -> None:
         for prop in ("ExecStartPreEx", "ExecStartPostEx", "ExecStopEx", "ExecStopPostEx"):
             with self.subTest(prop=prop):
@@ -2745,6 +2834,10 @@ class ExampleUnitsTest(unittest.TestCase):
         argv = shlex.split([line for line in lines if line.startswith("ExecStart=")][-1]
                            [len("ExecStart="):])
         self.assertTrue(run_module._argv_runs_install_check(argv), argv)
+        # The example sets only keys the start allows.
+        root = Path(run_module.__file__).resolve().parents[2]
+        text = (root / "deploy" / "landing-queue-install-check@.service.example").read_text()
+        self.assertIsNone(run_module._check_unit_key_problem(text))
         self.assertIn("Type=oneshot", lines)
         self.assertIn("RemainAfterExit=no", lines)
         for absent in ("EnvironmentFile=", "Environment=", "PassEnvironment=", "User=",
