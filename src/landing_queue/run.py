@@ -157,25 +157,61 @@ _ARGV_ONLY = ("LANDING_MANAGED_HOOKS", "LANDING_PINNED_GIT_CONFIG",
               "LANDING_PINNED_GIT_CONFIG_SHA256", "LANDING_SIGNING_KEY_SHA256")
 
 
-def _run_flags(unit_text: str, flags: tuple[str, ...]) -> dict[str, str]:
-    """The values ``flags`` have on the unit's ``run`` command line
-    (``ExecStart=``), as ``--flag value`` or ``--flag=value``."""
-    values: dict[str, str] = {}
-    for line in unit_text.splitlines():
-        line = line.strip()
-        if not line.startswith("ExecStart=") or "landing_queue.cli" not in line:
-            continue
+def _trusted_unit_text(path: Path, owners: tuple[int, ...]) -> str:
+    """A unit file's text, read only when ``owners`` alone could have
+    written it: an owner among them, no group or other write, a clean
+    parent chain, no link.
+
+    Raises:
+        ConfigError: it cannot be read that way.
+    """
+    problems = parent_chain_problems(path, owners)
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode):
+            problems.append(f"{path} is not a regular file")
+        elif info.st_uid not in owners:
+            problems.append(f"{path} is owned by uid {info.st_uid}, not a trusted owner")
+        elif info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            problems.append(f"{path} is writable by its group or others")
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
         try:
-            words = shlex.split(line[len("ExecStart="):].lstrip("-@:+!"))
-        except ValueError:
-            continue
-        for index, word in enumerate(words):
-            name, equals, value = word.partition("=")
-            if name in flags:
-                if equals:
-                    values[name] = value
-                elif index + 1 < len(words):
-                    values[name] = words[index + 1]
+            text = os.read(fd, 256 * 1024).decode("utf-8", "replace")
+        finally:
+            os.close(fd)
+    except OSError as error:
+        raise ConfigError(f"cannot read the installed unit {path}: {error}") from error
+    if problems:
+        raise ConfigError(f"the installed unit cannot be trusted: {'; '.join(problems)}")
+    return text
+
+
+def _run_flags(command: str, flags: tuple[str, ...]) -> dict[str, str] | None:
+    """The values ``flags`` have on a unit's ``ExecStart`` command when it
+    is the queue's ``run`` (``... -m landing_queue.cli run ...`` or
+    ``.../landing-queue run ...``), as ``--flag value`` or ``--flag=value``;
+    ``None`` when it is not."""
+    try:
+        words = shlex.split(command.lstrip("-@:+!"))
+    except ValueError:
+        return None
+    start = None
+    for index, word in enumerate(words[:-1]):
+        if (word == "landing_queue.cli" or os.path.basename(word) == "landing-queue") \
+                and words[index + 1] == "run":
+            start = index + 2
+            break
+    if start is None:
+        return None
+    values: dict[str, str] = {}
+    rest = words[start:]
+    for index, word in enumerate(rest):
+        name, equals, value = word.partition("=")
+        if name in flags:
+            if equals:
+                values[name] = value
+            elif index + 1 < len(rest):
+                values[name] = rest[index + 1]
     return values
 
 
@@ -1245,35 +1281,45 @@ class Queue:
                     "--signing-key-sha256")
 
     def _check_flag_drift(self) -> None:
-        """Refuse to start when the running pin differs from the installed
-        unit's ``run`` command, flag by flag, or the unit file could have
-        been written by someone other than root.
+        """Refuse to start when the running security flags differ from the
+        installed unit's ``run`` command, flag by flag.
+
+        The unit is the installed file plus its drop-ins (``<unit>.d/*.conf``
+        in name order, an empty ``ExecStart=`` resetting the command), which
+        is where Q7 puts host settings such as these flags. With the pin
+        given (the switch on), the unit and its drop-ins must be root's;
+        with the switch off, a unit owned by the queue's own user (a user
+        unit) is read too. A unit whose final command is not the queue's
+        ``run`` (``... -m landing_queue.cli run`` or ``landing-queue run``)
+        refuses, rather than counting as one with no flags.
 
         Raises:
-            ConfigError: naming the flag, or the unit file's problem.
+            ConfigError: naming the flag, or the unit's problem.
         """
         unit = self.config.unit_file
         if unit is None:
             return
-        problems = parent_chain_problems(unit, self.trusted_owners)
-        try:
-            info = os.lstat(unit)
-            if not stat.S_ISREG(info.st_mode):
-                problems.append(f"{unit} is not a regular file")
-            elif info.st_uid not in self.trusted_owners:
-                problems.append(f"{unit} is owned by uid {info.st_uid}, not a trusted owner")
-            elif info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-                problems.append(f"{unit} is writable by its group or others")
-            fd = os.open(unit, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-            try:
-                text = os.read(fd, 256 * 1024).decode("utf-8", "replace")
-            finally:
-                os.close(fd)
-        except OSError as error:
-            raise ConfigError(f"cannot read the installed unit {unit}: {error}") from error
-        if problems:
-            raise ConfigError(f"the installed unit cannot be trusted: {'; '.join(problems)}")
-        installed = _run_flags(text, self.PINNED_FLAGS)
+        owners = self.trusted_owners
+        if self.config.pinned_git_config is None:
+            owners = (*owners, os.geteuid())
+        files = [unit]
+        dropins = Path(f"{unit}.d")
+        if dropins.is_dir() and not dropins.is_symlink():
+            files += sorted(path for path in dropins.iterdir() if path.name.endswith(".conf"))
+        commands: list[str] = []
+        for path in files:
+            # A line ending in a backslash continues on the next
+            # (systemd.syntax(7)).
+            text = re.sub(r"\\\n[ \t]*", " ", _trusted_unit_text(path, owners))
+            for line in text.splitlines():
+                line = line.strip()
+                if line.startswith("ExecStart="):
+                    value = line[len("ExecStart="):].strip()
+                    commands = [] if not value else commands + [value]
+        installed = _run_flags(commands[-1] if commands else "", self.PINNED_FLAGS)
+        if installed is None:
+            raise ConfigError(f"the installed unit {unit} (with its drop-ins) does not run "
+                              "the queue's run command, so its flags cannot be compared")
         running = {"--pinned-git-config": (str(self.config.pinned_git_config)
                                            if self.config.pinned_git_config else None),
                    "--pinned-git-config-sha256": self.config.pinned_git_config_sha256,

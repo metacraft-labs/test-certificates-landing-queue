@@ -1640,10 +1640,14 @@ class FlagDriftTest(PinnedGitConfigStartTest):
         unit = self.unit(f"--pinned-git-config {self.pinned} "
                          f"--pinned-git-config-sha256 {self.digest} --signing-key-sha256 {self.key_sha}")
         queue = self.drift_queue(unit)
+        # Running with no pin at all (no pin, no key sha), so the refusal can
+        # only be the drift between the unit and the running flags.
         queue.config = dataclasses.replace(queue.config, pinned_git_config=None,
-                                           pinned_git_config_sha256=None)
-        with self.assertRaises(ConfigError):
+                                           pinned_git_config_sha256=None,
+                                           signing_key_sha256=None)
+        with self.assertRaises(ConfigError) as caught:
             queue.start()
+        self.assertIn("in the installed unit", str(caught.exception))
 
     def test_a_writable_unit_file_refuses(self) -> None:
         unit = self.unit(f"--pinned-git-config {self.pinned} "
@@ -1723,3 +1727,89 @@ class SigningKeyDriftTest(FlagDriftTest):
 
         args = cli._parser().parse_args(["run", "--signing-key-sha256", "c" * 64])
         self.assertEqual(cli.run_config(args, self.env).signing_key_sha256, "c" * 64)
+
+
+class UnitShapesTest(FlagDriftTest):
+    """The drift check across deployment shapes: a user unit with the
+    switch off, a drop-in carrying the flags, a unit under a sticky store
+    directory, the script form of the command, and a unit that does not run
+    the queue at all."""
+
+    def full_flags(self) -> str:
+        return (f"--pinned-git-config {self.pinned} --pinned-git-config-sha256 {self.digest} "
+                f"--signing-key-sha256 {self.key_sha}")
+
+    def off_queue(self, unit: Path) -> Queue:
+        queue = self.queue_with(unit_file=unit)
+        queue.trusted_owners = (0,)  # as deployed: only root is trusted
+        return queue
+
+    def test_a_user_unit_with_the_switch_off_starts(self) -> None:
+        self.off_queue(self.unit("")).start()
+
+    def test_a_user_unit_with_the_pin_while_running_without_it_refuses(self) -> None:
+        with self.assertRaises(ConfigError) as caught:
+            self.off_queue(self.unit(self.full_flags())).start()
+        self.assertIn("--pinned-git-config", str(caught.exception))
+
+    def test_a_drop_in_carries_the_flags(self) -> None:
+        unit = self.unit("")
+        dropins = Path(f"{unit}.d")
+        dropins.mkdir()
+        (dropins / "flags.conf").write_text(
+            "[Service]\nExecStart=\nExecStart=/usr/bin/env /p/python -m landing_queue.cli run "
+            f"{self.full_flags()}\n")
+        self.drift_queue(unit).start()
+        (dropins / "flags.conf").write_text(
+            "[Service]\nExecStart=\nExecStart=/usr/bin/env /p/python -m landing_queue.cli run "
+            f"--pinned-git-config {self.pinned} --pinned-git-config-sha256 {'b' * 64} "
+            f"--signing-key-sha256 {self.key_sha}\n")
+        with self.assertRaises(ConfigError) as caught:
+            self.drift_queue(unit).start()
+        self.assertIn("--pinned-git-config-sha256", str(caught.exception))
+
+    def test_a_unit_under_a_sticky_store_directory_passes(self) -> None:
+        store = self.pinned_dir / "store"
+        store.mkdir()
+        entry = store / "abc-landing-queue-unit"
+        entry.mkdir()
+        unit = entry / "landing-queue@.service"
+        unit.write_text("[Service]\nExecStart=/usr/bin/env /p/python -m landing_queue.cli run "
+                        f"{self.full_flags()}\n")
+        unit.chmod(0o444)
+        store.chmod(0o1775)
+        self.drift_queue(unit).start()
+
+    def test_the_script_form_is_parsed(self) -> None:
+        unit = self.pinned_dir / "landing-queue@.service"
+        unit.write_text(f"[Service]\nExecStart=/nix/store/x-q/bin/landing-queue run "
+                        f"{self.full_flags()}\n")
+        self.drift_queue(unit).start()
+        with self.assertRaises(ConfigError):
+            self.off_queue(unit).start()
+
+    def test_a_unit_that_does_not_run_the_queue_refuses(self) -> None:
+        unit = self.pinned_dir / "landing-queue@.service"
+        unit.write_text("[Service]\nExecStart=/bin/true\n")
+        with self.assertRaises(ConfigError) as caught:
+            self.off_queue(unit).start()
+        self.assertIn("does not run the queue's run command", str(caught.exception))
+
+    def test_a_drop_in_that_only_resets_the_command_refuses(self) -> None:
+        unit = self.unit("")
+        dropins = Path(f"{unit}.d")
+        dropins.mkdir()
+        (dropins / "reset.conf").write_text("[Service]\nExecStart=\n")
+        with self.assertRaises(ConfigError) as caught:
+            self.off_queue(unit).start()
+        self.assertIn("does not run the queue's run command", str(caught.exception))
+
+    def test_a_continued_command_line_is_joined(self) -> None:
+        unit = self.unit("")
+        dropins = Path(f"{unit}.d")
+        dropins.mkdir()
+        flags = self.full_flags().replace(" --", " \\\n    --")
+        (dropins / "flags.conf").write_text(
+            "[Service]\nExecStart=\nExecStart=/usr/bin/env /p/python -m landing_queue.cli "
+            f"run \\\n    {flags}\n")
+        self.drift_queue(unit).start()

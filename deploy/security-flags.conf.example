@@ -1,0 +1,20 @@
+# A drop-in that gives the queue's security flags on its run command line.
+#
+# Install it as <unit>.d/security-flags.conf beside the installed unit (for
+# a system unit, /etc/systemd/system/landing-queue@.service.d/), owned by
+# root and writable by no one else. The unit itself stays the program's
+# template (the check-unit step refuses an edited unit); host settings go in
+# drop-ins like this one.
+#
+# These flags are read only from the command line, never from the instance
+# file or the environment, and at start the queue compares them, flag by
+# flag, with this drop-in's command. Give the pinned git configuration and
+# the signing key's sha256 together (the switch on); --managed-hooks may be
+# given alone. The digests come from the operator's signing record.
+[Service]
+ExecStart=
+ExecStart=/usr/bin/env PYTHONPATH=${LANDING_PROGRAM}/src ${LANDING_PYTHON} -m landing_queue.cli run \
+    --managed-hooks /etc/landing-queue/managed-hooks \
+    --pinned-git-config /etc/landing-queue/gitconfig \
+    --pinned-git-config-sha256 <the pinned configuration's sha256> \
+    --signing-key-sha256 <the signing public key's sha256>

@@ -36,7 +36,8 @@ def parent_chain_problems(path: Path, owners: tuple[int, ...] = (0,)) -> list[st
     when each is a real directory owned by one of ``owners`` and writable
     by neither its group nor others."""
     problems = []
-    for directory in Path(os.path.abspath(path)).parents:
+    child = Path(os.path.abspath(path))
+    for directory in child.parents:
         try:
             info = os.lstat(directory)
         except OSError as error:
@@ -48,9 +49,23 @@ def parent_chain_problems(path: Path, owners: tuple[int, ...] = (0,)) -> list[st
             problems.append(f"{directory} is not a directory")
         elif info.st_uid not in owners:
             problems.append(f"{directory} is owned by uid {info.st_uid}, not a trusted owner")
-        elif info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        elif info.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and not _sticky_guards(info, child,
+                                                                                  owners):
             problems.append(f"{directory} is writable by its group or others")
+        child = directory
     return problems
+
+
+def _sticky_guards(info: os.stat_result, child: Path, owners: tuple[int, ...]) -> bool:
+    """Whether a directory others can write still keeps ``child`` safe: it
+    is sticky (only an entry's owner may rename or remove it), and the
+    entry is a trusted owner's. ``/nix/store`` (1775 root:nixbld) is one."""
+    if not info.st_mode & stat.S_ISVTX:
+        return False
+    try:
+        return os.lstat(child).st_uid in owners
+    except OSError:
+        return False
 
 
 def read_pinned_file(path: Path, sha256: str, *, owners: tuple[int, ...] = (0,),

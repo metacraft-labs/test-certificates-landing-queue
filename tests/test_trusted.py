@@ -123,3 +123,25 @@ class PinnedFileTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StickyParentTest(unittest.TestCase):
+    """A sticky directory others can write (as /nix/store is, 1775
+    root:nixbld) keeps a trusted owner's entry safe; without the sticky bit,
+    or for an untrusted owner's entry, it does not."""
+
+    def setUp(self) -> None:
+        self.dir = Path(tempfile.mkdtemp(prefix="landing-queue-sticky-"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.store = self.dir / "store"
+        self.store.mkdir()
+        self.entry = self.store / "abc-unit"
+        self.entry.mkdir()
+
+    def test_a_sticky_store_passes(self) -> None:
+        self.store.chmod(0o1775)
+        self.assertEqual(parent_chain_problems(self.entry / "file", OWNERS), [])
+
+    def test_without_the_sticky_bit_it_refuses(self) -> None:
+        self.store.chmod(0o775)
+        self.assertTrue(parent_chain_problems(self.entry / "file", OWNERS))
