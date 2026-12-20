@@ -74,8 +74,13 @@ class PinnedFileTest(unittest.TestCase):
     def test_a_symlinked_file_refuses(self) -> None:
         link = self.dir / "link"
         link.symlink_to(self.file)
-        with self.assertRaises(TrustedFileError):
+        with self.assertRaises(TrustedFileError) as caught:
             self.read(link)
+        # The open itself refuses (O_NOFOLLOW), before anything is read
+        # through the link: opening a link's target can have effects of its
+        # own (a device, a FIFO), which the later replaced-while-read check,
+        # that would also refuse this link, comes too late to prevent.
+        self.assertIn("without following a link", str(caught.exception))
 
     def test_another_mode_refuses(self) -> None:
         self.file.chmod(0o644)

@@ -71,8 +71,12 @@ class SignerTest(unittest.TestCase):
     def test_an_unsigned_commit_does_not_verify(self) -> None:
         tree = git(self.repo, "rev-parse", "HEAD^{tree}")
         commit = git(self.repo, "commit-tree", "--no-gpg-sign", tree, "-p", "HEAD", "-m", "plain")
-        with self.assertRaises(SigningError):
+        with self.assertRaises(SigningError) as caught:
             self.signer().verify(self.repo, commit)
+        # git verify-commit's own verdict refuses it, first: the format check
+        # after it (SSH, good, the pinned fingerprint) would refuse it too, so
+        # without this a dropped verify-commit check would pass unnoticed.
+        self.assertIn("is not signed by the queue's pinned key:", str(caught.exception))
 
     def test_a_key_whose_public_half_is_not_pinned_refuses(self) -> None:
         with self.assertRaises(SigningError) as caught:
