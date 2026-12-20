@@ -27,12 +27,12 @@ COMMIT = "0123456789abcdef0123456789abcdef01234567"
 
 class ParseRecordTest(unittest.TestCase):
     def good(self) -> str:
-        return (f"commit={COMMIT}\nremote=https://github.com/org/repo.git\n"
+        return (f"commit={COMMIT}\nremote=https://github.com/org/repo\n"
                 "ref=refs/heads/agents\n")
 
     def test_the_strict_form_parses(self) -> None:
         record = parse_record(self.good().encode())
-        self.assertEqual(record, Record(COMMIT, "https://github.com/org/repo.git",
+        self.assertEqual(record, Record(COMMIT, "https://github.com/org/repo",
                                         "refs/heads/agents", None))
 
     def test_anything_else_refuses(self) -> None:
@@ -42,8 +42,11 @@ class ParseRecordTest(unittest.TestCase):
                      good.replace("\n", "\r\n"), good.replace("ref=", "branch="),
                      good.replace("https://", "http://"),
                      good.replace("https://", "https://user@"),
-                     good.replace("repo.git", "repo.git?x=1"),
-                     good.replace("repo.git", "repo.git#f"),
+                     good.replace("org/repo", "org/repo?x=1"),
+                     good.replace("org/repo", "org/repo#f"),
+                     good.replace("org/repo", "org/repo.git"),
+                     good.replace("github.com", "GitHub.com"),
+                     good.replace("github.com", "github.com:443"),
                      good.replace("refs/heads/agents", "refs/heads/*"),
                      good.replace("refs/heads/agents", "agents"),
                      good.replace(f"commit={COMMIT}\n", ""),

@@ -265,8 +265,10 @@ class VerifyInstallCommandTest(unittest.TestCase):
             code = main(["verify-install", "--install", str(directory), "--record", str(record),
                          "--install-record-sha256", "0" * 64, "--work-root", str(directory),
                          "--git", sh.which("git")])
+        # Refused (only root is trusted there), with the reason; which check
+        # speaks first is not the point.
         self.assertNotEqual(code, 0)
-        self.assertIn("install record", err.getvalue())
+        self.assertIn("can be changed by others", err.getvalue())
 
 
 if __name__ == "__main__":

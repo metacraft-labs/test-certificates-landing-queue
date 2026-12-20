@@ -12,8 +12,9 @@ show a candidate's bytes:
 * **The record**, beside the install, is root's (root:root 0644, a clean
   parent chain, read no-follow and inode-checked) and hashes to
   ``--install-record-sha256``. Exactly these lines, LF-ended, each once, no
-  comments: ``commit=`` (40 lower-case hex digits), ``remote=`` (an https
-  url with no user information, query or fragment), ``ref=``
+  comments: ``commit=`` (40 lower-case hex digits), ``remote=`` (the
+  canonical https url, ``https://<host>/<owner>/<repo>``: no user
+  information, port, query, fragment or ``.git``), ``ref=``
   (``refs/heads/<name>`` or ``refs/tags/<name>``, no pattern), and only for
   a private remote ``credential=`` (an absolute path). No value may be
   shaped like a credential.
@@ -193,6 +194,12 @@ def parse_record(data: bytes, allow_file_remote: bool = False) -> Record:
             or values["remote"].endswith("/") or (parts.scheme == "https" and not parts.netloc)):
         raise InstallCheckError("remote= must be an https url with no user information, "
                                 "query or fragment")
+    if parts.scheme == "https" and (parts.netloc != parts.netloc.lower() or parts.port is not None
+                                    or values["remote"].endswith(".git")):
+        # The canonical repository url: host in
+        # lower case, no port, no .git suffix, no trailing slash.
+        raise InstallCheckError("remote= must be the canonical repository url, "
+                                "https://<host>/<owner>/<repo>")
     ref = values["ref"]
     if _REF.fullmatch(ref) is None or ".." in ref or "//" in ref or ref.endswith((".", "/")):
         raise InstallCheckError("ref= must be refs/heads/<name> or refs/tags/<name>")

@@ -256,6 +256,27 @@ def _own_unit() -> tuple[str, bool]:
     return units[-1], any(part.startswith("user@") for part in parts)
 
 
+def _environment_file_paths(shown: str) -> list[Path]:
+    """The paths in systemctl show's EnvironmentFiles value: one per line,
+    ``<path> (ignore_errors=yes|no)``."""
+    paths = []
+    for line in shown.splitlines():
+        path = line.strip().rsplit(" (ignore_errors=", 1)[0].strip()
+        if path:
+            paths.append(Path(path))
+    return paths
+
+
+def _systemd_environment_files() -> str:
+    """The instance files systemd loads for this queue's unit: ``systemctl
+    show -p EnvironmentFiles --value``.
+
+    Raises:
+        ConfigError: systemd cannot say.
+    """
+    return _systemctl_show("EnvironmentFiles")
+
+
 def _systemd_exec_start_pre() -> str:
     """What systemd will run before this queue: ``systemctl show -p
     ExecStartPreEx --value`` of its own unit.
@@ -263,9 +284,17 @@ def _systemd_exec_start_pre() -> str:
     Raises:
         ConfigError: systemd cannot say.
     """
+    return _systemctl_show("ExecStartPreEx")
+
+
+def _systemctl_show(prop: str) -> str:
+    """``systemctl show -p <prop> --value`` of this queue's own unit.
+
+    Raises:
+        ConfigError: systemd cannot say.
+    """
     unit, user = _own_unit()
-    argv = ["systemctl", *(["--user"] if user else []), "show", "-p", "ExecStartPreEx",
-            "--value", unit]
+    argv = ["systemctl", *(["--user"] if user else []), "show", "-p", prop, "--value", unit]
     try:
         done = subprocess.run(argv, capture_output=True, text=True, timeout=30,
                               stdin=subprocess.DEVNULL)
@@ -664,6 +693,9 @@ class Queue:
         # What systemd will run before the queue (ExecStartPreEx of the
         # queue's own unit); tests give it.
         self.systemd_exec_start_pre: Callable[[], str] = _systemd_exec_start_pre
+        # The instance files systemd loads for the queue's unit (its
+        # EnvironmentFiles, specifiers expanded); tests give it.
+        self.systemd_environment_files: Callable[[], str] = _systemd_environment_files
         # The installed program: the checkout this package runs from.
         self.install_dir = Path(__file__).resolve().parents[2]
         self.pinned_settings: dict[str, str] | None = None
@@ -1422,6 +1454,9 @@ class Queue:
                     value = line[len("ExecStart="):].strip()
                     commands = [] if not value else commands + [value]
         checks = [command for command in pre_commands if _names_install_check(command)]
+        if self.signer is not None:
+            # As systemd loads them, specifiers (%E, %i, ...) expanded.
+            instance_files = _environment_file_paths(self.systemd_environment_files())
         if self.signer is not None:
             # With the switch on, the instance file is root's like the unit
             # (D2): candidate code must not be able to rewrite what the next

@@ -1502,6 +1502,8 @@ class PinnedGitConfigStartTest(LoopFixture):
         queue.user_site_enabled = False
         # What systemd would run before the queue: the good install check.
         queue.systemd_exec_start_pre = lambda: GOOD_SYSTEMD_PRE
+        # And the instance files it would load: none here.
+        queue.systemd_environment_files = lambda: ""
         # A clean install of the test's own, so the test never depends on
         # the modes of the checkout it runs from.
         install = self.root / "clean-install"
@@ -1747,6 +1749,8 @@ class ManagedHooksDriftTest(FlagDriftTest):
         queue.user_site_enabled = False
         # What systemd would run before the queue: the good install check.
         queue.systemd_exec_start_pre = lambda: GOOD_SYSTEMD_PRE
+        # And the instance files it would load: none here.
+        queue.systemd_environment_files = lambda: ""
         # A clean install of the test's own, so the test never depends on
         # the modes of the checkout it runs from.
         install = self.root / "clean-install"
@@ -2055,17 +2059,26 @@ class InstanceFileTest(UnitShapesTest):
         instance.write_text("LANDING_REPO=proj\n")
         instance.chmod(mode)
         unit = self.pinned_dir / "landing-queue@.service"
-        unit.write_text(f"[Service]\nEnvironmentFile={instance}\n" + VERIFY_INSTALL_PRE +
+        # Written as the template writes it: only systemd knows the path.
+        unit.write_text("[Service]\nEnvironmentFile=%E/landing-queue/%i.env\n" +
+                        VERIFY_INSTALL_PRE +
                         "ExecStart=/usr/bin/env /p/python -m landing_queue.cli run "
                         f"{self.full_flags()}\n")
         return unit
 
+    def seeing_instance(self, unit: Path) -> Queue:
+        queue = self.drift_queue(unit)
+        instance = self.pinned_dir / "gate.env"
+        # As systemd reports it, the template's %E and %i expanded.
+        queue.systemd_environment_files = lambda: f"{instance} (ignore_errors=no)"
+        return queue
+
     def test_a_trusted_instance_file_passes(self) -> None:
-        self.drift_queue(self.unit_with_instance()).start()
+        self.seeing_instance(self.unit_with_instance()).start()
 
     def test_a_writable_instance_file_refuses(self) -> None:
         with self.assertRaises(ConfigError) as caught:
-            self.drift_queue(self.unit_with_instance(0o666)).start()
+            self.seeing_instance(self.unit_with_instance(0o666)).start()
         self.assertIn("gate.env", str(caught.exception))
 
     def test_the_switch_on_needs_the_unit_to_check(self) -> None:
