@@ -176,6 +176,31 @@ class AllowListTest(unittest.TestCase):
         problems = check_checkout(self.checkout)
         self.assertTrue(any("core.fsmonitor" in p for p in problems), problems)
 
+    def test_a_commondir_file_is_refused(self) -> None:
+        # It would point git at another repository's configuration and
+        # hooks, which the checks here would never read.
+        elsewhere = self.scratch.root / "elsewhere"
+        (elsewhere / "hooks").mkdir(parents=True)
+        (elsewhere / "config").write_text("[core]\n\tfsmonitor = /bin/true\n")
+        (self.checkout / ".git" / "commondir").write_text(f"{elsewhere}\n")
+        problems = check_checkout(self.checkout)
+        self.assertTrue(any("commondir" in p for p in problems), problems)
+
+    def test_object_alternates_are_refused(self) -> None:
+        info = self.checkout / ".git" / "objects" / "info"
+        info.mkdir(parents=True, exist_ok=True)
+        (info / "alternates").write_text(f"{self.scratch.root / 'other' / 'objects'}\n")
+        problems = check_checkout(self.checkout)
+        self.assertTrue(any("alternates" in p for p in problems), problems)
+
+    def test_a_submodule_s_commondir_is_refused(self) -> None:
+        modules = self.checkout / ".git" / "modules" / "sub"
+        modules.mkdir(parents=True)
+        (modules / "config").write_text("[core]\n\tbare = false\n")
+        (modules / "commondir").write_text("../../elsewhere\n")
+        problems = check_checkout(self.checkout)
+        self.assertTrue(any("commondir" in p for p in problems), problems)
+
     def test_submodule_update_only_checkout(self) -> None:
         git(self.checkout, "config", "submodule.x.update", "!sh -c id")
         self.assertTrue(check_checkout(self.checkout))

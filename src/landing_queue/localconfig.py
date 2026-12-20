@@ -210,6 +210,33 @@ def find_git_dir(checkout: Path) -> Path:
     return target
 
 
+#: Files that make a git directory borrow another repository's state:
+#: ``commondir`` (its configuration, refs and hooks; gitrepository-layout(5))
+#: and object alternates (its objects). A queue checkout is a plain clone
+#: and has neither.
+_BORROWING = ("commondir", "objects/info/alternates")
+
+
+def borrowed_state(git_dir: Path) -> list[str]:
+    """The problems with ``git_dir`` borrowing another repository's state;
+    empty for a plain clone's git directory. Any file of those names, of
+    any type, refuses: a ``commondir`` would point git at configuration and
+    hooks these checks never read."""
+    problems = []
+    for name in _BORROWING:
+        path = git_dir / name
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            problems.append(f"cannot read {path}: {error}")
+            continue
+        problems.append(f"{path} makes the repository borrow another's state; a queue "
+                        "checkout must be a plain clone")
+    return problems
+
+
 def check_checkout(checkout: Path) -> list[str]:
     """The problems with a checkout's own configuration and its
     submodules' (``.git/modules/**/config``), each naming the file and the
@@ -219,7 +246,7 @@ def check_checkout(checkout: Path) -> list[str]:
         git_dir = find_git_dir(checkout)
     except LocalConfigError as error:
         return [str(error)]
-    problems = []
+    problems = borrowed_state(git_dir)
     try:
         problems += [f"{git_dir / 'config'}: {p}"
                      for p in check_pairs(read_config(git_dir / "config"))]
@@ -233,6 +260,7 @@ def check_checkout(checkout: Path) -> list[str]:
             # A submodule's work tree is under the superproject's top level,
             # whose git directory holds this one.
             superproject = checkout
+            problems += borrowed_state(config.parent)
             try:
                 problems += [f"{config}: {p}" for p in check_pairs(
                     read_config(config), submodule_git_dir=config.parent,
@@ -242,5 +270,5 @@ def check_checkout(checkout: Path) -> list[str]:
     return problems
 
 
-__all__ = ["LocalConfigError", "MAX_BYTES", "check_checkout", "check_pairs", "find_git_dir",
-           "read_config", "url_problem"]
+__all__ = ["LocalConfigError", "MAX_BYTES", "borrowed_state", "check_checkout", "check_pairs",
+           "find_git_dir", "read_config", "url_problem"]
