@@ -373,6 +373,17 @@ class ServiceArgvTest(Fixture):
         self.assertNotIn(gaterun.NIX_DAEMON_SOCKET, inaccessible)
         self.assertIn(f"{self.root}/state/keys/signing", inaccessible)
 
+    def test_the_host_s_sockets_are_hidden_from_every_command(self) -> None:
+        # nscd and resolved would carry name lookups off the host, the
+        # system bus reaches privileged services: none is the gate's.
+        for kind in ("check", "pre-push"):
+            inaccessible = [p for p in self.properties(self.argv(kind=kind))
+                            if p.startswith("InaccessiblePaths=")][0].split("=", 1)[1].split(" ")
+            for path in ("/run/nscd", "/run/systemd/resolve", "/run/dbus"):
+                self.assertIn(f"-{path}", inaccessible, kind)
+        # The probe asks about what the queue protects, not about these.
+        self.assertFalse(set(gaterun.HOST_SOCKETS) & set(gaterun.protected_paths(self.config)))
+
     def test_the_environment_is_built_from_nothing(self) -> None:
         argv = self.argv()
         start = argv.index("--")
@@ -474,9 +485,75 @@ class ExecuteTest(Fixture):
         self.commands()
         cgroup = self.root / "cgroup" / gaterun.unit_name(ID)
         cgroup.mkdir()
-        self.host.sleep = lambda _: shutil.rmtree(cgroup, True)
+        killed = []
+
+        def sleep(_):
+            # The kernel removes the cgroup only once cgroup.kill was written.
+            kill = cgroup / "cgroup.kill"
+            if kill.exists() and kill.read_text() == "1":
+                killed.append(1)
+                shutil.rmtree(cgroup, True)
+
+        self.host.sleep = sleep
         gaterun.execute(self.config, ID, self.host)
+        self.assertEqual(killed, [1])
         self.assertFalse(cgroup.exists())
+
+    def test_a_cgroup_that_will_not_go_refuses(self) -> None:
+        self.commands()
+        (self.root / "cgroup" / gaterun.unit_name(ID)).mkdir()
+        self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "refused")
+
+    def test_a_process_that_kept_only_the_gate_s_file_system_uid_is_the_gate_s(self) -> None:
+        for fields in ((GATE_UID, 1, 1, 1), (1, GATE_UID, 1, 1), (1, 1, GATE_UID, 1),
+                       (1, 1, 1, GATE_UID)):
+            with self.subTest(fields=fields):
+                pid = self.root / "proc/91"
+                pid.mkdir(exist_ok=True)
+                (pid / "status").write_text("Uid:\t" + "\t".join(map(str, fields)) + "\n")
+                self.assertEqual(gaterun.gate_processes(self.root / "proc", GATE_UID), [91])
+                shutil.rmtree(pid)
+        pid = self.root / "proc/92"
+        pid.mkdir()
+        (pid / "status").write_text("Uid:\t1\t1\t1\t1\n")
+        self.assertEqual(gaterun.gate_processes(self.root / "proc", GATE_UID), [])
+
+    def test_a_gate_root_below_a_writable_directory_refuses(self) -> None:
+        gaterun.check_cwd(self.config, "work", self.host)
+        self.root.chmod(0o777)
+        self.addCleanup(self.root.chmod, 0o755)
+        with self.assertRaises(GateRunError) as caught:
+            gaterun.check_cwd(self.config, "work", self.host)
+        self.assertIn(str(self.root), str(caught.exception))
+
+    def test_a_second_runner_refuses_while_one_runs(self) -> None:
+        import fcntl
+
+        self.commands()
+        lock = self.root / "exchange/lock"
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with self.assertRaises(GateRunError) as caught:
+            gaterun.execute(self.config, ID, self.host)
+        self.assertIn("another runner", str(caught.exception))
+        self.assertEqual(self.ran, [])
+        self.assertFalse((self.root / "exchange/verdict" / ID).exists())
+        # Shared would not do either: two runners must never both hold it.
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        with self.assertRaises(GateRunError):
+            gaterun.execute(self.config, ID, self.host)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "passed")
+
+    def test_a_lock_others_can_write_refuses(self) -> None:
+        self.commands()
+        lock = self.root / "exchange/lock"
+        lock.write_text("")
+        lock.chmod(0o666)
+        with self.assertRaises(GateRunError):
+            gaterun.execute(self.config, ID, self.host)
+        self.assertEqual(self.ran, [])
 
     def test_a_leftover_before_the_command_is_ended_first(self) -> None:
         self.commands()

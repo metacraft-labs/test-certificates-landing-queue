@@ -100,6 +100,13 @@ _OUTCOMES = ("passed", "failed", "leftover-killed", "refused")
 #: The nix daemon's socket: inaccessible unless the configuration says the
 #: gate builds through it (and then the gate user must not be trusted).
 NIX_DAEMON_SOCKET = "/nix/var/nix/daemon-socket"
+#: The host's world-connectable unix sockets that would carry the gate past
+#: its network sandbox or to a privileged service: nscd and resolved
+#: (name lookups, so DNS that leaves the host) and the system bus. Each is
+#: hidden from every command (a leading "-": a host without one is fine).
+#: Unix sockets themselves stay allowed (socketpair, builds' own); which
+#: paths are reachable is the file system's answer.
+HOST_SOCKETS = ("/run/nscd", "/run/systemd/resolve", "/run/dbus")
 #: The programs root runs or hands the gate: each a /nix/store path.
 _STORE_KEYS = ("python", "exec_program", "reset_program", "env_program", "systemd_run")
 _PATH_KEYS = ("gate_root", "exchange", "state_dir", "python", "exec_program", "reset_program",
@@ -699,14 +706,17 @@ def protected_paths(config: Config) -> list[str]:
 
 
 def inaccessible_paths(config: Config) -> list[str]:
-    """What the sandbox hides from the gate: the protected paths, and the nix
-    daemon's socket unless the gate builds through it. The socket is open
-    to every user by design, so only the sandbox keeps the gate from it, and
-    the probe never asks about it."""
+    """What the sandbox hides from the gate: the protected paths, the nix
+    daemon's socket unless the gate builds through it, and the host's
+    sockets (:data:`HOST_SOCKETS`, each optional). Those sockets are open
+    to every user by design, so only the sandbox keeps the gate from them,
+    and the probe never asks about them. A gate that builds through the
+    nix daemon can reach the network through fixed-output builds: turning
+    ``nix_daemon`` on grants that."""
     paths = protected_paths(config)
     if not config.nix_daemon and NIX_DAEMON_SOCKET not in paths:
         paths.append(NIX_DAEMON_SOCKET)
-    return paths
+    return paths + [f"-{path}" for path in HOST_SOCKETS if path not in paths]
 
 
 def service_argv(config: Config, command_id: str, arguments: Path | None,
@@ -920,6 +930,51 @@ def execute(config: Config, command_id: str, host: Host) -> Outcome:
     """
     tip, nonce = parse_id(command_id)
     _ptrace_scope(host)
+    lock = _lock(config, host)
+    try:
+        return _execute(config, command_id, tip, nonce, host)
+    finally:
+        os.close(lock)
+
+
+def _lock(config: Config, host: Host) -> int:
+    """The runner's lock: one command at a time shares the attempt
+    directory, so a second runner refuses at once rather than running
+    beside the first. An exclusive ``flock`` on ``<exchange>/lock``,
+    root's, made from a descriptor on the exchange directory without
+    following a link; held until the runner exits.
+
+    Raises:
+        GateRunError: another runner holds it, or it cannot be taken.
+    """
+    import fcntl
+
+    dirfd = _root_dir(config.exchange, host)
+    try:
+        try:
+            fd = os.open("lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                         dir_fd=dirfd)
+        except OSError as error:
+            raise GateRunError(f"cannot open the runner's lock: {error}") from error
+    finally:
+        os.close(dirfd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid not in host.root_owners \
+                or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise GateRunError("the runner's lock is not a file only root can write")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise GateRunError("another runner is running a gate command") from error
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _execute(config: Config, command_id: str, tip: str, nonce: str, host: Host) -> Outcome:
+    """:func:`execute`, under the runner's lock."""
     queue_uid = host.on_disk(config.queue_uid)
     command = parse_commands(
         read_trusted(config.state_dir / "commands" / f"{command_id}.json", owners=(queue_uid,),
