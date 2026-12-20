@@ -170,7 +170,8 @@ class HoldTest(HookFixture):
 
     def test_a_slow_store_does_not_hold_up_the_hold_warning(self) -> None:
         # The store's remote never answers; the warning comes first, and
-        # the push goes through once the store's time is up.
+        # once the store's time is up the push is refused: a store that
+        # cannot be read is an unknown, not a pass.
         now = int(time.time())
         self.hold("gate-1", now - 60, now + 120)
         git(self.records, "remote", "set-url", "origin", "ssh://store.invalid/records.git")
@@ -179,7 +180,7 @@ class HoldTest(HookFixture):
         done = self.push("HEAD:main", env={"GIT_SSH_COMMAND": "sleep 60 #",
                                            "LANDING_STORE_TIMEOUT": "2"})
         self.assertLess(time.monotonic() - started, 20)
-        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotEqual(done.returncode, 0, done.stderr)
         self.assertLess(done.stderr.index("held by gate-1"),
                         done.stderr.index("cannot read the record store"))
 
@@ -325,7 +326,10 @@ class ModeTest(HookFixture):
         self.commit("a.txt")
         done = self.push("HEAD:main", env={"LANDING_STORE": str(linked),
                                            "LANDING_STORE_BRANCH": "main"})
+        # An unreadable store is an unknown: the push is refused.
+        self.assertNotEqual(done.returncode, 0)
         self.assertIn("cannot read the record store", done.stderr)
+        self.assertIn("the push is refused", done.stderr)
         self.assertIn("must be a plain clone", done.stderr)
         self.assertNotIn("in queue mode", done.stderr)
 

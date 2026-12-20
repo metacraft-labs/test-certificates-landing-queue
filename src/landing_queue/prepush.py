@@ -406,8 +406,11 @@ def check_push(
                 view = _read_store(store_dir, store_ref, repo, branches,
                                    _store_timeout(environ))
             except (StoreError, QueueConfigError, RegistryError, UnicodeDecodeError) as error:
-                say(f"cannot read the record store ({error}): direct mode is assumed and R1 "
-                    "is not checked")
+                # A store that is there but cannot be read is an unknown, not
+                # a pass: the push is refused until it can be read.
+                say(f"cannot read the record store ({error}): the push is refused, since "
+                    "whether this branch is the queue's cannot be told")
+                return 1
 
     shallow: bool | None = None
     for _, local, remote_ref, _ in refs:
