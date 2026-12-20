@@ -540,6 +540,13 @@ def _locked(method):
     return wrapper
 
 
+
+def store_env(store: Path | None) -> dict[str, str]:
+    """The environment that names the queue's record store to the hooks
+    of a push the queue makes: every such push carries it."""
+    return {} if store is None else {"LANDING_STORE": str(store)}
+
+
 class HoldKeeper:
     """Takes, renews and releases one queue instance's holds.
 
@@ -568,6 +575,7 @@ class HoldKeeper:
         log: Callable[[str], None],
         *,
         repository: Path,
+        store: Path | None = None,
     ) -> None:
         """
         Args:
@@ -597,6 +605,10 @@ class HoldKeeper:
         settings.validate()
         self.checkout = checkout
         self.remote = remote
+        # The queue's record store, named on every push it makes, so the
+        # pre-push hook never takes its no-store path (policy: a queue push
+        # always names its store).
+        self.store = store
         self.repository: Path | None = repository
         self.hooks_dir = hooks_dir(repository)
         self._remote_here = remote
@@ -897,5 +909,5 @@ class HoldKeeper:
             self._remote_here,
             *refspecs,
             timeout=PUSH_TIMEOUT,
-            extra_env=hook_env,
+            extra_env={**hook_env, **store_env(self.store)},
         )

@@ -1331,6 +1331,8 @@ class HooksCheckSwitchTest(LoopFixture):
         runner._scratch = self.root / "scratch"  # set by a run; the argv names it
         argv = runner._step_argv("a" * 40, "b" * 40, "u", self.root / "s", self.root / "l")
         self.assertEqual(argv[argv.index("--managed-hooks") + 1], str(manifest))
+        # And the step names the queue's store to its push (always).
+        self.assertEqual(argv[argv.index("--store") + 1], str(queue.config.store))
 
     def test_a_round_fetches_no_tip_into_a_checkout_failing_the_manifest(self) -> None:
         # The manifest lists a hook the gate checkout does not have, so the
@@ -1366,3 +1368,34 @@ class HooksCheckSwitchTest(LoopFixture):
         manifest.write_text("product evil-hook " + "a" * 64 + "\n")
         with self.assertRaises(ConfigError):
             self.queue(LANDING_MANAGED_HOOKS=str(manifest))
+
+
+class HoldPushNamesTheStoreTest(LoopFixture):
+    """The queue's hold keeper names the queue's store on its pushes.
+
+    gitcmd.run in the hold module is wrapped by a spy (the one mock here):
+    the hold's hooks are a verified copy the test does not replace, so the
+    environment is observed at the call instead.
+    """
+
+    def test_the_hold_push_carries_landing_store(self) -> None:
+        from unittest import mock
+
+        from landing_queue import gitcmd, hold
+
+        envs = []
+        real = gitcmd.run
+
+        def spy(cwd, *args, **kwargs):
+            if "push" in args:
+                envs.append(dict(kwargs.get("extra_env") or {}))
+            return real(cwd, *args, **kwargs)
+
+        self.branch("a")
+        queue = self.queue()
+        queue.start()
+        with mock.patch.object(hold.gitcmd, "run", spy):
+            queue.round()
+        self.assertTrue(envs, "no hold push was seen")
+        for env in envs:
+            self.assertEqual(env.get("LANDING_STORE"), str(queue.config.store))

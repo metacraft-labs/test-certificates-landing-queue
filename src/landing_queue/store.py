@@ -419,7 +419,10 @@ def _hooked_push(checkout: Path, *args: str, timeout: float):
     from landing_queue.gate import throwaway_global_env  # gate imports this module
     try:
         with throwaway_global_env() as hook_env:
-            return gitcmd.run(checkout, *args, timeout=timeout, extra_env=hook_env)
+            # The store names itself to its own hooks: a queue push always
+            # names its store.
+            return gitcmd.run(checkout, *args, timeout=timeout,
+                              extra_env={**hook_env, "LANDING_STORE": str(checkout)})
     except OSError as error:
         raise gitcmd.GitError(f"cannot prepare the push: {error}") from error
 

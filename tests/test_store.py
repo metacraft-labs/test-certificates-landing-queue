@@ -255,3 +255,17 @@ class StoreGuardTest(unittest.TestCase):
                 call()
             self.assertIn("core.fsmonitor", str(caught.exception))
         self.assertFalse(ran.exists())
+
+
+class StorePushNamesItselfTest(unittest.TestCase):
+    """The store's own push names the store to its hooks."""
+
+    setUp = RecordStoreTest.setUp
+
+    def test_the_store_push_hook_sees_landing_store(self) -> None:
+        seen = self.scratch.root / "seen-store"
+        hook = self.checkout / ".git" / "hooks" / "pre-push"
+        hook.write_text(f'#!/bin/sh\nprintf %s "$LANDING_STORE" > {seen}\nexit 0\n')
+        hook.chmod(0o755)
+        self.store.update("f", lambda old: b"1", "one")
+        self.assertEqual(seen.read_text(), str(self.checkout))

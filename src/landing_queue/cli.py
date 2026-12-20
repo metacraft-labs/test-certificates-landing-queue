@@ -125,6 +125,7 @@ def _parser() -> argparse.ArgumentParser:
     step.add_argument("--protect", type=Path, action="append", default=[],
                       help="a path no sibling pin may name (repeatable)")
     step.add_argument("--allow-file-urls", action="store_true", help=argparse.SUPPRESS)
+    step.add_argument("--store", type=Path, help="the queue's record store, named to the push's hooks")
     step.add_argument("--managed-hooks", type=Path,
                       help="the managed-hooks manifest; without it the hooks check is off")
     step.add_argument("--ack", type=Path, help="wait for this file before checking (the hold)")
@@ -368,7 +369,7 @@ def _step(args: argparse.Namespace) -> None:
         scratch=args.scratch, plugin_revision=args.plugin_revision,
         regenerate_only=args.regenerate_only, repair_index=args.repair_index,
         mode=args.mode,
-        managed_hooks=_manifest(args.managed_hooks),
+        managed_hooks=_manifest(args.managed_hooks), store=args.store,
     )
     status = StatusWriter(args.status)
     try:

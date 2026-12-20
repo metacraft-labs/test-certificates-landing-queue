@@ -1222,7 +1222,8 @@ class Queue:
             # settings into a repository of its own (hold.py).
             self.keeper = HoldKeeper(config.checkout, config.remote, config.instance,
                                      plugin.hold, self._log,
-                                     repository=config.state_dir / "hold.git")
+                                     repository=config.state_dir / "hold.git",
+                                     store=config.store)
             if first and self.lease is not None:
                 # Holds a previous run of this instance left (lease holder only).
                 self.keeper.release_leftovers()
@@ -1233,6 +1234,7 @@ class Queue:
                 config.state_dir / "work", self._log, workspace_root=config.workspace_root,
                 tick=self.tick, poll=self._poll)
             self.runner.managed_hooks = config.managed_hooks
+            self.runner.store = config.store
         self.runner.plugin_revision = self._plugin_revision
         self.runner.derived = plugin.derived
         return self.runner

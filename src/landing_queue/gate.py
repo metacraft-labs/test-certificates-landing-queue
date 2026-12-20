@@ -146,7 +146,7 @@ import landing_queue
 from landing_queue import certificates, gitcmd, hookset, localconfig, processes
 from landing_queue.refguard import guard_ref_move
 from landing_queue.derived import DerivedSettings
-from landing_queue.hold import HoldKeeper
+from landing_queue.hold import HoldKeeper, store_env
 from landing_queue.refnames import is_commit_id
 
 #: Outcome kinds.
@@ -421,6 +421,8 @@ class StepRequest:
             checkout's hooks directory must hold exactly the ``product``
             hook set before each ref move; ``None``: that check is off (and
             the queue says so at start and in ``status``).
+        store: The queue's record store, named to the landing push's hooks
+            (``LANDING_STORE``): a queue push always names its store.
     """
 
     checkout: Path
@@ -440,6 +442,7 @@ class StepRequest:
     repair_index: int | None = None
     mode: str | None = None
     managed_hooks: hookset.Manifest | None = None
+    store: Path | None = None
 
 
 #: The values of :attr:`StepRequest.mode`.
@@ -751,7 +754,8 @@ def _run_step(
     # The push's hooks may run candidate code too; they get a fresh copy,
     # which still names the user's credential helpers.
     try:
-        push_env = {"GIT_CONFIG_GLOBAL": str(throwaway_global_config(request.scratch, env))}
+        push_env = {"GIT_CONFIG_GLOBAL": str(throwaway_global_config(request.scratch, env)),
+                    **store_env(request.store)}
     except OSError as error:
         return finish(GateOutcome(NO_VERDICT, "environment",
                                   f"cannot make the push's git configuration: {error}",
@@ -1917,6 +1921,8 @@ class GateRunner:
         self.allow_file_urls = allow_file_urls
         # The managed-hooks manifest the step checks hooks against; None: off.
         self.managed_hooks: Path | None = None
+        # The queue's record store, named to the landing push's hooks.
+        self.store: Path | None = None
         self._tick = tick or (lambda: None)
         self._clock = clock
         self._wait_report = wait_report
@@ -2476,6 +2482,8 @@ class GateRunner:
             argv.append("--allow-file-urls")
         if self.managed_hooks is not None:
             argv += ["--managed-hooks", str(self.managed_hooks)]
+        if self.store is not None:
+            argv += ["--store", str(self.store)]
         argv += ["--scratch", str(self._scratch)]
         if self.plugin_revision is not None:
             argv += ["--plugin-revision", self.plugin_revision]

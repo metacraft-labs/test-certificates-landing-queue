@@ -217,6 +217,11 @@ class StepManagedHooksTest(unittest.TestCase):
         self.assertEqual(len(seen), 1)
         self.assertEqual(seen[0].managed_hooks, hookset.parse_manifest(manifest))
 
+    def test_the_store_reaches_the_request(self) -> None:
+        seen = self.request_for("--store", str(self.dir / "records"))
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0].store, self.dir / "records")
+
     def test_without_it_the_request_has_none(self) -> None:
         seen = self.request_for()
         self.assertEqual(len(seen), 1)

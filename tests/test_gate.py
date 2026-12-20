@@ -1353,3 +1353,21 @@ class RemoteStateGuardTest(GateFixture):
             # ls-remote itself ignores it, so only the guard can say None.
             config.write("[core]\n\tfsmonitor = /bin/true\n")
         self.assertIsNone(gate.remote_state(self.gate_dir, str(self.origin), "main", tip, base))
+
+
+class QueuePushNamesItsStoreTest(GateFixture):
+    """The landing push names the queue's record store to its hooks, so the
+    pre-push hook never takes its no-store path for a queue push."""
+
+    def test_the_landing_push_hook_sees_landing_store(self) -> None:
+        seen = self.root / "seen-store"
+        hooks = Path(git(self.gate_dir, "rev-parse", "--git-path", "hooks"))
+        hooks = hooks if hooks.is_absolute() else (self.gate_dir / hooks)
+        hook = hooks / "pre-push"
+        hook.write_text(f'#!/bin/sh\nprintf %s "$LANDING_STORE" > {seen}\nexit 0\n')
+        hook.chmod(0o755)
+        store = self.root / "the-store"
+        tip, base = self.batch_tip()
+        outcome = self.step(tip, base, store=store)
+        self.assertEqual(outcome.kind, LANDED, outcome)
+        self.assertEqual(seen.read_text(), str(store))
