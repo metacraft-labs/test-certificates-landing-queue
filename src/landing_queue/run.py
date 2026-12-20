@@ -1291,7 +1291,10 @@ class Queue:
             owners = (*owners, os.geteuid())
         files = [unit]
         dropins = Path(f"{unit}.d")
-        if dropins.is_dir() and not dropins.is_symlink():
+        if dropins.is_symlink():
+            # Never skipped: its drop-ins would be what systemd applies.
+            raise ConfigError(f"the installed unit's drop-in directory {dropins} is a link")
+        if dropins.is_dir():
             files += sorted(path for path in dropins.iterdir() if path.name.endswith(".conf"))
         commands: list[str] = []
         for path in files:

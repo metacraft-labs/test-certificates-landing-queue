@@ -1818,6 +1818,15 @@ class UnitShapesTest(FlagDriftTest):
             self.off_queue(unit).start()
         self.assertIn("does not run the queue's run command", str(caught.exception))
 
+    def test_a_linked_drop_in_directory_refuses(self) -> None:
+        unit = self.unit("")
+        real = self.pinned_dir / "real-dropins"
+        real.mkdir()
+        Path(f"{unit}.d").symlink_to(real)
+        with self.assertRaises(ConfigError) as caught:
+            self.off_queue(unit).start()
+        self.assertIn(".d", str(caught.exception))
+
     def test_a_continued_command_line_is_joined(self) -> None:
         unit = self.unit("")
         dropins = Path(f"{unit}.d")
