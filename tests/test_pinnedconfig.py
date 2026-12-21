@@ -213,6 +213,24 @@ class NoCredentialTest(unittest.TestCase):
                 self.assertIn("credential", message)
                 self.assertNotIn(secret, message)
 
+    def test_user_information_in_an_http_or_credential_section_refuses_unechoed(self) -> None:
+        # git keeps a scoped section's URL in the key's name, http.<url>.*
+        # and credential.<url>.* alike, so user information there is a
+        # secret in the key. It refuses as a credential, never echoed, even
+        # in the form of the one helper key the configuration may hold.
+        secret = "pw" + "-not-real"
+        helper = GOOD.split("helper = ", 1)[1].split("\n", 1)[0]
+        for user in (f"user:{secret}@", f"{secret}@"):
+            for section, line in (
+                    (f'[http "https://{user}github.com/"]', "sslVerify = true"),
+                    (f'[http "https://{user}github.com/"]', "extraHeader = X-Trace: 1"),
+                    (f'[credential "https://{user}github.com"]', "username = queue"),
+                    (f'[credential "https://{user}github.com"]', f"helper = {helper}")):
+                with self.subTest(section=section.split()[0], user=user[:5], line=line[:12]):
+                    message = self.refusal(f"{section}\n\t{line}\n")
+                    self.assertIn("credential", message)
+                    self.assertNotIn(secret, message)
+
 
 if __name__ == "__main__":
     unittest.main()
