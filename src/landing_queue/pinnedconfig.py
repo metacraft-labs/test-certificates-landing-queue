@@ -27,8 +27,13 @@ form), each once, with the values described, and nothing else:
   dedicated SSH key only, so its start refuses a pinned configuration in
   the OpenPGP form, saying so.
 
-The file never holds a credential: a value shaped like a token, a URL with
-user information, or an authorization header refuses it.
+The file never holds a credential: a key's name or a value shaped like a
+token, a URL with user information (as a ``url.<base>.insteadOf`` rewrite
+carries it, in the key's name), or an authorization header refuses it,
+and the refusal never repeats it. The one ``credential.*`` key, the scoped
+helper, names a program that keeps its own secret; every other
+``credential.*`` key, every ``url.*`` rewrite and every ``http.*`` key
+(``http.extraHeader`` among them) refuses as off the list.
 
 Everything else refuses, naming the key: any other ``filter.*`` driver,
 ``core.fsmonitor``, ``core.hooksPath``, ``include*``, a merge or diff
@@ -100,6 +105,12 @@ def validate(data: bytes, hosts: tuple[str, ...]) -> dict[str, str]:
     settings: dict[str, str] = {}
     allowed_hosts = {host.lower() for host in hosts}
     for key, value in _parse(data):
+        if _CREDENTIAL_SHAPE.search(key):
+            # A url.<base>.insteadOf keeps its base in the key's name, so a
+            # URL with user information is a secret in the name: checked
+            # before any message names the key, and never echoed.
+            raise PinnedConfigError("a key's name holds what looks like a credential; the "
+                                    "pinned configuration never holds one")
         if key in settings:
             raise PinnedConfigError(f"{key} is given twice")
         if _CREDENTIAL_SHAPE.search(value):

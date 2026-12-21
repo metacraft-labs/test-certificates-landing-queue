@@ -169,6 +169,50 @@ class NoCredentialTest(unittest.TestCase):
     def test_ordinary_values_pass(self) -> None:
         validate(GOOD.encode(), HOSTS)
 
+    def refusal(self, extra: str) -> str:
+        with self.assertRaises(PinnedConfigError) as caught:
+            validate((GOOD + extra).encode(), HOSTS)
+        return str(caught.exception)
+
+    def test_a_rewrite_whose_url_carries_user_information_refuses_unechoed(self) -> None:
+        # git keeps the rewrite's base in the key's name, so the secret is in
+        # the key, not the value; the refusal must not repeat it.
+        secret = "pw" + "-not-real"
+        for base in (f"https://user:{secret}@github.com/", f"https://{secret}@github.com/"):
+            for verb in ("insteadOf", "pushInsteadOf"):
+                with self.subTest(base=base[:14], verb=verb):
+                    message = self.refusal(f'[url "{base}"]\n\t{verb} = https://github.com/\n')
+                    self.assertIn("credential", message)
+                    self.assertNotIn(secret, message)
+
+    def test_a_rewrite_with_no_user_information_still_refuses(self) -> None:
+        message = self.refusal('[url "https://mirror.invalid/"]\n\tinsteadOf = https://github.com/\n')
+        self.assertIn("url.https://mirror.invalid/.insteadof", message.lower())
+
+    def test_every_credential_key_but_the_one_helper_refuses(self) -> None:
+        for extra, key in (
+            ("[credential]\n\thelper = store\n", "credential.helper"),
+            ("[credential]\n\tusername = queue\n", "credential.username"),
+            ('[credential "https://github.com"]\n\tusername = queue\n',
+             "credential.https://github.com.username"),
+            ('[credential "https://github.com"]\n\tuseHttpPath = true\n',
+             "credential.https://github.com.usehttppath"),
+            ("[credential]\n\tcredentialStore = plaintext\n", "credential.credentialstore"),
+        ):
+            with self.subTest(key=key):
+                self.assertIn(key, self.refusal(extra).lower())
+
+    def test_an_extra_header_refuses_and_a_secret_one_unechoed(self) -> None:
+        for section in ("[http]", '[http "https://github.com/"]'):
+            with self.subTest(section=section):
+                self.assertIn("extraheader",
+                              self.refusal(f"{section}\n\textraHeader = X-Trace: 1\n").lower())
+                secret = "abc" + "-not-real"
+                message = self.refusal(f"{section}\n\textraHeader = "
+                                       f"{'Authori' + 'zation'}: basic {secret}\n")
+                self.assertIn("credential", message)
+                self.assertNotIn(secret, message)
+
 
 if __name__ == "__main__":
     unittest.main()
