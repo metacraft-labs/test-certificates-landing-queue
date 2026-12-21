@@ -604,6 +604,34 @@ pkgs.testers.runNixOSTest {
         expect("for that reason", "no environment" in journal, True, journal)
         machine.succeed(f"rm -r {dropin}", "systemctl daemon-reload")
 
+        # The instance file writable by the queue user: root's check fails,
+        # so systemd never starts the queue ("Dependency failed"), and the
+        # queue's own code, which that file configures, never runs.
+        def queue_main_started():
+            return machine.succeed("systemctl show -P ExecMainStartTimestampMonotonic "
+                                   "landing-queue-vm.service").strip()
+
+        for way, opening in (
+            ("its group", "chmod 0660 ${instanceFile}"),
+            ("its owner", "chown landing-queue ${instanceFile}"),
+        ):
+            before = queue_main_started()
+            machine.succeed(opening)
+            status, journal = start_queue()
+            print(journal)
+            expect(f"an instance file writable by the queue user through {way} fails the start",
+                   status != 0, True, journal)
+            expect("systemd says the dependency failed", "Dependency failed" in journal, True,
+                   journal)
+            expect("root's check says why",
+                   "the instance file can be changed by others" in journal, True, journal)
+            expect("the check unit failed",
+                   machine.succeed(f"systemctl show -P Result {check_name}").strip(),
+                   "exit-code", journal)
+            expect("the queue never ran", queue_main_started(), before, journal)
+            machine.succeed("chown root:landing-queue ${instanceFile}",
+                            "chmod 0640 ${instanceFile}")
+
         # Open the signing key to the gate: the start refuses on the probe.
         machine.succeed("chmod o+r ${signingKey}")
         status, journal = start_queue()
