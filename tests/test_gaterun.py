@@ -1349,6 +1349,12 @@ class SocketSweepTest(Fixture):
         self.assertIn(gaterun.NIX_GC_SOCKET, hidden)
         self.assertIn(gaterun.NIX_DAEMON_SOCKET, hidden)
 
+    def test_no_table_read_refuses(self) -> None:
+        # Nothing read is nothing checked: never a pass.
+        self.tables = []
+        self.assertEqual(self.outcome(), "refused")
+        self.assertEqual(self.ran, [])
+
     def test_the_probe_is_not_swept(self) -> None:
         # The probe runs without the file-system narrowing on purpose.
         exposed = self.bind(self.root / "srv/api.sock")
