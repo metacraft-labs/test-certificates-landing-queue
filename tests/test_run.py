@@ -2634,6 +2634,9 @@ class UnitTextTest(unittest.TestCase):
                                  ["[Service]", f"{separator}ExecStart="])
                 self.assertIn("may not set", run_module._check_unit_key_problem(
                     f"[Service]\n{separator}Type=oneshot\n") or "")
+                # And a line it starts is no comment: systemd reads a key.
+                self.assertEqual(run_module._unit_lines(f"[Service]\n{separator}#X=1\n"),
+                                 ["[Service]", f"{separator}#X=1"])
 
 
 class RootInstallUnitTest(PinnedGitConfigStartTest):
