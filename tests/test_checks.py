@@ -552,6 +552,19 @@ class TimeTest(ChecksFixture):
         self.build([self.candidate("a", {"README": "a\n"})], checks)
         self.assertEqual(len(ticks), 2)
 
+    def test_another_command_at_the_revision_ticks_before_it_runs(self) -> None:
+        # The fast path's verifier runs through run_at_revision; the watchdog
+        # is ticked before it starts, as before each check, so its whole
+        # timeout fits in one watchdog interval.
+        events = []
+        marker = self.root / "ran"
+        checks = self.checks(tick=lambda: events.append("tick" if not marker.exists() else "late"))
+        status, _out, _err = checks.run_at_revision(
+            "verify", [sys.executable, "-c", f"open({str(marker)!r}, 'w').close()"], 30, 1000)
+        self.assertEqual(status, 0)
+        self.assertTrue(marker.exists())
+        self.assertEqual(events, ["tick"])
+
 
     def test_the_first_candidate_s_checks_are_never_cut(self) -> None:
         # Its checks together outlast the merge phase; every round would
