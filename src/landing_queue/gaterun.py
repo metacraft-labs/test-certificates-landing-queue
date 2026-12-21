@@ -119,6 +119,12 @@ _OUTCOMES = ("passed", "failed", "leftover-killed", "refused")
 #: The nix daemon's socket: inaccessible unless the configuration says the
 #: gate builds through it (and then the gate user must not be trusted).
 NIX_DAEMON_SOCKET = "/nix/var/nix/daemon-socket"
+#: The nix root asks whether the daemon trusts the gate or the queue user:
+#: the system's, as for the store-path check (a root-owned profile).
+NIX = Path("/run/current-system/sw/bin/nix")
+#: A nix command's whole environment, built from nothing.
+_NIX_ENV = {"NIX_CONFIG": "experimental-features = nix-command", "HOME": "/var/empty",
+            "LC_ALL": "C"}
 #: The host's world-connectable unix sockets that would carry the gate past
 #: its network sandbox or to a privileged service: nscd and resolved
 #: (name lookups, so DNS that leaves the host) and the system bus. Each is
@@ -565,14 +571,112 @@ class Host:
     #: Where the gate user's lock is: a root directory every instance's
     #: runner shares.
     lock_dir: Path = Path("/run")
+    #: Runs a nix command, as root (``None``) or as a uid with its groups;
+    #: its exit status and standard output.
+    run_nix: Callable[[list[str], "int | None"], tuple[int, bytes]] = None  # type: ignore[assignment]
+    #: A uid's user name, and a group's members (primary and
+    #: supplementary), from the system's databases.
+    user_name: Callable[[int], str] = None  # type: ignore[assignment]
+    group_members: Callable[[str], set] = None  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
         if self.kill is None:
             proc = self.proc
             self.kill = lambda pid, uid: kill_if_uid(proc, pid, uid)
+        if self.run_nix is None:
+            self.run_nix = run_nix_as
+        if self.user_name is None:
+            self.user_name = _user_name
+        if self.group_members is None:
+            self.group_members = _group_members
 
     def on_disk(self, uid: int) -> int:
         return self.uid_map.get(uid, uid)
+
+
+def run_nix_as(argv: list[str], uid: int | None) -> tuple[int, bytes]:
+    """Run a nix command with an environment built from nothing, as root or
+    as ``uid`` with its primary and supplementary groups, from ``/``; its
+    exit status and standard output. One that cannot start or runs past a
+    minute gives status -1."""
+    import pwd
+
+    options: dict = {}
+    if uid is not None:
+        entry = pwd.getpwuid(uid)
+        options = {"user": uid, "group": entry.pw_gid,
+                   "extra_groups": os.getgrouplist(entry.pw_name, entry.pw_gid)}
+    try:
+        done = subprocess.run(argv, env=dict(_NIX_ENV), stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=60, cwd="/", **options)
+    except (OSError, subprocess.SubprocessError):
+        return -1, b""
+    return done.returncode, done.stdout
+
+
+def _user_name(uid: int) -> str:
+    import pwd
+
+    return pwd.getpwuid(uid).pw_name
+
+
+def _group_members(group: str) -> set:
+    """Every user in ``group``: its listed members, and the users whose
+    primary group it is."""
+    import grp
+    import pwd
+
+    try:
+        entry = grp.getgrnam(group)
+    except KeyError:
+        return set()
+    return set(entry.gr_mem) | {user.pw_name for user in pwd.getpwall()
+                                if user.pw_gid == entry.gr_gid}
+
+
+def nix_trust_problems(config: Config, host: Host) -> list[str]:
+    """Why the nix daemon may let the gate user or the queue user add store
+    paths unsigned, which would break the store-path pin of everything
+    root runs; empty when it may not. The running daemon is asked as each
+    user (``nix store info --store daemon --json``: its ``trusted`` must be
+    ``false``), and the configuration is read as a second check: no
+    ``trusted-users`` entry may match either user (``*`` matches everyone,
+    ``@group`` its members), and ``require-sigs`` must be ``true``. A check
+    that cannot run is a problem."""
+    problems = []
+    users = {}
+    for uid in (config.gate_uid, config.queue_uid):
+        try:
+            users[uid] = host.user_name(uid)
+        except KeyError:
+            problems.append(f"uid {uid} has no user")
+            continue
+        status, out = host.run_nix([str(NIX), "store", "info", "--store", "daemon", "--json"],
+                                   uid)
+        try:
+            trusted = json.loads(out.decode("utf-8")).get("trusted") if status == 0 else None
+        except (UnicodeDecodeError, ValueError, AttributeError):
+            trusted = None
+        if trusted is not False:
+            problems.append(f"the nix daemon does not say it distrusts {users[uid]} "
+                            f"(nix store info exit {status}, trusted {trusted!r})")
+    status, out = host.run_nix([str(NIX), "config", "show", "--json"], None)
+    try:
+        settings = json.loads(out.decode("utf-8")) if status == 0 else None
+        entries = settings["trusted-users"]["value"]
+        require_sigs = settings.get("require-sigs", {}).get("value")
+    except (UnicodeDecodeError, ValueError, TypeError, KeyError, AttributeError):
+        return problems + [f"cannot read nix's configuration (nix config show exit {status})"]
+    if not isinstance(entries, list) or not all(isinstance(entry, str) for entry in entries):
+        return problems + ["nix's trusted-users is not a list of names"]
+    for uid, name in users.items():
+        for entry in entries:
+            if entry == "*" or entry == name or (
+                    entry.startswith("@") and name in host.group_members(entry[1:])):
+                problems.append(f"nix's trusted-users entry {entry!r} trusts {name}")
+    if require_sigs is not True:
+        problems.append(f"nix's require-sigs is {require_sigs!r}, not true")
+    return problems
 
 
 class Interrupted(BaseException):
@@ -1270,6 +1374,10 @@ def _execute(config: Config, command_id: str, tip: str, nonce: str, host: Host) 
             reset = _service(config, None, command_id, host)
             if reset.outcome != "passed" or attempt_entry(config, host) is not None:
                 return result
+        if command.kind == "probe":
+            problems = nix_trust_problems(config, host)
+            if problems:
+                raise GateRunError("; ".join(problems))
         if command.kind not in ("probe", "canary"):
             check_cwd(config, command.cwd, host)
         result = _service(config, command, command_id, host)

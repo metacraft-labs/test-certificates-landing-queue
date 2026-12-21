@@ -15,8 +15,10 @@ gate-user VM test.
 from __future__ import annotations
 
 import ast
+import contextlib
 import dataclasses
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -36,6 +38,7 @@ GATE_UID, GATE_GID, QUEUE_UID = 61000, 61000, 61001
 TIP = "a" * 40
 NONCE = "b" * 32
 ID = f"{TIP}-{NONCE}"
+ID2 = f"{TIP}-{'e' * 32}"
 TREE = "c" * 40
 SOURCE = Path(gaterun.__file__)
 STORE = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz"
@@ -110,8 +113,32 @@ class Fixture(unittest.TestCase):
                          cgroup_root=self.root / "cgroup", proc=self.root / "proc",
                          kill=self.kill, sleep=lambda _: None,
                          uid_map={GATE_UID: ME, QUEUE_UID: ME},
-                         linger_dir=self.root / "linger", lock_dir=self.root / "run")
+                         linger_dir=self.root / "linger", lock_dir=self.root / "run",
+                         run_nix=self.run_nix, user_name=self.user_name,
+                         group_members=self.group_members)
+        # The nix daemon's answers: as each uid, and the configuration.
+        self.nix_trusted = {GATE_UID: b'{"trusted":false,"url":"daemon"}',
+                            QUEUE_UID: b'{"trusted":false,"url":"daemon"}'}
+        self.nix_config = {"trusted-users": {"value": ["root", "@wheel"]},
+                           "require-sigs": {"value": True}}
+        self.nix_status = 0
+        self.nix_calls: list[tuple[list[str], int | None]] = []
+        self.groups = {"wheel": {"admin"}, "lq-gate": set(), "lq-queue": set()}
         self.config = gaterun.parse_config(config_text(self.root).encode())
+
+    def run_nix(self, argv: list[str], uid: int | None) -> tuple[int, bytes]:
+        self.nix_calls.append((argv, uid))
+        status = self.nix_status.get(uid, 0) if isinstance(self.nix_status, dict) \
+            else self.nix_status
+        if uid is None:
+            return status, json.dumps(self.nix_config).encode()
+        return status, self.nix_trusted[uid]
+
+    def user_name(self, uid: int) -> str:
+        return {GATE_UID: "lq-gate", QUEUE_UID: "lq-queue"}[uid]
+
+    def group_members(self, group: str) -> set[str]:
+        return self.groups.get(group, set())
 
     def run_service(self, argv: list[str], timeout: int) -> int:
         self.ran.append(argv)
@@ -778,6 +805,63 @@ class ExecuteTest(Fixture):
         (self.root / "state/commands" / f"{ID}.json").unlink()
         self.commands(kind="probe")
         self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "passed")
+
+    def test_the_probe_asks_the_nix_daemon_as_each_user(self) -> None:
+        self.commands(kind="probe")
+        self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "passed")
+        asked = [(argv, uid) for argv, uid in self.nix_calls if uid is not None]
+        self.assertEqual(sorted(uid for _, uid in asked), sorted([GATE_UID, QUEUE_UID]))
+        for argv, _ in asked:
+            self.assertEqual(argv, [str(gaterun.NIX), "store", "info", "--store", "daemon",
+                                    "--json"])
+        self.assertIn(([str(gaterun.NIX), "config", "show", "--json"], None), self.nix_calls)
+        # Not for another kind.
+        self.nix_calls.clear()
+        self.commands(command_id=ID2)
+        gaterun.execute(self.config, ID2, self.host)
+        self.assertEqual(self.nix_calls, [])
+
+    def test_a_user_the_nix_daemon_trusts_refuses_the_probe(self) -> None:
+        # Either can add store paths unsigned, which breaks the store-path
+        # pin of everything root runs; asked of the running daemon.
+        cases = [
+            ("the gate user trusted", lambda: self.nix_trusted.update(
+                {GATE_UID: b'{"trusted":true,"url":"daemon"}'}), "lq-gate"),
+            ("the queue user trusted", lambda: self.nix_trusted.update(
+                {QUEUE_UID: b'{"trusted":1}'}), "lq-queue"),
+            ("no answer", lambda: self.nix_trusted.update({GATE_UID: b'{"url":"daemon"}'}),
+             "lq-gate"),
+            ("not JSON", lambda: self.nix_trusted.update({QUEUE_UID: b"trusted: false"}),
+             "lq-queue"),
+            ("nix failed", lambda: setattr(self, "nix_status", 1), "nix"),
+            # An answer from a nix that failed is no answer.
+            ("store info failed", lambda: setattr(self, "nix_status", {GATE_UID: 1}),
+             "exit 1"),
+            ("everyone trusted", lambda: self.nix_config.update(
+                {"trusted-users": {"value": ["root", "*"]}}), "trusted-users"),
+            ("the gate user by name", lambda: self.nix_config.update(
+                {"trusted-users": {"value": ["lq-gate"]}}), "lq-gate"),
+            ("the queue user's group", lambda: (self.nix_config.update(
+                {"trusted-users": {"value": ["@builders"]}}),
+                self.groups.update({"builders": {"lq-queue"}})), "lq-queue"),
+            ("signatures not required", lambda: self.nix_config.update(
+                {"require-sigs": {"value": False}}), "require-sigs"),
+            ("no require-sigs", lambda: self.nix_config.pop("require-sigs"), "require-sigs"),
+        ]
+        for number, (name, change, said) in enumerate(cases):
+            with self.subTest(name=name):
+                saved = (dict(self.nix_trusted), json.loads(json.dumps(self.nix_config)),
+                         self.nix_status, {k: set(v) for k, v in self.groups.items()})
+                command_id = f"{TIP}-{number:032x}"
+                self.commands(kind="probe", command_id=command_id)
+                change()
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    outcome = gaterun.execute(self.config, command_id, self.host)
+                self.assertEqual(outcome.outcome, "refused")
+                self.assertIn(said, stderr.getvalue())
+                self.assertEqual(self.ran, [])
+                self.nix_trusted, self.nix_config, self.nix_status, self.groups = saved
 
     def test_one_runner_at_a_time_per_gate_user(self) -> None:
         # Another instance (its own exchange and gate root) with the same
