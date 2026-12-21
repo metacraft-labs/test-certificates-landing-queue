@@ -110,6 +110,8 @@ _STORE_PROGRAM = re.compile(r"/nix/store/[0-9a-z]{32}-[0-9A-Za-z+._-]+(?:/[0-9A-
 _SPECIAL = re.compile(r'[\s$%"\\\x00-\x1f\x7f]')
 _MAX_CONFIG = 64 * 1024
 _MAX_COMMANDS = 1024 * 1024
+#: The most paths a probe's commands file may name as the queue's.
+_MAX_PROTECTED = 64
 _MAX_ARGUMENTS = 1024 * 1024
 #: Output copied from the service, in all; past it the rest is dropped.
 OUTPUT_CAP = 16 * 1024 * 1024
@@ -464,6 +466,9 @@ class Command:
     argv: tuple[str, ...]
     #: The working directory, relative to the attempt directory.
     cwd: str
+    #: The probe's only: the paths the queue says it protects, which the
+    #: configuration must cover (:func:`uncovered`).
+    protected: tuple[str, ...] = ()
 
 
 def parse_commands(data: bytes, command_id: str, kinds: dict[str, KindSpec]) -> Command:
@@ -481,10 +486,12 @@ def parse_commands(data: bytes, command_id: str, kinds: dict[str, KindSpec]) -> 
         table = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as error:
         raise GateRunError(f"the commands file is not JSON: {error}") from error
-    if not isinstance(table, dict) or set(table) != {"schema", "id", "kind", "tree", "slots",
-                                                     "cwd"}:
+    keys = {"schema", "id", "kind", "tree", "slots", "cwd"}
+    if isinstance(table, dict) and table.get("kind") == "probe":
+        keys.add("protected")
+    if not isinstance(table, dict) or set(table) != keys:
         raise GateRunError("the commands file must hold exactly schema, id, kind, tree, slots "
-                           "and cwd")
+                           "and cwd, and the probe's also protected")
     if table["schema"] != COMMANDS_SCHEMA:
         raise GateRunError(f"the commands file's schema must be {COMMANDS_SCHEMA}")
     if table["id"] != command_id:
@@ -506,7 +513,27 @@ def parse_commands(data: bytes, command_id: str, kinds: dict[str, KindSpec]) -> 
     if not isinstance(cwd, str) or cwd.startswith("/") or _SPECIAL.search(cwd) \
             or ".." in cwd.split("/") or (cwd and os.path.normpath(cwd) != cwd):
         raise GateRunError("the command's cwd must be a plain relative path")
-    return Command(command_id, table["kind"], table["tree"], argv, cwd)
+    protected = table.get("protected", [])
+    if not isinstance(protected, list) or len(protected) > _MAX_PROTECTED or not all(
+            isinstance(path, str) and path.startswith("/") and os.path.normpath(path) == path
+            and not _SPECIAL.search(path) for path in protected):
+        raise GateRunError(f"the probe's protected paths must be at most {_MAX_PROTECTED} "
+                           "absolute, normalized paths with no special character")
+    return Command(command_id, table["kind"], table["tree"], argv, cwd, tuple(protected))
+
+
+def uncovered(protected: tuple[str, ...], config: Config) -> list[str]:
+    """The queue's protected paths the configuration does not cover. One is
+    covered when it is a closed path (:func:`protected_paths`) or below
+    one, compared by whole components, or it is the pinned git
+    configuration (:func:`unwritable_paths`). The queue knows its own paths
+    (home, store clone, instance file) and the runner does not, so a
+    configuration that leaves one out is found here, not trusted."""
+    closed = [Path(path) for path in protected_paths(config)]
+    exact = set(unwritable_paths(config))
+    return [path for path in protected
+            if path not in exact
+            and not any(Path(path) == root or root in Path(path).parents for root in closed)]
 
 
 # --- The host ---------------------------------------------------------------
@@ -1204,6 +1231,11 @@ def _execute(config: Config, command_id: str, tip: str, nonce: str, host: Host) 
                      parents=(*host.root_owners, queue_uid), modes=(0o600, 0o400),
                      limit=_MAX_COMMANDS),
         command_id, config.kinds)
+    if command.kind == "probe":
+        missing = uncovered(command.protected, config)
+        if missing:
+            raise GateRunError("the queue protects what this configuration neither hides nor "
+                               f"probes: {', '.join(missing)} (add each to inaccessible)")
     verdict_dir = config.exchange / "verdict"
     events_dir = config.exchange / "events"
     for directory in (verdict_dir, events_dir):

@@ -865,6 +865,9 @@ class Queue:
         # The access probe through the root runner (switch on); tests give
         # it. None: the real one, through sudo.
         self.gate_probe: Callable[[], tuple[gatecall.Verdict, str]] | None = None
+        # The instance files the installed unit loads (switch on), as
+        # systemd reports them; the probe names them among the protected.
+        self.instance_files: list[Path] = []
         # The canary through the root runner (switch on), likewise.
         self.gate_canary: Callable[[], tuple[gatecall.Verdict, str]] | None = None
         # The installed program: the checkout this package runs from.
@@ -1635,6 +1638,7 @@ class Queue:
             # start loads.
             for instance in instance_files:
                 _trusted_unit_text(instance, owners)
+        self.instance_files = instance_files
         installed = _run_flags(commands[-1] if commands else "", self.PINNED_FLAGS)
         if installed is None:
             raise ConfigError(f"the installed unit {unit} (with its drop-ins) does not run "
@@ -1877,6 +1881,24 @@ class Queue:
         return gatecall.Caller(self.config.gate_runner, self.config.state_dir,
                                self.config.gate_exchange)
 
+    def gate_protected(self) -> list[str]:
+        """The paths the queue protects from the gate user, as the queue
+        alone knows them: its home (from its account, never ``$HOME``,
+        which the environment sets), state directory, store clone, the
+        instance files its unit loads, its pinned git configuration and its
+        signing key. The probe hands them to the runner, which refuses
+        unless its configuration covers each, so an operator's list that
+        leaves one out refuses the start."""
+        import pwd
+
+        paths = [pwd.getpwuid(os.getuid()).pw_dir, str(self.config.state_dir),
+                 str(self.config.store), *(str(path) for path in self.instance_files)]
+        if self.config.pinned_git_config is not None:
+            paths.append(str(self.config.pinned_git_config))
+        if self.signer is not None:
+            paths.append(str(self.signer.key))
+        return list(dict.fromkeys(os.path.normpath(path) for path in paths))
+
     def _probe_gate_access(self) -> None:
         """With the switch on, ask the root runner for the access probe
         before anything else is trusted to it: as the gate user, it tries
@@ -1900,7 +1922,7 @@ class Queue:
         probe, canary = self.gate_probe, self.gate_canary
         if probe is None or canary is None:
             caller = self._gate_caller()
-            probe = probe or caller.probe
+            probe = probe or (lambda: caller.probe(self.gate_protected()))
             canary = canary or caller.canary
         try:
             verdict, said = probe()

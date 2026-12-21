@@ -173,9 +173,14 @@ let
     kind, tip, tree, cwd = sys.argv[1:5]
     caller = gatecall.Caller(Path("${launcherPath}"), Path("${stateDir}"), Path("${exchange}"),
                              timeout_seconds=120)
+    # What the queue names as its own, as run.py's gate_protected does.
+    protected = ["${queueHome}", "${stateDir}", "${recordStore}", "${instanceFile}",
+                 "${pinnedConfig}", "${signingKey}"]
     try:
         if kind == "probe":
-            verdict, said = caller.probe()
+            verdict, said = caller.probe(protected)
+        elif kind == "probe-uncovered":
+            verdict, said = caller.probe([*protected, "/var/lib/landing-queue-elsewhere"])
         elif kind == "canary":
             verdict, said = caller.canary()
         else:
@@ -467,6 +472,12 @@ pkgs.testers.runNixOSTest {
             outcome, out = call("probe")
             expect("the probe passes again once the pinned configuration is closed to writing",
                    outcome, "passed", out)
+        # A path the queue protects that the configuration neither hides nor
+        # probes: the runner refuses before any service, so no verdict.
+        outcome, out = call("probe-uncovered")
+        expect("the runner refuses a probe naming a path its configuration does not cover",
+               outcome, None, out)
+        expect("and the queue says it got no verdict", "NO-VERDICT" in out, True, out)
         # A protected path that is missing protects nothing.
         machine.succeed("mv ${signingKey} /root/signing.saved")
         outcome, out = call("probe")

@@ -138,6 +138,11 @@ class Fixture(unittest.TestCase):
         table = {"schema": gaterun.COMMANDS_SCHEMA, "id": command_id, "kind": kind,
                  "tree": TREE, "slots": slots, "cwd": "" if kind in ("prepare", "probe", "canary")
                  else "work"}
+        if kind == "probe":
+            # What a queue names: its home, state, store, instance file and
+            # pinned configuration, each hidden and probed by this config.
+            table["protected"] = [f"{self.root}/queue-home", f"{self.root}/queue-home/.config/gh",
+                                  f"{self.root}/state", f"{self.root}/etc/gitconfig"]
         table.update(changes)
         path = self.root / "state/commands" / f"{command_id}.json"
         path.write_text(json.dumps(table))
@@ -313,6 +318,20 @@ class CommandsTest(unittest.TestCase):
         pushed = self.parse(kind="pre-push", slots={"remote_name": "origin",
                                                     "remote_url": "https://h.invalid/o/r"})
         self.assertEqual(pushed.argv[2:], ("origin", "https://h.invalid/o/r"))
+
+    def test_the_probe_names_what_the_queue_protects_and_nothing_else_does(self) -> None:
+        listed = ["/var/lib/lq/queue-home", "/var/lib/lq/state", "/etc/lq/main.env"]
+        command = self.parse(kind="probe", slots={}, cwd="", protected=listed)
+        self.assertEqual(command.protected, tuple(listed))
+        self.assertEqual(self.parse().protected, ())
+        for changes in ({"protected": None}, {"protected": "/var/lib/lq"},
+                        {"protected": ["relative"]}, {"protected": ["/var/lib/lq/../etc"]},
+                        {"protected": ["/var/lib/lq/"]}, {"protected": ["/var/lib/\nlq"]},
+                        {"protected": [1]}, {"protected": ["/a"] * 65}):
+            with self.subTest(changes=changes), self.assertRaises(GateRunError):
+                self.parse(**{"kind": "probe", "slots": {}, "cwd": "", **changes})
+        with self.assertRaises(GateRunError):
+            self.parse(protected=listed)
 
     def test_anything_else_refuses(self) -> None:
         for changes in ({"schema": "other"}, {"id": "0" * 40 + "-" + "1" * 32},
@@ -739,6 +758,25 @@ class ExecuteTest(Fixture):
         with self.assertRaises(GateRunError):
             gaterun.execute(self.config, ID, self.host)
         fcntl.flock(fd, fcntl.LOCK_UN)
+        self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "passed")
+
+    def test_the_probe_refuses_what_the_queue_protects_and_the_configuration_does_not(self) -> None:
+        # The queue names its own paths; a configuration that neither hides
+        # and probes one (in inaccessible, or below an entry of it) nor
+        # names it as the pinned configuration refuses the probe, before
+        # any service, so the start refuses.
+        for path in (f"{self.root}/store", f"{self.root}/queue-home2", "/etc/lq/main.env",
+                     f"{self.root}/etc", f"{self.root}/etc/gitconfig.d"):
+            with self.subTest(path=path):
+                (self.root / "state/commands" / f"{ID}.json").unlink(missing_ok=True)
+                table = json.loads(self.commands(kind="probe").read_text())
+                self.commands(kind="probe", protected=[*table["protected"], path])
+                with self.assertRaises(GateRunError) as caught:
+                    gaterun.execute(self.config, ID, self.host)
+                self.assertIn(path, str(caught.exception))
+                self.assertEqual(self.ran, [])
+        (self.root / "state/commands" / f"{ID}.json").unlink()
+        self.commands(kind="probe")
         self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "passed")
 
     def test_one_runner_at_a_time_per_gate_user(self) -> None:

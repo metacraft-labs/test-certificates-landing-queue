@@ -2162,17 +2162,34 @@ class SwitchOnRefusedTest(PinnedGitConfigStartTest):
                                            gate_exchange=exchange)
         seen = []
 
-        def probe(caller):
-            seen.append(caller)
+        def probe(caller, protected):
+            seen.append((caller, protected))
             return probe_verdict("failed"), ""
 
+        instance = Path("/etc/landing-queue/main.env")
+
+        def flag_drift(self):
+            self.instance_files = [instance]
+
         with mock.patch.object(gatecall.Caller, "probe", probe), \
-                mock.patch.object(Queue, "_check_flag_drift", lambda self: None):
+                mock.patch.object(Queue, "_check_flag_drift", flag_drift):
             with self.assertRaises(ConfigError) as caught:
                 queue.start()
         self.assertTrue(seen, str(caught.exception))
-        self.assertEqual((seen[0].launcher, seen[0].state_dir, seen[0].exchange),
+        caller, protected = seen[0]
+        self.assertEqual((caller.launcher, caller.state_dir, caller.exchange),
                          (launcher, queue.config.state_dir, exchange))
+        # The queue names what it protects, from its own configuration and
+        # account, for the runner to check its configuration covers: its
+        # home (from the account, never $HOME), state, store clone,
+        # instance file, pinned configuration and signing key.
+        import pwd
+        home = pwd.getpwuid(os.getuid()).pw_dir
+        self.assertEqual(protected, [
+            home, str(queue.config.state_dir), str(queue.config.store), str(instance),
+            str(queue.config.pinned_git_config), str(queue.signer.key)])
+        with mock.patch.dict(os.environ, {"HOME": "/elsewhere"}):
+            self.assertEqual(queue.gate_protected()[0], home)
         commands = queue.config.state_dir / "commands"
         self.assertEqual(oct(commands.stat().st_mode & 0o777), "0o700")
 
@@ -2247,7 +2264,7 @@ class SwitchOnRefusedTest(PinnedGitConfigStartTest):
             return probe_verdict("failed", "canary"), ""
 
         with mock.patch.object(gatecall.Caller, "probe",
-                               lambda caller: (probe_verdict("passed"), "")), \
+                               lambda caller, protected: (probe_verdict("passed"), "")), \
                 mock.patch.object(gatecall.Caller, "canary", canary), \
                 mock.patch.object(Queue, "_check_flag_drift", lambda self: None):
             with self.assertRaises(ConfigError) as caught:

@@ -11,6 +11,7 @@ test; the VM test (tests/vm/) runs the real ones.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import tempfile
@@ -21,6 +22,7 @@ from landing_queue import gatecall, gaterun
 from landing_queue.gatecall import Caller, GateCallError
 
 TIP = "a" * 40
+PROTECTED = ["/var/lib/lq", "/var/lib/lq/state", "/etc/lq/main.env"]
 TREE = "b" * 40
 
 
@@ -68,22 +70,48 @@ class FilesTest(unittest.TestCase):
         self.assertEqual((command.kind, command.tree, command.cwd), ("check", TREE, "work"))
         self.assertEqual(command.argv[1:], ("--tip", TIP, "--tree", TREE))
 
+    def test_only_the_probe_s_commands_name_what_the_queue_protects(self) -> None:
+        kinds = {"check": gaterun._parse_kind(
+            "check", {"argv": ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-x/bin/step"],
+                      "network": []}),
+                 "probe": gaterun._parse_kind(
+            "probe", {"argv": ["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-p/bin/probe"],
+                      "network": []})}
+        command_id = gatecall.new_id(gatecall.NO_COMMIT)
+        path = gatecall.write_commands(self.state, command_id, "probe", gatecall.NO_COMMIT, {},
+                                       "", protected=PROTECTED)
+        self.assertEqual(json.loads(path.read_text())["protected"], PROTECTED)
+        command = gaterun.parse_commands(path.read_bytes(), command_id, kinds)
+        self.assertEqual(command.protected, tuple(PROTECTED))
+        command_id = gatecall.new_id(TIP)
+        path = gatecall.write_commands(self.state, command_id, "check", TREE, {}, "work")
+        self.assertNotIn("protected", json.loads(path.read_text()))
+        with self.assertRaises(GateCallError):
+            gatecall.write_commands(self.state, gatecall.new_id(TIP), "check", TREE, {}, "work",
+                                    protected=PROTECTED)
+        with self.assertRaises(GateCallError):
+            gatecall.write_commands(self.state, gatecall.new_id(TIP), "probe",
+                                    gatecall.NO_COMMIT, {}, "")
+
     def test_the_commands_file_is_created_exclusively(self) -> None:
         command_id = gatecall.new_id(TIP)
-        gatecall.write_commands(self.state, command_id, "probe", gatecall.NO_COMMIT, {}, "")
+        gatecall.write_commands(self.state, command_id, "probe", gatecall.NO_COMMIT, {}, "",
+                                protected=PROTECTED)
         with self.assertRaises(GateCallError):
-            gatecall.write_commands(self.state, command_id, "probe", gatecall.NO_COMMIT, {}, "")
+            gatecall.write_commands(self.state, command_id, "probe", gatecall.NO_COMMIT, {}, "",
+                                    protected=PROTECTED)
         planted = gatecall.new_id(TIP)
         (self.state / "commands" / f"{planted}.json").symlink_to(self.root / "elsewhere")
         with self.assertRaises(GateCallError):
-            gatecall.write_commands(self.state, planted, "probe", gatecall.NO_COMMIT, {}, "")
+            gatecall.write_commands(self.state, planted, "probe", gatecall.NO_COMMIT, {}, "",
+                                    protected=PROTECTED)
         self.assertFalse((self.root / "elsewhere").exists())
 
     def test_the_commands_directory_must_be_private(self) -> None:
         (self.state / "commands").chmod(0o750)
         with self.assertRaises(GateCallError):
             gatecall.write_commands(self.state, gatecall.new_id(TIP), "probe",
-                                    gatecall.NO_COMMIT, {}, "")
+                                    gatecall.NO_COMMIT, {}, "", protected=PROTECTED)
 
     def test_the_queue_reads_the_verdict_the_runner_writes(self) -> None:
         command_id = gatecall.new_id(TIP)
@@ -208,6 +236,7 @@ class CallerTest(FilesTest):
                 # The runner's own, as its configuration reader makes it.
                 "canary": gaterun.KindSpec(("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-c/bin/printf",
                                             "%s\\n", *gaterun.CANARY_WORDS), frozenset(), ())})
+            self.seen = command
             if write:
                 self.write_verdict(command_id, gaterun.verdict_line(
                     outcome, command.kind, status, *gaterun.parse_id(command_id)[:1],
@@ -219,7 +248,7 @@ class CallerTest(FilesTest):
 
     def test_the_probe_asks_for_exactly_run_and_an_id(self) -> None:
         run, calls = self.runner()
-        verdict, _ = self.caller().probe(run)
+        verdict, _ = self.caller().probe(PROTECTED, run)
         self.assertEqual(verdict.outcome, "passed")
         argv, kwargs = calls[0]
         self.assertTrue(argv[0].endswith("/sudo"))
@@ -227,6 +256,8 @@ class CallerTest(FilesTest):
         self.assertEqual(len(argv), 5)
         self.assertRegex(argv[4], r"^0{40}-[0-9a-f]{32}$")
         self.assertEqual(set(kwargs["env"]), {"PATH", "LC_ALL"})
+        # The queue names what it protects; the runner checks the list.
+        self.assertEqual(self.seen.protected, tuple(PROTECTED))
         # The commands file is gone once the verdict has been read.
         self.assertEqual(list((self.state / "commands").iterdir()), [])
 
@@ -240,14 +271,14 @@ class CallerTest(FilesTest):
 
     def test_the_decision_is_the_verdict_s_not_the_exit_status(self) -> None:
         run, _ = self.runner(outcome="failed", status=1, said=b"all closed; passed\n")
-        verdict, said = self.caller().probe(run)
+        verdict, said = self.caller().probe(PROTECTED, run)
         self.assertEqual(verdict.outcome, "failed")
         self.assertIn("passed", said)
 
     def test_no_verdict_is_an_error_whatever_the_runner_said(self) -> None:
         run, _ = self.runner(write=False)
         with self.assertRaises(GateCallError):
-            self.caller().probe(run)
+            self.caller().probe(PROTECTED, run)
         self.assertEqual(list((self.state / "commands").iterdir()), [])
 
 

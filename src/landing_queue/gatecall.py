@@ -82,13 +82,20 @@ def new_id(tip: str) -> str:
 
 
 def write_commands(state_dir: Path, command_id: str, kind: str, tree: str,
-                   slots: dict[str, str], cwd: str) -> Path:
+                   slots: dict[str, str], cwd: str,
+                   protected: "list[str] | None" = None) -> Path:
     """Write the commands file for ``command_id``, as the runner reads it.
+    The probe's, and only the probe's, names the paths the queue protects
+    (``protected``), which the runner checks its configuration covers.
 
     Raises:
         GateCallError: the commands directory is not the queue user's own,
-            or the file exists already.
+            the file exists already, or ``protected`` is given for another
+            kind than the probe, or not for the probe.
     """
+    if (kind == "probe") != (protected is not None):
+        raise GateCallError("the probe's commands, and only the probe's, name the paths the "
+                            "queue protects")
     directory = Path(state_dir) / "commands"
     try:
         dirfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -99,8 +106,11 @@ def write_commands(state_dir: Path, command_id: str, kind: str, tree: str,
         info = os.fstat(dirfd)
         if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
             raise GateCallError(f"{directory} must be this user's, mode 0700")
-        data = json.dumps({"schema": COMMANDS_SCHEMA, "id": command_id, "kind": kind,
-                           "tree": tree, "slots": slots, "cwd": cwd}).encode()
+        table = {"schema": COMMANDS_SCHEMA, "id": command_id, "kind": kind, "tree": tree,
+                 "slots": slots, "cwd": cwd}
+        if protected is not None:
+            table["protected"] = [str(path) for path in protected]
+        data = json.dumps(table).encode()
         name = f"{command_id}.json"
         try:
             fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
@@ -208,7 +218,8 @@ class Caller:
     group: int = 0
 
     def call(self, kind: str, tip: str, tree: str, slots: dict[str, str], cwd: str,
-             run: "subprocess.run | None" = None) -> tuple[Verdict, str]:
+             run: "subprocess.run | None" = None,
+             protected: "list[str] | None" = None) -> tuple[Verdict, str]:
         """Ask the runner to run one command; its verdict, and what the
         runner printed (for the log only: never for the decision).
 
@@ -216,7 +227,7 @@ class Caller:
             GateCallError: no trusted verdict for this call.
         """
         command_id = new_id(tip)
-        write_commands(self.state_dir, command_id, kind, tree, slots, cwd)
+        write_commands(self.state_dir, command_id, kind, tree, slots, cwd, protected)
         try:
             argv = [str(sudo_path()), "-n", str(self.launcher), "run", command_id]
             try:
@@ -233,14 +244,17 @@ class Caller:
             remove_commands(self.state_dir, command_id)
         return verdict, said
 
-    def probe(self, run: "subprocess.run | None" = None) -> tuple[Verdict, str]:
+    def probe(self, protected: "list[str]",
+              run: "subprocess.run | None" = None) -> tuple[Verdict, str]:
         """The access probe: whether the gate user can read, write or search
         any path the queue protects. Passes only when every one is closed.
+        ``protected`` names the queue's own paths; the runner refuses
+        unless its configuration covers each.
 
         Raises:
             GateCallError: no trusted verdict.
         """
-        return self.call("probe", NO_COMMIT, NO_COMMIT, {}, "", run)
+        return self.call("probe", NO_COMMIT, NO_COMMIT, {}, "", run, list(protected))
 
     def canary(self, run: "subprocess.run | None" = None) -> tuple[Verdict, str]:
         """The canary: a service that prints fixed words a command-line
