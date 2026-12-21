@@ -578,6 +578,9 @@ class Host:
     #: supplementary), from the system's databases.
     user_name: Callable[[int], str] = None  # type: ignore[assignment]
     group_members: Callable[[str], set] = None  # type: ignore[assignment]
+    #: The host's POSIX shared-memory folder, which the runner sweeps of
+    #: the gate user's entries before each command.
+    shm_dir: Path = Path("/dev/shm")
 
     def __post_init__(self) -> None:
         if self.kill is None:
@@ -632,6 +635,43 @@ def _group_members(group: str) -> set:
         return set()
     return set(entry.gr_mem) | {user.pw_name for user in pwd.getpwall()
                                 if user.pw_gid == entry.gr_gid}
+
+
+def sweep_shm(config: Config, host: Host) -> list[str]:
+    """Remove every entry of the gate user's in the host's ``/dev/shm``,
+    which the services do not see but the gate user may have written there
+    some other way (and which systemd's ``RemoveIPC=`` clears only when a
+    service of the user's stops): nothing of an earlier command's waits
+    there for the next. Entries are judged by ``lstat`` and removed without
+    following a link, folders through descriptors (``shutil.rmtree``'s
+    symlink-attack-safe walk); others' entries are kept. The names removed.
+
+    Raises:
+        GateRunError: the folder cannot be read, or an entry not removed.
+    """
+    import shutil
+
+    uid = host.on_disk(config.gate_uid)
+    removed = []
+    try:
+        entries = list(os.scandir(host.shm_dir))
+    except OSError as error:
+        raise GateRunError(f"cannot read {host.shm_dir}: {error}") from error
+    for entry in entries:
+        try:
+            info = entry.stat(follow_symlinks=False)
+            if info.st_uid != uid:
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                shutil.rmtree(entry.path)
+            else:
+                os.unlink(entry.path)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise GateRunError(f"cannot remove the gate user's {entry.path}: {error}") from error
+        removed.append(entry.name)
+    return removed
 
 
 def nix_trust_problems(config: Config, host: Host) -> list[str]:
@@ -1040,6 +1080,10 @@ def service_argv(config: Config, command_id: str, arguments: Path | None,
         # PrivateDevices='s), and the kernel's knobs stay out of reach.
         "PrivateIPC=yes",
         "RemoveIPC=yes",
+        # PrivateDevices= binds the host's /dev/shm into the private /dev,
+        # where any user can leave files and sockets: each service gets an
+        # empty one of its own instead.
+        "TemporaryFileSystem=/dev/shm",
         "ProtectKernelTunables=yes",
         "ProtectKernelModules=yes",
         "ProtectKernelLogs=yes",
@@ -1362,6 +1406,10 @@ def _execute(config: Config, command_id: str, tip: str, nonce: str, host: Host) 
                            "disable-linger it)")
     result = Outcome("refused", None)
     try:
+        swept = sweep_shm(config, host)
+        if swept:
+            print(f"gaterun: removed the gate user's {', '.join(sorted(swept))} from "
+                  f"{host.shm_dir}", file=sys.stderr)
         if gate_processes(host.proc, config.gate_uid):
             # A leftover of an earlier command: end it, and go on only if
             # none remains (_end refuses otherwise).

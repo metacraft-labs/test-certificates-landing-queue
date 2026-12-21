@@ -94,7 +94,7 @@ class Fixture(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.root, True)
         # Modes set explicitly: mkdir's are masked by the caller's umask.
         for name in ("gate", "exchange", "state", "state/commands", "install", "proc",
-                     "cgroup", "run"):
+                     "cgroup", "run", "shm"):
             (self.root / name).mkdir()
             (self.root / name).chmod(0o755)
         (self.root / "proc/sys/kernel/yama").mkdir(parents=True)
@@ -115,7 +115,8 @@ class Fixture(unittest.TestCase):
                          uid_map={GATE_UID: ME, QUEUE_UID: ME},
                          linger_dir=self.root / "linger", lock_dir=self.root / "run",
                          run_nix=self.run_nix, user_name=self.user_name,
-                         group_members=self.group_members)
+                         group_members=self.group_members, shm_dir=self.root / "shm")
+        self.shm_seen: list[list[str]] = []
         # The nix daemon's answers: as each uid, and the configuration.
         self.nix_trusted = {GATE_UID: b'{"trusted":false,"url":"daemon"}',
                             QUEUE_UID: b'{"trusted":false,"url":"daemon"}'}
@@ -142,6 +143,8 @@ class Fixture(unittest.TestCase):
 
     def run_service(self, argv: list[str], timeout: int) -> int:
         self.ran.append(argv)
+        # What the host's /dev/shm holds as each service starts.
+        self.shm_seen.append(sorted(os.listdir(self.root / "shm")))
         if "--" in argv and str(self.config.reset_program) not in argv:
             # What the exec program would read, while the service runs.
             self.arguments_seen = Path(argv[-2]).read_bytes()
@@ -184,7 +187,7 @@ class Fixture(unittest.TestCase):
 HARDENING = ("PrivateIPC=yes", "RemoveIPC=yes", "ProtectKernelTunables=yes",
              "ProtectKernelModules=yes", "ProtectKernelLogs=yes", "ProtectControlGroups=yes",
              "ProtectClock=yes", "ProtectHostname=yes", "RestrictRealtime=yes",
-             "SystemCallArchitectures=native")
+             "SystemCallArchitectures=native", "TemporaryFileSystem=/dev/shm")
 
 
 class IdTest(unittest.TestCase):
@@ -478,7 +481,7 @@ class ServiceArgvTest(Fixture):
     def test_every_service_is_hardened_alike(self) -> None:
         # The reset and every kind carry the IPC and kernel protections.
         for argv in (self.argv(arguments=None), self.argv(kind="pre-push"),
-                     self.argv(kind="prepare")):
+                     self.argv(kind="prepare"), self.argv(kind="probe")):
             properties = self.properties(argv)
             for wanted in HARDENING:
                 self.assertIn(wanted, properties)
@@ -862,6 +865,51 @@ class ExecuteTest(Fixture):
                 self.assertIn(said, stderr.getvalue())
                 self.assertEqual(self.ran, [])
                 self.nix_trusted, self.nix_config, self.nix_status, self.groups = saved
+
+    def plant_shm(self) -> Path:
+        """Gate-owned entries in the host's /dev/shm, as an earlier command
+        could leave them: a file, a nested folder, a socket, and a link to
+        a file outside, which must survive the sweep."""
+        import socket
+
+        shm = self.root / "shm"
+        outside = self.root / "outside"
+        outside.write_text("keep")
+        (shm / "segment").write_text("x")
+        (shm / "folder/nested").mkdir(parents=True)
+        (shm / "folder/nested/file").write_text("x")
+        (shm / "link").symlink_to(outside)
+        listener = socket.socket(socket.AF_UNIX)
+        self.addCleanup(listener.close)
+        listener.bind(str(shm / "sock"))
+        return outside
+
+    def test_the_gate_user_s_shm_is_swept_before_each_command(self) -> None:
+        # The services see a private /dev/shm; the host's must hold nothing
+        # of the gate user's when any command starts, the reset included.
+        outside = self.plant_shm()
+        self.commands(kind="prepare")
+        self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "passed")
+        self.assertGreaterEqual(len(self.shm_seen), 2)
+        self.assertEqual(self.shm_seen, [[]] * len(self.shm_seen))
+        self.assertEqual(outside.read_text(), "keep")
+        # Again before the next command.
+        self.plant_shm()
+        self.shm_seen.clear()
+        self.commands(command_id=ID2)
+        gaterun.execute(self.config, ID2, self.host)
+        self.assertEqual(self.shm_seen, [[]])
+
+    def test_the_shm_sweep_keeps_what_is_not_the_gate_user_s(self) -> None:
+        self.plant_shm()
+        host = dataclasses.replace(self.host, uid_map={GATE_UID: ME + 1, QUEUE_UID: ME})
+        self.assertEqual(gaterun.sweep_shm(self.config, host), [])
+        self.assertEqual(sorted(os.listdir(self.root / "shm")),
+                         ["folder", "link", "segment", "sock"])
+        # Control: as the gate user's, all four go.
+        self.assertEqual(sorted(gaterun.sweep_shm(self.config, self.host)),
+                         ["folder", "link", "segment", "sock"])
+        self.assertEqual(os.listdir(self.root / "shm"), [])
 
     def test_one_runner_at_a_time_per_gate_user(self) -> None:
         # Another instance (its own exchange and gate root) with the same

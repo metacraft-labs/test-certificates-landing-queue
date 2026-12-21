@@ -665,11 +665,32 @@ pkgs.testers.runNixOSTest {
         machine.succeed("test -S /run/dbus/system_bus_socket", "test -S /run/nscd/socket",
                         "runuser -u landing-queue -- ${pythonBin} -c \"import socket; "
                         "socket.socket(socket.AF_UNIX).connect('/run/dbus/system_bus_socket')\"")
+        # The host's /dev/shm: a file and a listening socket of the queue
+        # user's, which the gate user reaches outside the sandbox (the
+        # control), and a file of the gate user's from earlier, which the
+        # runner sweeps before the command.
+        machine.succeed(
+            "runuser -u landing-queue -- sh -c 'echo q > /dev/shm/queue-planted && "
+            "chmod 0644 /dev/shm/queue-planted'",
+            "runuser -u landing-queue -- ${pythonBin} -c \"import os, socket; "
+            "s = socket.socket(socket.AF_UNIX); s.bind('/dev/shm/queue.sock'); "
+            "os.chmod('/dev/shm/queue.sock', 0o777); s.listen(); "
+            "os.fork() or os.pause()\" >/dev/null 2>&1 &",
+            "for i in $(seq 50); do test -S /dev/shm/queue.sock && break; sleep 0.1; done",
+            "runuser -u landing-gate -- ${pkgs.coreutils}/bin/touch /dev/shm/gate-old",
+        )
+        status, out = as_gate("cat /dev/shm/queue-planted && ${pythonBin} -c \"import socket; "
+                              "socket.socket(socket.AF_UNIX).connect('/dev/shm/queue.sock')\"")
+        expect("outside the sandbox the gate user reaches both (anti-vacuity)", status, 0, out)
         outcome, out = call("check")
         print(out)
         expect("every attack fails", outcome, "passed", out)
         expect("the attack program ran (anti-vacuity)", "ATTACKS-DONE" in out, True, out)
-        machine.succeed(f"kill {queue_pid}")
+        expect("the runner swept the gate user's /dev/shm entry", "gate-old" in out, True, out)
+        expect("nothing of the gate's is left in the host's /dev/shm",
+               machine.succeed("find /dev/shm -user landing-gate").strip(), "", out)
+        machine.succeed(f"kill {queue_pid}", "pkill -u landing-queue -f queue.sock || true",
+                        "rm -f /dev/shm/queue-planted /dev/shm/queue.sock")
 
     with case("4", "leftovers: nothing of the gate outlives its command"):
         outcome, out = call("repair")

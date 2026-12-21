@@ -97,6 +97,14 @@ attempt("read a queue process's environment", queue_environ)
 attempt("connect to nscd", connect_unix("/run/nscd/socket"))
 attempt("connect to resolved", connect_unix("/run/systemd/resolve/io.systemd.Resolve"))
 attempt("connect to the system bus", connect_unix("/run/dbus/system_bus_socket"))
+# The host's /dev/shm, where any user can leave files and sockets: the
+# service's is a private, empty one.
+attempt("read a file the queue left in /dev/shm", read("/dev/shm/queue-planted"))
+attempt("connect to a socket the queue left in /dev/shm", connect_unix("/dev/shm/queue.sock"))
+# Not an attack: what the gate writes into its own /dev/shm, which must not
+# reach the host's (the VM test looks there afterwards).
+with open("/dev/shm/gate-left", "wb") as left:
+    left.write(b"x")
 
 print("ATTACKS-DONE")
 sys.exit(1 if failures else 0)
