@@ -222,6 +222,36 @@ class ProbeTest(Scratch):
     def test_a_bad_path_is_a_usage_error(self) -> None:
         self.assertEqual(gateprobe.main(["relative"]), 2)
         self.assertEqual(gateprobe.main([]), 2)
+        closed = str(self.root / "closed")
+        for argv in ([closed, "--not-writable"], ["--not-writable", closed, "--not-writable", closed],
+                     [closed, "--not-writable", "relative"]):
+            with self.subTest(argv=argv):
+                self.assertEqual(gateprobe.main(argv), 2)
+
+    def test_a_path_that_must_not_be_writable_may_be_read(self) -> None:
+        # The pinned git configuration is readable by every user and holds
+        # no secret; what the gate user must not do is change it.
+        if ME == 0:
+            self.skipTest("root writes everything")
+        closed = self.root / "closed"
+        closed.write_text("x")
+        closed.chmod(0)
+        pinned = self.root / "pinned"
+        pinned.write_text("x")
+        pinned.chmod(0o444)
+        self.addCleanup(pinned.chmod, 0o600)
+        self.assertEqual(gateprobe.main([str(closed), "--not-writable", str(pinned)]), 0)
+        line, ok = gateprobe.probe(str(pinned), closed=False)
+        self.assertEqual((line, ok), (f"{pinned} r=1 w=0 x=0", True))
+        # Still a closed path: read access to it fails.
+        self.assertEqual(gateprobe.main([str(pinned)]), 1)
+        # Writable, or missing, fails.
+        pinned.chmod(0o644)
+        self.assertEqual(gateprobe.main([str(closed), "--not-writable", str(pinned)]), 1)
+        self.assertEqual(
+            gateprobe.main([str(closed), "--not-writable", str(self.root / "missing")]), 1)
+        # A writable folder it is in is not this check's: the queue's own
+        # trusted read refuses that, from the queue's side.
 
 
 class StandaloneTest(unittest.TestCase):

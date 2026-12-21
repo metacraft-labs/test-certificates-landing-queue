@@ -15,6 +15,7 @@ gate-user VM test.
 from __future__ import annotations
 
 import ast
+import dataclasses
 import hashlib
 import json
 import os
@@ -60,8 +61,9 @@ def config_text(root: Path, **changes) -> str:
         "systemd_run": f"{STORE}-systemd-257.10/bin/systemd-run",
         "ssl_cert_file": "/etc/ssl/certs/ca-certificates.crt",
         "signing_key": f"{root}/state/keys/signing",
+        "pinned_git_config": f"{root}/etc/gitconfig",
         "path": ["/run/current-system/sw/bin"],
-        "inaccessible": [f"{root}/queue-home", "/run/user/61001"],
+        "inaccessible": [f"{root}/queue-home"],
         "read_only": [f"{root}/checkout"],
         "kinds": KINDS,
     }
@@ -174,7 +176,7 @@ class ConfigFormatTest(unittest.TestCase):
         "gate_memory_max": str, "nix_daemon": bool, "gate_root": str, "exchange": str,
         "state_dir": str, "python": str, "exec_program": str, "reset_program": str,
         "env_program": str, "systemd_run": str, "ssl_cert_file": str, "signing_key": str,
-        "path": list, "inaccessible": list, "read_only": list, "kinds": dict,
+        "pinned_git_config": str, "path": list, "inaccessible": list, "read_only": list, "kinds": dict,
     }
     #: A kind's own table.
     DOCUMENTED_KIND = {"argv", "network"}
@@ -515,11 +517,36 @@ class ExecuteTest(Fixture):
         words = self.arguments_seen.split(b"\0")
         self.assertEqual(words[:3], [ID.encode(), b"/", PROBE.encode()])
         self.assertEqual([w.decode() for w in words[3:-1]],
-                         gaterun.protected_paths(self.config))
+                         [*gaterun.protected_paths(self.config), "--not-writable",
+                          f"{self.root}/etc/gitconfig"])
         self.assertIn(f"{self.root}/state/keys/signing", gaterun.protected_paths(self.config))
         # The nix daemon's socket is world-reachable by design: only the
         # sandbox keeps the gate from it, so the probe never asks about it.
         self.assertNotIn(gaterun.NIX_DAEMON_SOCKET.encode(), words)
+
+    def test_what_the_runner_knows_is_protected_whatever_the_list_says(self) -> None:
+        # The signing key, the state directory and the queue's runtime
+        # directory are named by the configuration itself: the probe checks
+        # them closed, and the sandbox hides them, even when the list omits
+        # them; a path is never given twice. The pinned git configuration is
+        # readable by design (it holds no secret): the probe checks it is
+        # not writable, and the sandbox hides it too.
+        pinned = f"{self.root}/etc/gitconfig"
+        forced = [f"{self.root}/state/keys/signing", f"{self.root}/state",
+                  f"/run/user/{QUEUE_UID}"]
+        for listed in ([], [f"{self.root}/queue-home"], [f"{self.root}/state"], forced):
+            with self.subTest(listed=listed):
+                config = dataclasses.replace(self.config, inaccessible=tuple(listed))
+                protected = gaterun.protected_paths(config)
+                self.assertEqual(protected[:len(listed)], listed)
+                for path in forced:
+                    self.assertIn(path, protected)
+                    self.assertIn(path, gaterun.inaccessible_paths(config))
+                self.assertEqual(len(protected), len(set(protected)), protected)
+                self.assertEqual(gaterun.unwritable_paths(config), [pinned])
+                self.assertIn(pinned, gaterun.inaccessible_paths(config))
+                hidden = gaterun.inaccessible_paths(config)
+                self.assertEqual(len(hidden), len(set(hidden)), hidden)
 
     def canary(self, output: bytes, status: int = 0):
         seen = {}
@@ -1066,6 +1093,12 @@ class ExampleTest(unittest.TestCase):
         self.assertEqual({kind: spec.network for kind, spec in config.kinds.items()},
                          {kind: () for kind in config.kinds})
         self.assertIn(str(config.signing_key), gaterun.protected_paths(config))
+        # The queue's runtime directory comes from queue_uid: a uid written
+        # into the list goes stale on any host where it differs, and the
+        # probe then refuses every start on a missing path.
+        self.assertFalse([path for path in config.inaccessible if path.startswith("/run/user")],
+                         config.inaccessible)
+        self.assertIn(f"/run/user/{config.queue_uid}", gaterun.protected_paths(config))
 
     def test_the_sudo_rule_allows_exactly_run_and_an_id(self) -> None:
         import re

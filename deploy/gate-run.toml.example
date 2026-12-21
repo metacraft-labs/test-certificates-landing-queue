@@ -26,13 +26,16 @@ reset_program = "/nix/store/<hash>-landing-queue-root/lib/gatereset.py"
 env_program = "/nix/store/<hash>-coreutils-<version>/bin/env"
 systemd_run = "/nix/store/<hash>-systemd-<version>/bin/systemd-run"
 ssl_cert_file = "/etc/ssl/certs/ca-certificates.crt"
-# Always inaccessible to the gate, and always probed.
+# Always inaccessible to the gate, and always probed, as are state_dir and
+# the queue's runtime directory (/run/user/<queue_uid>, from queue_uid).
 signing_key = "/var/lib/landing-queue/main/keys/signing"
+# The queue's pinned global git configuration (its --pinned-git-config).
+pinned_git_config = "/etc/landing-queue/gitconfig"
 path = ["/run/current-system/sw/bin"]
-# What the gate may neither read nor write: the queue's home, state, hold
-# repository, record store, instance file and pinned configuration, its
-# runtime directory, and every local daemon socket the gate does not need.
-inaccessible = ["/var/lib/landing-queue/main", "/etc/landing-queue", "/run/user/991"]
+# What else the gate may neither read nor write: the queue's home, hold
+# repository, record store and instance file, and every local daemon
+# socket the gate does not need.
+inaccessible = ["/var/lib/landing-queue/main", "/etc/landing-queue"]
 # The queue's checkouts, which the attempt clones from.
 read_only = ["/var/lib/landing-queue/checkouts/main"]
 

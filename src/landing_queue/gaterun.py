@@ -127,7 +127,7 @@ HOST_SOCKETS = ("/run/nscd", "/run/systemd/resolve", "/run/dbus")
 #: The programs root runs or hands the gate: each a /nix/store path.
 _STORE_KEYS = ("python", "exec_program", "reset_program", "env_program", "systemd_run")
 _PATH_KEYS = ("gate_root", "exchange", "state_dir", "python", "exec_program", "reset_program",
-              "env_program", "systemd_run", "ssl_cert_file", "signing_key")
+              "env_program", "systemd_run", "ssl_cert_file", "signing_key", "pinned_git_config")
 _LIST_KEYS = ("path", "inaccessible", "read_only")
 #: A kind's own table: its keys, exactly.
 _KIND_KEYS = ("argv", "network")
@@ -360,6 +360,7 @@ class Config:
     systemd_run: Path
     ssl_cert_file: Path
     signing_key: Path
+    pinned_git_config: Path
     path: tuple[str, ...]
     inaccessible: tuple[str, ...]
     read_only: tuple[str, ...]
@@ -797,14 +798,15 @@ def arguments_file(command: Command, config: Config) -> bytes:
     another), the working directory, then the program and its arguments,
     each ended by NUL. The probe's arguments end with every protected path
     (:func:`protected_paths`), which it must find closed to the gate
-    user."""
+    user, then ``--not-writable`` and the paths it must find closed to the
+    gate user's writing (:func:`unwritable_paths`)."""
     attempt_dir = config.attempt_dir
     cwd = str(attempt_dir / command.cwd) if command.cwd else str(attempt_dir)
     argv = list(command.argv)
     if command.kind in ("probe", "canary"):
         cwd = "/"
     if command.kind == "probe":
-        argv += protected_paths(config)
+        argv += [*protected_paths(config), "--not-writable", *unwritable_paths(config)]
     data = "".join(word + "\0" for word in (command.id, cwd, *argv)).encode("utf-8")
     if len(data) > _MAX_ARGUMENTS:
         raise GateRunError("the command is larger than the arguments file allows")
@@ -817,16 +819,31 @@ def unit_name(command_id: str, reset: bool = False) -> str:
 
 def protected_paths(config: Config) -> list[str]:
     """What the queue protects from the gate user by plain permissions as
-    well as by the sandbox: the configured list and the signing key always.
-    The probe checks these."""
+    well as by the sandbox: the configured list, then what the
+    configuration names itself, always: the signing key, the state
+    directory, and the queue's runtime
+    directory (``/run/user/<queue_uid>``: from the uid, so a list never
+    carries a uid that goes stale on another host). The probe checks these,
+    so each must exist."""
     paths = list(config.inaccessible)
-    if str(config.signing_key) not in paths:
-        paths.append(str(config.signing_key))
+    for path in (config.signing_key, config.state_dir,
+                 Path("/run/user") / str(config.queue_uid)):
+        if str(path) not in paths:
+            paths.append(str(path))
     return paths
 
 
+def unwritable_paths(config: Config) -> list[str]:
+    """What the queue keeps the gate user from writing, but not from
+    reading: the pinned git configuration, which is root's, mode 0644, and
+    holds no secret. The probe checks the gate user cannot write it; the
+    sandbox hides it as well, since no gate process needs it."""
+    return [str(config.pinned_git_config)]
+
+
 def inaccessible_paths(config: Config) -> list[str]:
-    """What the sandbox hides from the gate: the protected paths, the nix
+    """What the sandbox hides from the gate: the protected paths, the ones
+    it must not write (:func:`unwritable_paths`), the nix
     daemon's socket unless the gate builds through it, and the host's
     sockets (:data:`HOST_SOCKETS`, each optional). Those sockets are open
     to every user by design, so only the sandbox keeps the gate from them,
@@ -834,6 +851,7 @@ def inaccessible_paths(config: Config) -> list[str]:
     nix daemon can reach the network through fixed-output builds: turning
     ``nix_daemon`` on grants that."""
     paths = protected_paths(config)
+    paths += [path for path in unwritable_paths(config) if path not in paths]
     if not config.nix_daemon and NIX_DAEMON_SOCKET not in paths:
         paths.append(NIX_DAEMON_SOCKET)
     return paths + [f"-{path}" for path in HOST_SOCKETS if path not in paths]

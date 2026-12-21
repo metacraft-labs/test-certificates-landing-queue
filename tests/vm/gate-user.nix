@@ -61,6 +61,8 @@ let
   recordStore = "/var/lib/landing-queue-store";
   instanceFile = "/etc/landing-queue/main.env";
   signingKey = "/var/lib/landing-queue-keys/signing";
+  # Root's, 0644: every user may read it (it holds no secret), none write it.
+  pinnedConfig = "/etc/landing-queue/gitconfig";
   readOnlyCheckout = "/srv/landing-queue/checkout";
 
   configText = ''
@@ -83,6 +85,7 @@ let
     systemd_run = "${pkgs.systemd}/bin/systemd-run"
     ssl_cert_file = "/etc/ssl/certs/ca-certificates.crt"
     signing_key = "${signingKey}"
+    pinned_git_config = "${pinnedConfig}"
     path = ["${pkgs.coreutils}/bin"]
     inaccessible = ["${queueHome}", "${stateDir}", "${recordStore}", "${instanceFile}"]
     read_only = ["${readOnlyCheckout}"]
@@ -220,6 +223,9 @@ pkgs.testers.runNixOSTest {
       group = "landing-queue";
       home = queueHome;
       createHome = false;
+      # The queue is a lingering user unit: its runtime directory,
+      # /run/user/991, exists from boot, and the probe checks it closed.
+      linger = true;
     };
     users.users.landing-gate = {
       isSystemUser = true;
@@ -258,6 +264,8 @@ pkgs.testers.runNixOSTest {
       "d ${recordStore} 0700 landing-queue landing-queue -"
       "d /var/lib/landing-queue-keys 0755 root root -"
       "d /etc/landing-queue 0755 root root -"
+      # Case 2b writes the real content; the probe needs the file from case 2.
+      "f ${pinnedConfig} 0644 root root -"
       "d /var/lib/landing-queue-gate 0755 root root -"
       "d ${gateRoot} 0755 landing-gate landing-gate -"
       "d /srv/landing-queue 0755 root root -"
@@ -304,6 +312,8 @@ pkgs.testers.runNixOSTest {
     server.wait_for_unit("listener.service")
     machine.wait_for_unit("multi-user.target")
     machine.wait_for_unit("local-listener.service")
+    # The queue's lingering user manager, which makes /run/user/991.
+    machine.wait_for_unit("user@991.service")
 
     # Root's files, as a deployment installs them.
     machine.succeed(
@@ -420,6 +430,7 @@ pkgs.testers.runNixOSTest {
             ("the record store", "${recordStore}", True),
             ("the signing key", "${signingKey}", False),
             ("the instance file", "${instanceFile}", False),
+            ("the queue's runtime directory", "/run/user/991", True),
         )
         for name, path, is_dir in classes:
             read = "rx" if is_dir else "r"
@@ -438,6 +449,24 @@ pkgs.testers.runNixOSTest {
                                 f"chmod {saved[0]} {path}")
                 outcome, out = call("probe")
                 expect(f"the probe passes again once {name} is closed", outcome, "passed", out)
+        # The pinned git configuration may be read, never written.
+        saved = machine.succeed("stat -c '%a %U %G' ${pinnedConfig}").split()
+        expect("the pinned configuration is root's 0644 (the positive control's state)",
+               saved, ["644", "root", "root"], saved)
+        for way, opening in (
+            ("other", "chmod o+w ${pinnedConfig}"),
+            ("the gate's group", "chgrp landing-gate ${pinnedConfig} && chmod g+w ${pinnedConfig}"),
+            ("an ACL", "setfacl -m u:landing-gate:w ${pinnedConfig}"),
+        ):
+            machine.succeed(opening)
+            outcome, out = call("probe")
+            expect(f"the probe fails on the pinned configuration made writable by {way}",
+                   outcome, "failed", out)
+            machine.succeed("setfacl -b ${pinnedConfig}", "chown root:root ${pinnedConfig}",
+                            "chmod 0644 ${pinnedConfig}")
+            outcome, out = call("probe")
+            expect("the probe passes again once the pinned configuration is closed to writing",
+                   outcome, "passed", out)
         # A protected path that is missing protects nothing.
         machine.succeed("mv ${signingKey} /root/signing.saved")
         outcome, out = call("probe")
