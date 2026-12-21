@@ -1365,3 +1365,45 @@ class ExampleTest(unittest.TestCase):
         self.assertEqual(words[4:6], ["-I", "-S"])
         self.assertEqual(words[7:], ["--config", "/var/lib/landing-queue-root/main/gate-run.toml",
                                      "--config-sha256", "SHA", "$@"])
+
+
+class NixUserConfigTest(unittest.TestCase):
+    """The trust probe's nix reads no user configuration. Run as the queue
+    or gate user with HOME=/var/empty, which that user does not own, nix
+    falls back to the passwd home and would read its ~/.config/nix/nix.conf
+    (plugin-files included): a file the queue user could plant while the
+    switch was off. Real nix, where the host has it."""
+
+    PLANTED = "connect-timeout = 4242\n"
+
+    def test_the_environment_names_no_user_configuration(self) -> None:
+        env = gaterun._NIX_ENV
+        self.assertEqual(env["NIX_USER_CONF_FILES"], "")
+        for key in ("XDG_CONFIG_HOME", "XDG_CONFIG_DIRS", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+                    "XDG_STATE_HOME", "NIX_CONFIG_HOME", "NIX_CACHE_HOME", "NIX_DATA_HOME",
+                    "NIX_STATE_HOME"):
+            with self.subTest(key=key):
+                self.assertEqual(env[key], "/var/empty")
+
+    def planted_home(self) -> Path:
+        home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, home)
+        (home / ".config" / "nix").mkdir(parents=True)
+        (home / ".config" / "nix" / "nix.conf").write_text(self.PLANTED)
+        return home
+
+    def connect_timeout(self, env: dict[str, str]) -> str:
+        done = subprocess.run([str(gaterun.NIX), "config", "show", "connect-timeout"], env=env,
+                              capture_output=True, text=True, timeout=60, cwd="/")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout.strip()
+
+    @unittest.skipUnless(os.access(gaterun.NIX, os.X_OK), "no system nix here")
+    def test_a_planted_user_nix_conf_is_not_read(self) -> None:
+        # A home this user owns stands for the passwd home nix falls back to.
+        home = self.planted_home()
+        # Control: with only the variables nix needs, it reads the file.
+        bare = {"NIX_CONFIG": gaterun._NIX_ENV["NIX_CONFIG"], "HOME": str(home), "LC_ALL": "C"}
+        self.assertEqual(self.connect_timeout(bare), "4242")
+        self.assertNotEqual(self.connect_timeout({**gaterun._NIX_ENV, "HOME": str(home)}),
+                            "4242")

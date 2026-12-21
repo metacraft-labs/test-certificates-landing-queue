@@ -122,9 +122,19 @@ NIX_DAEMON_SOCKET = "/nix/var/nix/daemon-socket"
 #: The nix root asks whether the daemon trusts the gate or the queue user:
 #: the system's, as for the store-path check (a root-owned profile).
 NIX = Path("/run/current-system/sw/bin/nix")
-#: A nix command's whole environment, built from nothing.
+#: A nix command's whole environment, built from nothing, reading no user
+#: configuration. Run as a user that does not own HOME (/var/empty), nix
+#: falls back to the passwd home, and would read ~/.config/nix/nix.conf
+#: there, plugin-files included: a file the queue user could have planted
+#: while the switch was off. An empty NIX_USER_CONF_FILES names no file
+#: (nix reads it in place of the XDG search), and every directory nix
+#: derives from HOME is named as /var/empty, root's and empty.
 _NIX_ENV = {"NIX_CONFIG": "experimental-features = nix-command", "HOME": "/var/empty",
-            "LC_ALL": "C"}
+            "LC_ALL": "C", "NIX_USER_CONF_FILES": "",
+            **{key: "/var/empty" for key in (
+                "XDG_CONFIG_HOME", "XDG_CONFIG_DIRS", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+                "XDG_STATE_HOME", "NIX_CONFIG_HOME", "NIX_CACHE_HOME", "NIX_DATA_HOME",
+                "NIX_STATE_HOME")}}
 #: The host's world-connectable unix sockets that would carry the gate past
 #: its network sandbox or to a privileged service: nscd and resolved
 #: (name lookups, so DNS that leaves the host) and the system bus. Each is

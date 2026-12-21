@@ -483,6 +483,23 @@ pkgs.testers.runNixOSTest {
         outcome, out = call("probe")
         expect("the probe fails on a missing protected path", outcome, "failed", out)
         machine.succeed("mv /root/signing.saved ${signingKey}")
+        # The queue user plants a nix.conf in its own home while the switch is
+        # off. The trust probe runs nix as that user with HOME=/var/empty,
+        # which it does not own, so nix falls back to the passwd home; this
+        # plugin makes any nix that reads the file fail to start.
+        machine.succeed(
+            "runuser -u landing-queue -- mkdir -p ${queueHome}/.config/nix",
+            "runuser -u landing-queue -- sh -c "
+            "'echo plugin-files = /etc/hostname > ${queueHome}/.config/nix/nix.conf'")
+        status, plain = machine.execute(
+            "runuser -u landing-queue -- env -i HOME=/var/empty "
+            "NIX_CONFIG='experimental-features = nix-command' "
+            "/run/current-system/sw/bin/nix store info --store daemon --json 2>&1")
+        expect("control: nix as the queue user, given only HOME, reads the planted file",
+               status != 0 and "plugin" in plain, True, plain)
+        outcome, out = call("probe")
+        expect("the probe's nix reads no user configuration: it passes", outcome, "passed", out)
+        machine.succeed("rm -rf ${queueHome}/.config")
 
     with case("2b", "the queue's own start refuses on the probe, before the not-yet refusal"):
         # The real switch-on start: root's install check against an https
