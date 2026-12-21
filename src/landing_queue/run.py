@@ -163,10 +163,41 @@ _ARGV_ONLY = ("LANDING_MANAGED_HOOKS", "LANDING_PINNED_GIT_CONFIG",
               "LANDING_INSTALL_RECORD_SHA256")
 
 
+#: The most bytes of a unit file (or drop-in) the queue reads. A larger
+#: one refuses: read in part, it could hold settings the queue never sees.
+MAX_UNIT_BYTES = 256 * 1024
+#: A byte systemd or Python would split or end a line at, other than the
+#: newline: NUL (systemd's reader ends a line there), CR, and every other
+#: control character (Python's str.splitlines splits at several).
+_UNIT_CONTROL = re.compile(rb"[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def _unit_text(data: bytes, path: Path) -> str:
+    """A unit file's bytes as text both readers split alike, or refused:
+    UTF-8, no control character but tab and newline, within
+    :data:`MAX_UNIT_BYTES`.
+
+    Raises:
+        ConfigError: otherwise.
+    """
+    if len(data) > MAX_UNIT_BYTES:
+        raise ConfigError(f"the installed unit {path} is larger than {MAX_UNIT_BYTES} bytes")
+    found = _UNIT_CONTROL.search(data)
+    if found is not None:
+        raise ConfigError(f"the installed unit {path} holds a control character "
+                          f"(byte {found.group()[0]:#04x} at offset {found.start()}), which "
+                          "systemd and the queue would read differently")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ConfigError(f"the installed unit {path} is not UTF-8: {error}") from error
+
+
 def _trusted_unit_text(path: Path, owners: tuple[int, ...]) -> str:
     """A unit file's text, read only when ``owners`` alone could have
     written it: an owner among them, no group or other write, a clean
-    parent chain, no link.
+    parent chain, no link. It is read whole, and only as :func:`_unit_text`
+    allows.
 
     Raises:
         ConfigError: it cannot be read that way.
@@ -182,14 +213,22 @@ def _trusted_unit_text(path: Path, owners: tuple[int, ...]) -> str:
             problems.append(f"{path} is writable by its group or others")
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
         try:
-            text = os.read(fd, 256 * 1024).decode("utf-8", "replace")
+            # Until the end, or one byte past the limit: os.read may return
+            # less than asked before the end.
+            chunks, size = [], 0
+            while size <= MAX_UNIT_BYTES:
+                chunk = os.read(fd, MAX_UNIT_BYTES + 1 - size)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                size += len(chunk)
         finally:
             os.close(fd)
     except OSError as error:
         raise ConfigError(f"cannot read the installed unit {path}: {error}") from error
     if problems:
         raise ConfigError(f"the installed unit cannot be trusted: {'; '.join(problems)}")
-    return text
+    return _unit_text(b"".join(chunks), path)
 
 
 #: The interpreter root runs the install check with: pinned by its store path.
@@ -285,6 +324,12 @@ _CHECK_UNIT_KEYS = {"Unit": frozenset({"Description", "Documentation"}),
                                           "ExecStart"})}
 
 
+#: What systemd strips around a line and a key (its WHITESPACE, but CR and
+#: the newline, which a unit cannot hold here): never Python's wider set,
+#: which also strips U+0085, U+2028 and others systemd keeps.
+_UNIT_SPACE = " \t"
+
+
 def _unit_lines(text: str) -> list[str]:
     """A unit file's settings and section headers as systemd reads them
     (systemd.syntax(7)), each stripped, comments and blank lines dropped.
@@ -298,8 +343,10 @@ def _unit_lines(text: str) -> list[str]:
     which systemd still applies."""
     lines: list[str] = []
     pending: str | None = None
-    for raw in text.splitlines():
-        stripped = raw.strip()
+    # Newlines only: str.splitlines also splits at U+2028, U+0085 and
+    # others, which systemd never does.
+    for raw in text.split("\n"):
+        stripped = raw.strip(_UNIT_SPACE)
         if stripped.startswith(("#", ";")):
             continue
         if pending is None and not stripped:
@@ -308,12 +355,12 @@ def _unit_lines(text: str) -> list[str]:
         if trailing % 2 == 1:
             pending = (pending or "") + raw[:-1] + " "
             continue
-        whole = ((pending or "") + raw).strip()
+        whole = ((pending or "") + raw).strip(_UNIT_SPACE)
         pending = None
         if whole:
             lines.append(whole)
-    if pending is not None and pending.strip():
-        lines.append(pending.strip())
+    if pending is not None and pending.strip(_UNIT_SPACE):
+        lines.append(pending.strip(_UNIT_SPACE))
     return lines
 
 
@@ -330,7 +377,7 @@ def _check_unit_key_problem(text: str) -> str | None:
                 return f"has a [{section}] section"
             continue
         key, equals, _ = line.partition("=")
-        key = key.strip()
+        key = key.strip(_UNIT_SPACE)
         if not equals or not key:
             return f"has a line that is not a setting: {line[:60]!r}"
         if section is None:

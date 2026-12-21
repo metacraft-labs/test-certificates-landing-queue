@@ -2569,6 +2569,73 @@ class UserSiteTest(PinnedGitConfigStartTest):
 
 
 
+class UnitTextTest(unittest.TestCase):
+    """A unit file is read whole and as systemd splits it, or refused: the
+    queue must never see fewer settings than systemd applies."""
+
+    def setUp(self) -> None:
+        import tempfile
+
+        base = Path(os.environ.get("TMPDIR") or tempfile.gettempdir())
+        self.root = Path(tempfile.mkdtemp(prefix="unit-text-", dir=base))
+        self.root.chmod(0o755)
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.owners = (0, os.getuid())
+
+    def read(self, data: bytes) -> str:
+        path = self.root / "landing-queue@.service"
+        path.write_bytes(data)
+        path.chmod(0o644)
+        return run_module._trusted_unit_text(path, self.owners)
+
+    def test_a_plain_unit_reads_whole(self) -> None:
+        text = "[Service]\nExecStart=/a b\n\tEnvironment=X=1\n"
+        self.assertEqual(self.read(text.encode()), text)
+
+    def test_a_byte_that_ends_or_splits_a_line_otherwise_refuses(self) -> None:
+        # systemd ends a line at NUL and treats CR specially; Python's
+        # splitlines splits at form feeds and others systemd does not. Any
+        # of them would let the two read different settings.
+        for byte in (b"\0", b"\r", b"\x0b", b"\x0c", b"\x1c", b"\x1d", b"\x1e", b"\x7f",
+                     b"\x01", b"\x1b"):
+            with self.subTest(byte=byte):
+                with self.assertRaises(ConfigError) as caught:
+                    self.read(b"[Service]\nType=oneshot" + byte + b"ExecStartPre=/x\n")
+                self.assertIn("control character", str(caught.exception))
+
+    def test_text_that_is_not_utf8_refuses(self) -> None:
+        with self.assertRaises(ConfigError) as caught:
+            self.read(b"[Service]\nDescription=\xff\xfe\n")
+        self.assertIn("UTF-8", str(caught.exception))
+
+    def test_a_unit_over_the_limit_refuses_rather_than_being_read_in_part(self) -> None:
+        line = b"# " + b"x" * 1021 + b"\n"
+        whole = line * (run_module.MAX_UNIT_BYTES // len(line))
+        self.assertEqual(len(self.read(whole)), len(whole))
+        tail = b"\nExecStartPre=/hidden\n"
+        over = whole + b"x" * (run_module.MAX_UNIT_BYTES - len(whole)) + tail
+        with self.assertRaises(ConfigError) as caught:
+            self.read(over)
+        self.assertIn("larger than", str(caught.exception))
+
+    def test_lines_split_at_newlines_only(self) -> None:
+        # U+2028 and U+0085 end a line for Python's splitlines, never for
+        # systemd: the setting after one is part of the line before.
+        for separator in ("\u2028", "\x85"):
+            with self.subTest(separator=separator):
+                lines = run_module._unit_lines(f"[Service]\nType=oneshot{separator}"
+                                               "BindPaths=/x\n")
+                self.assertEqual(lines, ["[Service]", f"Type=oneshot{separator}BindPaths=/x"])
+        # Nor is one stripped as space: systemd keeps it in the key, which
+        # it then does not know, so the line sets nothing it would apply.
+        for separator in ("\u2028", "\x85", "\u00a0"):
+            with self.subTest(leading=separator):
+                self.assertEqual(run_module._unit_lines(f"[Service]\n{separator}ExecStart=\n"),
+                                 ["[Service]", f"{separator}ExecStart="])
+                self.assertIn("may not set", run_module._check_unit_key_problem(
+                    f"[Service]\n{separator}Type=oneshot\n") or "")
+
+
 class RootInstallUnitTest(PinnedGitConfigStartTest):
     """With the switch on, root checks the install in a unit of its own that
     no environment reaches, which the queue's unit requires; all of it read
