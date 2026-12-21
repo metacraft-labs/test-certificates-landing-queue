@@ -662,6 +662,8 @@ class Host:
     socket_tables: Callable[[], list[bytes]] = None  # type: ignore[assignment]
     #: What the sandbox hides from every service but the probe.
     hidden_roots: tuple[str, ...] = SANDBOX_HIDDEN
+    #: The kernel's Landlock ABI (:func:`kernel_landlock_abi`).
+    landlock_abi: Callable[[], int] = None  # type: ignore[assignment]
     #: Reads at most that many bytes of the runner's standard input (the
     #: pre-push hook's, through sudo).
     read_input: Callable[[int], bytes] = None  # type: ignore[assignment]
@@ -678,6 +680,8 @@ class Host:
             self.user_name = _user_name
         if self.group_members is None:
             self.group_members = _group_members
+        if self.landlock_abi is None:
+            self.landlock_abi = kernel_landlock_abi
         if self.socket_tables is None:
             proc = self.proc
             self.socket_tables = lambda: unix_socket_tables(proc)
@@ -724,6 +728,20 @@ def _group_members(group: str) -> set:
         return set()
     return set(entry.gr_mem) | {user.pw_name for user in pwd.getpwall()
                                 if user.pw_gid == entry.gr_gid}
+
+
+#: The Landlock ABI the exec program's scope needs (signals and abstract
+#: Unix sockets, Linux 6.12).
+LANDLOCK_SCOPE_ABI = 6
+
+
+def kernel_landlock_abi() -> int:
+    """The kernel's Landlock ABI version (landlock_create_ruleset with
+    LANDLOCK_CREATE_RULESET_VERSION; the same call number on every
+    architecture); negative when it has none."""
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    return libc.syscall(444, None, ctypes.c_size_t(0), ctypes.c_uint32(1))
 
 
 def unix_socket_tables(proc: Path) -> list[bytes]:
@@ -1686,6 +1704,13 @@ def _execute(config: Config, command_id: str, tip: str, nonce: str, host: Host) 
                            "disable-linger it)")
     result = Outcome("refused", None)
     try:
+        abi = host.landlock_abi()
+        if abi < LANDLOCK_SCOPE_ABI:
+            # The exec program would fail the command, which would read as
+            # a verdict on the tree: refuse before anything runs.
+            raise GateRunError(f"this kernel has no Landlock ABI {LANDLOCK_SCOPE_ABI} (it "
+                               f"reports {abi}): a command could not be kept from abstract "
+                               "sockets and signals outside it")
         if command.kind != "probe":
             # The probe runs without the file-system narrowing, on purpose.
             sweep_sockets(config, command.kind, host)

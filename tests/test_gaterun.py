@@ -118,7 +118,7 @@ class Fixture(unittest.TestCase):
                          run_nix=self.run_nix, user_name=self.user_name,
                          group_members=self.group_members, shm_dir=self.root / "shm",
                          # No socket bound anywhere (SocketSweepTest gives some).
-                         socket_tables=lambda: [unix_table()])
+                         socket_tables=lambda: [unix_table()], landlock_abi=lambda: 6)
         self.shm_seen: list[list[str]] = []
         # The nix daemon's answers: as each uid, and the configuration.
         self.nix_trusted = {GATE_UID: b'{"trusted":false,"url":"daemon"}',
@@ -1349,6 +1349,23 @@ class SocketSweepTest(Fixture):
         self.assertIn(gaterun.NIX_GC_SOCKET, hidden)
         self.assertIn(gaterun.NIX_DAEMON_SOCKET, hidden)
 
+    def test_a_kernel_without_landlock_abi_6_refuses_every_command(self) -> None:
+        # The exec program would fail the command, which reads as a verdict
+        # on the tree; the runner refuses before anything runs instead.
+        for abi in (-1, 0, 5):
+            for kind in ("check", "probe", "canary"):
+                with self.subTest(abi=abi, kind=kind):
+                    self.host.landlock_abi = lambda: abi
+                    self.ran.clear()
+                    stderr = io.StringIO()
+                    with contextlib.redirect_stderr(stderr):
+                        self.assertEqual(self.outcome(kind=kind), "refused")
+                    self.assertEqual(self.ran, [])
+                    self.assertIn("Landlock", stderr.getvalue())
+                    (self.root / "exchange/verdict" / ID).unlink()
+        self.host.landlock_abi = lambda: 6
+        self.assertEqual(self.outcome(), "passed")
+
     def test_no_table_read_refuses(self) -> None:
         # Nothing read is nothing checked: never a pass.
         self.tables = []
@@ -1377,6 +1394,12 @@ class SocketSweepTest(Fixture):
                          {"/run", "/tmp", "/var/tmp", "/dev", "/proc", "/sys", "/home",
                           "/root", "/nix/store"})
         self.assertEqual(Host().hidden_roots, gaterun.SANDBOX_HIDDEN)
+
+    def test_the_default_abi_is_the_kernel_s(self) -> None:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        self.assertEqual(Host().landlock_abi(),
+                         libc.syscall(444, None, ctypes.c_size_t(0), ctypes.c_uint32(1)))
 
 
 class SocketTablesTest(unittest.TestCase):
