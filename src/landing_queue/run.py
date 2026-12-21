@@ -1768,11 +1768,16 @@ class Queue:
             raise ConfigError(f"the gate-user switch is on, but {own_unit} does not run with "
                               "WorkingDirectory=/")
         started = _exec_entries(get(own_unit, SERVICE, "ExecStartEx"))
-        if len(started) != 1 or _PINNED_PYTHON.fullmatch(started[0][0]) is None \
+        # With no prefix: + would run it with full privileges, ! and !!
+        # without dropping them, - would ignore its failure and : its
+        # variables; the queue runs as its own user, plainly.
+        if len(started) != 1 or started[0][2] \
+                or _PINNED_PYTHON.fullmatch(started[0][0]) is None \
                 or started[0][1][:1] != [started[0][0]] \
                 or started[0][1][1:6] != ["-s", "-P", "-m", "landing_queue.cli", "run"]:
             raise ConfigError(f"the gate-user switch is on, but {own_unit} does not start the "
-                              "queue as '<python by store path> -s -P -m landing_queue.cli run'")
+                              "queue as '<python by store path> -s -P -m landing_queue.cli run' "
+                              "with no prefix")
         if not self.safe_path:
             raise ConfigError("the gate-user switch is on, but this queue runs without python "
                               "-P, so its working directory comes first on its import path")

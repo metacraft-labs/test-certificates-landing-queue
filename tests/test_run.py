@@ -2540,6 +2540,14 @@ class RootInstallUnitTest(PinnedGitConfigStartTest):
                                                       "landing_queue.cli", "run"], [])]),
             ("@ another program", [("/run/evil", RUN_ARGV, [])]),
             ("two commands", [(PINNED_PYTHON, RUN_ARGV, []), (PINNED_PYTHON, RUN_ARGV, [])]),
+            # A prefix changes how systemd runs it: + with full privileges,
+            # ! and !! without dropping them, - ignoring its failure, : with
+            # no variable expansion. The queue runs with none.
+            ("the + prefix", [(PINNED_PYTHON, RUN_ARGV, ["privileged"])]),
+            ("the ! prefix", [(PINNED_PYTHON, RUN_ARGV, ["no-setuid"])]),
+            ("the !! prefix", [(PINNED_PYTHON, RUN_ARGV, ["ambient"])]),
+            ("the - prefix", [(PINNED_PYTHON, RUN_ARGV, ["ignore-failure"])]),
+            ("the : prefix", [(PINNED_PYTHON, RUN_ARGV, ["no-env-expand"])]),
         ):
             with self.subTest(name=name):
                 self.refuses(lambda fake, queue, entries=entries: fake.set(
