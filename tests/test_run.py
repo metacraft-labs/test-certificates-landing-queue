@@ -1632,6 +1632,10 @@ class PinnedGitConfigStartTest(LoopFixture):
         # The access probe, through the root runner: every path closed.
         queue.gate_probe = lambda: (probe_verdict("passed"), "")
         queue.gate_canary = lambda: (probe_verdict("passed", "canary"), "")
+        # The queue push's hooks, real but for sudo (test_pushhooks).
+        from test_pushhooks import push_hooks_running
+
+        queue.push_hooks = push_hooks_running(self.root, "cat >/dev/null\nexit 0\n")
         # A clean install of the test's own, so the test never depends on
         # the modes of the checkout it runs from.
         install = self.root / "clean-install"
@@ -1685,6 +1689,102 @@ class PinnedGitConfigStartTest(LoopFixture):
             queue.round()
         self.assertTrue(seen)
         self.assertTrue(all(signer is queue.signer for signer in seen))
+
+    def built_push_hooks_queue(self, digest: str | None = "f" * 64) -> Queue:
+        """A switch-on queue that builds its push hooks from run's flags:
+        the runner's launcher and exchange, and --managed-hook-sha256. The
+        system's sh and env are the test host's."""
+        import dataclasses
+
+        queue = self.pinned_queue()
+        queue.push_hooks = None
+        exchange = self.root / "exchange"
+        for name, mode in (("chain", 0o750), ("queue-hooks", 0o700)):
+            (exchange / name).mkdir(parents=True, exist_ok=True)
+            (exchange / name).chmod(mode)
+        queue.config = dataclasses.replace(
+            queue.config, gate_runner=Path("/var/lib/landing-queue-root/bin/gaterun"),
+            gate_exchange=exchange, managed_hook_sha256=digest)
+        # The installed unit gives the same flags.
+        unit = queue.config.unit_file
+        flags = f" --gate-runner /var/lib/landing-queue-root/bin/gaterun --gate-exchange {exchange}"
+        if digest is not None:
+            flags += f" --managed-hook-sha256 {digest}"
+        unit.write_text(unit.read_text().rstrip("\n") + flags + "\n")
+        queue.system_sh = Path(shutil.which("sh"))
+        queue.system_env = Path(shutil.which("env"))
+        queue.sudo_path = lambda: Path("/run/wrappers/bin/sudo")
+        return queue
+
+    def test_the_switch_on_needs_the_chain_copy_s_pin(self) -> None:
+        for digest in (None, "F" * 64, "f" * 63, "not hex"):
+            with self.subTest(digest=digest):
+                queue = self.built_push_hooks_queue(digest)
+                with self.assertRaises(ConfigError) as caught:
+                    queue.start()
+                self.assertIn("--managed-hook-sha256", str(caught.exception))
+                self.assertIsNone(queue.push_hooks)
+
+    def test_the_push_hooks_are_built_from_run_s_flags(self) -> None:
+        queue = self.built_push_hooks_queue()
+        queue.start()
+        hooks = queue.push_hooks
+        exchange = self.root / "exchange"
+        self.assertEqual((hooks.chain, hooks.wrappers), (exchange / "chain",
+                                                         exchange / "queue-hooks"))
+        self.assertEqual(hooks.chain_sha256, "f" * 64)
+        self.assertEqual(hooks.caller.launcher, Path("/var/lib/landing-queue-root/bin/gaterun"))
+        self.assertEqual(hooks.caller.state_dir, queue.config.state_dir)
+        self.assertEqual(hooks.sudo, Path("/run/wrappers/bin/sudo"))
+
+    def test_push_hook_directories_not_as_the_operator_made_them_refuse_the_start(self) -> None:
+        for name, mode in (("chain", 0o770), ("queue-hooks", 0o750)):
+            with self.subTest(directory=name):
+                queue = self.built_push_hooks_queue()
+                (self.root / "exchange" / name).chmod(mode)
+                with self.assertRaises(ConfigError) as caught:
+                    queue.start()
+                self.assertIn(name, str(caught.exception))
+                (self.root / "exchange" / name).chmod(0o750 if name == "chain" else 0o700)
+
+    def test_a_wrapper_env_outside_the_store_refuses_the_start(self) -> None:
+        queue = self.built_push_hooks_queue()
+        queue.system_env = self.root / "env"
+        (self.root / "env").write_text("#!/bin/sh\n")
+        queue.require_store_env = True
+        with self.assertRaises(ConfigError) as caught:
+            queue.start()
+        self.assertIn("/nix/store", str(caught.exception))
+
+    def test_the_chain_copy_is_made_from_the_hold_repository_s_hooks(self) -> None:
+        from landing_queue import pushhooks
+        from landing_queue.plugin import load_plugin
+
+        hooks_dir = Path(git(self.gate, "rev-parse", "--git-path", "hooks"))
+        hooks_dir = hooks_dir if hooks_dir.is_absolute() else self.gate / hooks_dir
+        hooks_dir.mkdir(exist_ok=True)
+        (hooks_dir / "pre-push").write_text("#!/bin/sh\n# the checkout's pre-push\nexit 0\n")
+        (hooks_dir / "pre-push").chmod(0o755)
+        queue = self.pinned_queue()
+        queue.start()
+        chain = queue.push_hooks.chain
+        (chain / "pre-push.stale").write_text("#!/bin/sh\n")
+        git(self.gate, "fetch", "--quiet", "origin")
+        queue._runner(load_plugin(self.gate, git(self.gate, "rev-parse", "origin/main")))
+        self.assertEqual(os.listdir(chain), ["pre-push"])
+        self.assertIn("the checkout's pre-push", (chain / "pre-push").read_text())
+        # Its digest is what the operator pins; until it is, pushes refuse.
+        self.assertNotEqual(pushhooks.chain_digest(chain), queue.push_hooks.chain_sha256)
+        self.assertIs(queue.runner.push_hooks, queue.push_hooks)
+
+    def test_a_stopped_push_raises_an_alert(self) -> None:
+        queue = self.pinned_queue()
+        queue.start()
+        queue.round()
+        self.assertNotIn("push-hooks", queue.state.alerts)
+        queue.push_hooks.halt = "abc landed, but the runner did not judge its hook passed"
+        queue.round()
+        self.assertIn("push-hooks", queue.state.alerts)
 
     def test_the_pin_without_the_key_sha_refuses(self) -> None:
         import dataclasses
@@ -1881,6 +1981,10 @@ class ManagedHooksDriftTest(FlagDriftTest):
         # The access probe, through the root runner: every path closed.
         queue.gate_probe = lambda: (probe_verdict("passed"), "")
         queue.gate_canary = lambda: (probe_verdict("passed", "canary"), "")
+        # The queue push's hooks, real but for sudo (test_pushhooks).
+        from test_pushhooks import push_hooks_running
+
+        queue.push_hooks = push_hooks_running(self.root, "cat >/dev/null\nexit 0\n")
         # A clean install of the test's own, so the test never depends on
         # the modes of the checkout it runs from.
         install = self.root / "clean-install"

@@ -262,6 +262,11 @@ pkgs.testers.runNixOSTest {
       "d ${exchange}/verdict 0755 root root -"
       "d ${exchange}/events 0755 root root -"
       "d ${exchange}/args 0755 root root -"
+      # The pre-push hook's ref lines, root's; the queue push's chain copy
+      # (the gate group reads it) and its wrappers (the queue's alone).
+      "d ${exchange}/refs 0711 root root -"
+      "d ${exchange}/chain 0750 landing-queue landing-gate -"
+      "d ${exchange}/queue-hooks 0700 landing-queue landing-queue -"
       "d /var/lib/landing-queue-state 0755 root root -"
       "d ${stateDir} 0700 landing-queue landing-queue -"
       "d ${stateDir}/commands 0700 landing-queue landing-queue -"

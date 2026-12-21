@@ -144,6 +144,8 @@ from pathlib import Path
 
 import landing_queue
 from landing_queue import certificates, gitcmd, hookset, localconfig, processes
+from landing_queue.gatecall import GateCallError
+from landing_queue.pushhooks import PushHooks, PushHooksError
 from landing_queue.refguard import guard_ref_move
 from landing_queue.signing import Signer, SigningError
 from landing_queue.derived import DerivedSettings
@@ -1209,25 +1211,6 @@ def hooked_push(hooks: str | Path, *args: str) -> list[str]:
     return ["-c", f"core.hooksPath={hooks}", "push", *args]
 
 
-def hook_wrappers_problem(directory: Path | None) -> str | None:
-    """Why ``directory`` cannot be the queue push's hook wrappers, or
-    ``None``: it must be given, be a real directory (never a link) and hold
-    a real ``pre-push`` file. An empty or missing one would let the push
-    run with no hook at all."""
-    if directory is None:
-        return "no hook wrappers are given"
-    try:
-        info = os.lstat(directory)
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-            return f"the hook wrappers {directory} are not a real directory"
-        hook = os.lstat(directory / "pre-push")
-    except OSError as error:
-        return f"the hook wrappers {directory} cannot be read: {error}"
-    if not stat.S_ISREG(hook.st_mode):
-        return f"the hook wrappers {directory} hold no real pre-push file"
-    return None
-
-
 def _push_once(
     request: StepRequest,
     settings: GateSettings,
@@ -2130,9 +2113,10 @@ class GateRunner:
         self.allow_file_urls = allow_file_urls
         # The managed-hooks manifest the step checks hooks against; None: off.
         self.managed_hooks: Path | None = None
-        # The switch on: the queue's hook wrappers, the only
-        # hooks its own landing push runs; None: that push refuses.
-        self.push_hooks: Path | None = None
+        # The switch on: the queue's hook wrappers, written and checked
+        # for each push, the only hooks its own landing push runs; None:
+        # that push refuses.
+        self.push_hooks: PushHooks | None = None
         # The queue's record store, named to the landing push's hooks.
         self.store: Path | None = None
         # The queue's signer with the switch on; None: unsigned.
@@ -2618,23 +2602,38 @@ class GateRunner:
         if outcome.tree is not None and tree != outcome.tree:
             return _with(outcome, kind=QUEUE_ERROR, detail="step",
                          message=f"{tip[:12]}'s tree is not the tree the gate judged")
-        problem = hook_wrappers_problem(self.push_hooks)
-        if problem is not None:
+        if self.push_hooks is None:
             return _with(outcome, kind=QUEUE_ERROR, detail="push-hooks",
-                         message=f"{tip[:12]} cannot be pushed: {problem}; the landing push "
-                                 "runs its hooks through the queue's hook wrappers or not at all")
+                         message=f"{tip[:12]} cannot be pushed: no hook wrappers are given; the "
+                                 "landing push runs its hooks through the queue's hook "
+                                 "wrappers or not at all")
+        if self.push_hooks.halt is not None:
+            return _with(outcome, kind=QUEUE_ERROR, detail="push-hooks",
+                         message=f"{tip[:12]} cannot be pushed: the queue's pushes stopped "
+                                 f"({self.push_hooks.halt})")
+        try:
+            # Checked again here, just before the push: the chain copy
+            # against its pin, and the wrapper written for this push alone,
+            # byte for byte.
+            command_id = self.push_hooks.prepare(tip, tree, self.remote, url)
+        except PushHooksError as error:
+            return _with(outcome, kind=QUEUE_ERROR, detail="managed_hook_unverified",
+                         message=f"{tip[:12]} cannot be pushed: {error}")
         target = f"refs/heads/{self.branch}"
         try:
-            done = gitcmd.run(self.checkout, *hooked_push(
-                self.push_hooks, "--porcelain", f"--force-with-lease={target}:{base}",
-                "--end-of-options", url, f"{tip}:{target}"), timeout=REMOTE_TIMEOUT)
-        except gitcmd.GitError as error:
-            done = None
-            failure = str(error)
-        state = remote_state(self.checkout, url, self.branch, tip, base)
-        if state == "landed":
-            return _with(outcome, kind=LANDED, detail="", landed_tip=tip,
-                         message=f"landed {tip[:12]} (the queue's push)")
+            try:
+                done = gitcmd.run(self.checkout, *hooked_push(
+                    self.push_hooks.wrappers, "--porcelain",
+                    f"--force-with-lease={target}:{base}", "--end-of-options", url,
+                    f"{tip}:{target}"), timeout=REMOTE_TIMEOUT)
+            except gitcmd.GitError as error:
+                done = None
+                failure = str(error)
+            state = remote_state(self.checkout, url, self.branch, tip, base)
+            if state == "landed":
+                return self._landed_by_queue(outcome, tip, tree, command_id)
+        finally:
+            self.push_hooks.finish(command_id)
         if state == "moved":
             return _with(outcome, kind=LOST_RACE, detail="",
                          message=f"{self.branch} moved before the queue's push")
@@ -2642,6 +2641,27 @@ class GateRunner:
             failure = gitcmd.text(done.stderr)
         return _with(outcome, kind=NO_VERDICT, detail="push",
                      message=f"the queue's push of {tip[:12]} did not land: {failure}")
+
+    def _landed_by_queue(self, outcome: GateOutcome, tip: str, tree: str,
+                         command_id: str) -> GateOutcome:
+        """The queue's push of ``tip`` landed: what the runner said of its
+        hook. A landing whose hook the runner did not judge passed (no
+        verdict, or another outcome) stops the queue's pushes: it is still
+        reported as landed, as it did, but never as a normal landing."""
+        try:
+            verdict = self.push_hooks.verdict(command_id, tree)
+            said = verdict.outcome
+        except GateCallError as error:
+            said = f"no verdict: {error}"
+        if said == "passed":
+            return _with(outcome, kind=LANDED, detail="", landed_tip=tip,
+                         message=f"landed {tip[:12]} (the queue's push)")
+        self.push_hooks.halt = (f"{tip[:12]} landed, but the runner did not judge its "
+                                f"pre-push hook passed ({said})")
+        self._log(f"ALERT: {self.push_hooks.halt}; the queue's pushes are stopped")
+        return _with(outcome, kind=LANDED, detail="hook-unverified", landed_tip=tip,
+                     message=f"landed {tip[:12]} (the queue's push), but its hook was not "
+                             f"judged passed ({said}); the queue's pushes are stopped")
 
     def _planted(self) -> list[str]:
         """What candidate code may have planted in the gate checkout, read

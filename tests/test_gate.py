@@ -32,7 +32,7 @@ from unittest import mock
 
 from gitfixture import Scratch, git, pin_git_environment
 
-from landing_queue import gate, hookset, processes
+from landing_queue import gate, hookset, processes, pushhooks
 from landing_queue.gate import (
     LANDED, LOST_RACE, NO_VERDICT, QUEUE_ERROR, RED, TIMEOUT,
     GateRunner, StatusWriter, StepRequest, run_step,
@@ -1581,41 +1581,94 @@ class QueuePushTest(GateFixture):
         tip, base = self.signed_batch_tip(signer)
         return runner, tip, base
 
-    def wrappers(self, body: str) -> Path:
-        """A stand-in for the queue's hook wrappers: a directory
-        of the queue's own holding a pre-push hook. The real wrapper hands
-        the push to the root runner as the gate user; this one runs ``body``,
-        which is what the push must obey."""
-        directory = self.root / "hook-wrappers"
-        directory.mkdir()
-        (directory / "pre-push").write_text("#!/bin/sh\n" + body)
-        (directory / "pre-push").chmod(0o755)
-        return directory
+    def wrappers(self, body: str, verdict: str = "status"):
+        """The queue's hook wrappers, real but for sudo: the wrapper is
+        written and checked for each push, and a stand-in plays the root
+        runner, running the chain copy's pre-push (``body``), which is what
+        the push must obey (test_pushhooks.push_hooks_running)."""
+        from test_pushhooks import push_hooks_running
+
+        return push_hooks_running(self.root, body, verdict)
 
     def test_the_queue_push_refuses_without_its_hook_wrappers(self) -> None:
         # No hook at all is never the answer: the landing push runs its
         # pre-push through the wrappers, or it does not run.
         own_hook = self.root / "own-hook-ran"
         runner, tip, base = self.queue_ready(own_hook)
-        empty = self.root / "empty-wrappers"
-        empty.mkdir()
-        linked = self.root / "linked-wrappers"
-        linked.symlink_to(self.wrappers("exit 0\n"))
-        hook_link = self.root / "hook-link-wrappers"
-        hook_link.mkdir()
-        (hook_link / "pre-push").symlink_to(self.root / "hook-wrappers" / "pre-push")
-        for name, given in (("none", None), ("an empty directory", empty),
-                            ("a link to a directory", linked),
-                            ("a pre-push that is a link", hook_link),
-                            ("a missing directory", self.root / "nonexistent")):
-            with self.subTest(given=name):
-                runner.push_hooks = given
+        runner.push_hooks = None
+        outcome = runner.run(tip, base)
+        self.assertEqual((outcome.kind, outcome.detail),
+                         (gate.QUEUE_ERROR, "push-hooks"), outcome)
+        self.assertIn("hook wrappers", outcome.message)
+        self.assertEqual(self.origin_main(), base)
+        self.assertFalse(own_hook.exists(), "the checkout's own hook ran")
+
+    def test_hooks_not_as_the_queue_made_them_refuse_with_nothing_pushed(self) -> None:
+        own_hook = self.root / "own-hook-ran"
+        runner, tip, base = self.queue_ready(own_hook)
+        ran = self.root / "chain-ran"
+        hooks = self.wrappers(f"touch {ran}\nexit 0\n")
+        runner.push_hooks = hooks
+        chain_hook = hooks.chain / "pre-push"
+
+        def rewrite_chain() -> None:
+            chain_hook.chmod(0o640)
+            chain_hook.write_text(chain_hook.read_text() + "true\n")
+            chain_hook.chmod(0o440)
+
+        def plant_wrapper() -> None:
+            (hooks.wrappers / "post-merge").write_text("#!/bin/sh\n")
+
+        def widen_wrappers() -> None:
+            hooks.wrappers.chmod(0o755)
+
+        def other_pin() -> None:
+            hooks.chain_sha256 = "0" * 64
+
+        for name, change in (("a chain file rewritten", rewrite_chain),
+                             ("another file among the wrappers", plant_wrapper),
+                             ("the wrappers' directory widened", widen_wrappers),
+                             ("another pin", other_pin)):
+            with self.subTest(change=name):
+                change()
                 outcome = runner.run(tip, base)
                 self.assertEqual((outcome.kind, outcome.detail),
-                                 (gate.QUEUE_ERROR, "push-hooks"), outcome)
-                self.assertIn("hook wrappers", outcome.message)
+                                 (gate.QUEUE_ERROR, "managed_hook_unverified"), outcome)
                 self.assertEqual(self.origin_main(), base)
+                self.assertFalse(ran.exists())
+                self.assertEqual(os.listdir(hooks.caller.state_dir / "commands"), [])
+                # Back as the queue made them, for the next case.
+                hooks.wrappers.chmod(0o700)
+                for entry in os.listdir(hooks.wrappers):
+                    (hooks.wrappers / entry).unlink()
+                hooks.chain_sha256 = pushhooks.chain_digest(hooks.chain)
         self.assertFalse(own_hook.exists(), "the checkout's own hook ran")
+
+    def landed_unjudged(self, verdict: str) -> None:
+        runner, tip, base = self.queue_ready(self.root / "own-hook-ran")
+        runner.push_hooks = self.wrappers("cat >/dev/null\nexit 0\n", verdict)
+        outcome = runner.run(tip, base)
+        self.assertEqual((outcome.kind, outcome.detail), (LANDED, "hook-unverified"), outcome)
+        self.assertEqual(self.origin_main(), tip)
+        self.assertIsNotNone(runner.push_hooks.halt)
+        # The next push refuses, whatever its hook says.
+        again = runner._queue_push(gate.GateOutcome(gate.READY, "", "ready"),
+                                   str(self.origin), tip, base)
+        self.assertEqual((again.kind, again.detail), (gate.QUEUE_ERROR, "push-hooks"), again)
+        self.assertIn("stopped", again.message)
+
+    def test_a_landing_whose_hook_failed_stops_the_queue_s_pushes(self) -> None:
+        self.landed_unjudged("failed")
+
+    def test_a_landing_with_no_hook_verdict_stops_the_queue_s_pushes(self) -> None:
+        self.landed_unjudged("none")
+
+    def test_a_landing_judged_passed_does_not_stop_them(self) -> None:
+        runner, tip, base = self.queue_ready(self.root / "own-hook-ran")
+        runner.push_hooks = self.wrappers("cat >/dev/null\nexit 0\n")
+        outcome = runner.run(tip, base)
+        self.assertEqual((outcome.kind, outcome.detail), (LANDED, ""), outcome)
+        self.assertIsNone(runner.push_hooks.halt)
 
     def test_the_queue_pushes_the_gated_tip_through_its_hook_wrappers(self) -> None:
         own_hook = self.root / "own-hook-ran"
@@ -1635,8 +1688,6 @@ class QueuePushTest(GateFixture):
         # credential helper's configuration, any token or askpass. What the
         # wrapper hands on (to sudo, then the runner) must carry none of it.
         # A recording program stands in for sudo, which tests cannot run.
-        from landing_queue import gatecall
-
         runner, tip, base = self.queue_ready(self.root / "own-hook-ran")
         record = self.root / "handed-on.json"
         recorder = self.root / "sudo-stand-in"
@@ -1645,15 +1696,10 @@ class QueuePushTest(GateFixture):
             f"json.dump({{'env': dict(os.environ), 'argv': sys.argv[1:],\n"
             f"           'stdin': sys.stdin.read()}}, open({str(record)!r}, 'w'))\n")
         recorder.chmod(0o755)
-        command_id = "c" * 40 + "-" + "d" * 32
-        launcher = Path("/var/lib/landing-queue-root/bin/gaterun")
-        wrappers = self.root / "hook-wrappers"
-        wrappers.mkdir()
-        (wrappers / "pre-push").write_text(gatecall.hook_wrapper(
-            Path(shutil.which("sh")),
-            Path(shutil.which("env")), recorder, launcher, command_id))
-        (wrappers / "pre-push").chmod(0o755)
-        runner.push_hooks = wrappers
+        hooks = self.wrappers("exit 0\n")
+        launcher = hooks.caller.launcher
+        # The wrapper the queue writes calls this recorder in place of sudo.
+        hooks.sudo = recorder
         queue_home = self.root / "queue-home"
         queue_home.mkdir()
         credentials = {"HOME": str(queue_home), "GH_TOKEN": "ghs_marker-token",
@@ -1664,7 +1710,8 @@ class QueuePushTest(GateFixture):
                        "LQ_CREDENTIAL_MARKER": "marker"}
         with mock.patch.dict(os.environ, credentials):
             # Negative control: a hook that is not a wrapper, on the same
-            # push, does see them (so their absence below means something).
+            # kind of push from the same environment, does see them (so
+            # their absence below means something).
             plain = self.root / "plain-hooks"
             plain.mkdir()
             seen = self.root / "plain-saw.json"
@@ -1672,14 +1719,16 @@ class QueuePushTest(GateFixture):
                 f"#!{sys.executable}\nimport json, os\n"
                 f"json.dump(dict(os.environ), open({str(seen)!r}, 'w'))\nraise SystemExit(1)\n")
             (plain / "pre-push").chmod(0o755)
-            runner.push_hooks = plain
-            runner.run(tip, base)
+            subprocess.run(["git", *gate.hooked_push(plain, "--porcelain", "--end-of-options",
+                                                     str(self.origin), f"{tip}:refs/heads/main")],
+                           cwd=self.gate_dir, capture_output=True)
             self.assertTrue({"HOME", "GH_TOKEN", "GIT_ASKPASS", "LQ_CREDENTIAL_MARKER"}
                             <= set(json.loads(seen.read_text())), "the control is vacuous")
             self.assertEqual(self.origin_main(), base)
-            runner.push_hooks = wrappers
+            runner.push_hooks = hooks
             outcome = runner.run(tip, base)
-        self.assertEqual(outcome.kind, LANDED, outcome)
+        # The recorder writes no verdict: the push lands, unjudged.
+        self.assertEqual((outcome.kind, outcome.detail), (LANDED, "hook-unverified"), outcome)
         handed = json.loads(record.read_text())
         # Nothing of the push's: env -i empties the environment before sudo,
         # which sets its own (env_reset) for the runner. Compared with what
@@ -1694,7 +1743,9 @@ class QueuePushTest(GateFixture):
             self.assertNotIn(key, handed["env"])
             self.assertNotIn(value, handed["env"].values())
         self.assertFalse([key for key in handed["env"] if key.startswith("GIT_")])
-        self.assertEqual(handed["argv"], ["-n", str(launcher), "run", command_id])
+        self.assertEqual(handed["argv"][:3], ["-n", str(launcher), "run"])
+        self.assertRegex(handed["argv"][3], f"^{tip}-[0-9a-f]{{32}}$")
+        self.assertEqual(len(handed["argv"]), 4)
         self.assertIn(f"{tip} refs/heads/main", handed["stdin"])
 
     def test_the_queue_push_obeys_its_hook_wrappers_refusal(self) -> None:

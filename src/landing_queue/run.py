@@ -80,6 +80,7 @@ from urllib.parse import unquote, urlsplit
 from landing_queue import gatecall, gitcmd, hookset, keystore, localconfig, pinnedconfig
 from landing_queue.installcheck import ownership_problems
 from landing_queue.signing import Signer, SigningError
+from landing_queue.pushhooks import PushHooks, PushHooksError, copy_chain
 from landing_queue.trusted import TrustedFileError, parent_chain_problems, read_pinned_file
 from landing_queue.batch import gate_writable_problem
 from landing_queue.batch import Postponed
@@ -585,6 +586,8 @@ class InstanceConfig:
     pinned_git_config: Path | None = None
     pinned_git_config_sha256: str | None = None
     signing_key_sha256: str | None = None
+    #: The pinned digest of the queue push's chain copy (the switch on).
+    managed_hook_sha256: str | None = None
     gate_runner: Path | None = None
     gate_exchange: Path | None = None
     #: The root unit that checks the install (switch on), run's
@@ -934,10 +937,17 @@ class Queue:
         # Where the plug-in in use was read: the gate step reads it there.
         self._plugin_revision: str | None = None
         self.runner: GateRunner | None = None
-        # The queue's hook wrappers, which its own landing push (the switch
-        # on) runs its hooks through; without them that push refuses.
-        # Nothing sets them yet: they come with the switch-on work.
-        self.push_hooks: Path | None = None
+        # The queue push's hooks (the switch on): its own landing push runs
+        # its hooks only through them, and refuses without them. Built at
+        # the start from run's flags (_make_push_hooks); a test may give
+        # its own.
+        self.push_hooks: PushHooks | None = None
+        # What the wrapper names: the system's sh (by that name, so bash
+        # runs as sh) and env (resolved into the Nix store), and sudo.
+        self.system_sh = Path("/run/current-system/sw/bin/sh")
+        self.system_env = Path("/run/current-system/sw/bin/env")
+        self.require_store_env = True
+        self.sudo_path = gatecall.sudo_path
         # The gate step's PATH with the switch on, handed to the runner
         # (GateRunner.gate_path): the system profile unless a caller on
         # another host gives one of its own.
@@ -965,6 +975,7 @@ class Queue:
         self._check_install()
         self._check_flag_drift()
         self._probe_gate_access()
+        self._make_push_hooks()
         self._refuse_switch_on_without_runner()
         self._status["hooks_check"] = (
             f"on: {self.config.managed_hooks}" if self.manifest is not None
@@ -1053,6 +1064,9 @@ class Queue:
         now = int(self._clock())
         try:
             self._check_restarts(now)
+            if self.push_hooks is not None and self.push_hooks.halt is not None:
+                self._alert("push-hooks", f"the queue's pushes are stopped: "
+                                          f"{self.push_hooks.halt}")
             if self._hold_lease(now):
                 report.leased = True
                 self._settle_in_flight(now)
@@ -1611,7 +1625,7 @@ class Queue:
     #: installed unit's.
     PINNED_FLAGS = ("--pinned-git-config", "--pinned-git-config-sha256", "--managed-hooks",
                     "--signing-key-sha256", "--gate-runner", "--gate-exchange",
-                    "--install-check-unit")
+                    "--install-check-unit", "--managed-hook-sha256")
 
     def _check_flag_drift(self) -> None:
         """Refuse to start when the running security flags differ from the
@@ -1688,7 +1702,8 @@ class Queue:
                                      if self.config.gate_runner else None),
                    "--gate-exchange": (str(self.config.gate_exchange)
                                        if self.config.gate_exchange else None),
-                   "--install-check-unit": self.config.install_check_unit}
+                   "--install-check-unit": self.config.install_check_unit,
+                   "--managed-hook-sha256": self.config.managed_hook_sha256}
         for flag in self.PINNED_FLAGS:
             if installed.get(flag) != running[flag]:
                 raise ConfigError(f"{flag} is {running[flag]!r} here but "
@@ -1987,6 +2002,60 @@ class Queue:
                               f"{verdict.outcome})" + (f" (it said: {shown})" if shown else ""))
         self._log("the canary passed: both service stages got their words unchanged")
 
+    def _make_push_hooks(self) -> None:
+        """With the switch on, the hooks the queue's own landing push runs:
+        a wrapper written and checked for each push, handing the hook to
+        the root runner, which runs the chain copy in ``<exchange>/chain``
+        as the gate user (pushhooks.py). The chain copy is pinned by
+        ``--managed-hook-sha256``, which the switch on requires.
+
+        Raises:
+            ConfigError: the digest is missing or malformed, the runner is
+                not configured, the wrapper's env is not in the Nix store,
+                there is no sudo, or a directory is not as the operator
+                made it.
+        """
+        if self.signer is None or self.push_hooks is not None:
+            return
+        digest = self.config.managed_hook_sha256
+        if digest is None or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            raise ConfigError("the gate-user switch is on, but run is not given "
+                              "--managed-hook-sha256 (64 lower-case hex digits): the queue's "
+                              "push runs its hooks only from the chain copy it pins")
+        caller = self._gate_caller()
+        env = Path(os.path.realpath(self.system_env))
+        if self.require_store_env and not str(env).startswith("/nix/store/"):
+            raise ConfigError(f"the hook wrapper's env {self.system_env} resolves to {env}, "
+                              "not a file in /nix/store")
+        try:
+            sudo = self.sudo_path()
+        except gatecall.GateCallError as error:
+            raise ConfigError(f"the hook wrapper has no sudo: {error}") from error
+        exchange = caller.exchange
+        hooks = PushHooks(caller, exchange / "chain", exchange / "queue-hooks", digest,
+                          self.system_sh, env, sudo)
+        try:
+            hooks.check_directories()
+        except PushHooksError as error:
+            raise ConfigError(f"the queue push's hooks: {error}") from error
+        self.push_hooks = hooks
+
+    def _copy_push_chain(self) -> None:
+        """Copy the hold repository's hooks (the checkout's, as the keeper
+        captured them) into the chain copy. A copy that fails alerts; the
+        check just before each push, against the pin, is what refuses."""
+        if self.push_hooks is None or self.keeper is None:
+            return
+        try:
+            if self.keeper.repository is None:
+                raise PushHooksError("the hold repository could not be prepared")
+            copy_chain(self.keeper.hooks_dir, self.push_hooks.chain,
+                       self.push_hooks.chain_group)
+        except PushHooksError as error:
+            self._alert("push-chain", f"the queue push's chain copy could not be made: {error}")
+        else:
+            self._clear("push-chain")
+
     def _refuse_switch_on_without_runner(self) -> None:
         """With the switch on, the queue makes the landing push on the
         gate's verdict, so that verdict must come from where candidate code
@@ -2154,6 +2223,7 @@ class Queue:
             if first and self.lease is not None:
                 # Holds a previous run of this instance left (lease holder only).
                 self.keeper.release_leftovers()
+            self._copy_push_chain()
         if self.runner is None or self.runner.settings != plugin.gate or \
                 self.runner.keeper is not self.keeper:
             self.runner = GateRunner(
