@@ -905,6 +905,10 @@ class Queue:
         # Where the plug-in in use was read: the gate step reads it there.
         self._plugin_revision: str | None = None
         self.runner: GateRunner | None = None
+        # The queue's hook wrappers, which its own landing push (the switch
+        # on) runs its hooks through; without them that push refuses.
+        # Nothing sets them yet: they come with the switch-on work.
+        self.push_hooks: Path | None = None
         self.keeper: HoldKeeper | None = None
         self.host = socket.gethostname()
         self._renewed_at = 0.0
@@ -2123,6 +2127,7 @@ class Queue:
             self.runner.managed_hooks = config.managed_hooks
             self.runner.store = config.store
             self.runner.signer = self.signer
+            self.runner.push_hooks = self.push_hooks
             # The store's location from the queue's own configuration.
             self.runner.certificate_env = certificate_store_env(self._environ)
         self.runner.plugin_revision = self._plugin_revision

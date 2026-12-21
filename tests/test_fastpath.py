@@ -1070,6 +1070,13 @@ class SignedFastPathTest(FastPathFixture):
         queue = self.queue()
         queue.start()
         queue.signer = throwaway_signer(self.root)
+        # The queue's own push runs its hooks through its hook wrappers, or
+        # refuses: a stand-in whose pre-push passes.
+        wrappers = self.root / "hook-wrappers"
+        wrappers.mkdir()
+        (wrappers / "pre-push").write_text("#!/bin/sh\ncat >/dev/null\nexit 0\n")
+        (wrappers / "pre-push").chmod(0o755)
+        queue.push_hooks = wrappers
         # merge_commit is wrapped by a spy (the one mock here): the step may
         # amend the fast path's merge before it lands, so the merge the fast
         # path itself made is observed, and must be signed too.
