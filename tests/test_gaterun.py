@@ -1177,12 +1177,28 @@ class RefsTest(Fixture):
                 (self.root / "state/commands" / f"{ID}.json").unlink()
 
     def test_more_than_a_mebibyte_of_refs_refuses(self) -> None:
-        line = b"refs/heads/main " + b"a" * 40 + b" refs/heads/main " + b"b" * 40 + b"\n"
-        self.refs_input = line * (gaterun.MAX_REFS // len(line) + 1)
+        # Exactly one byte over, every line well formed: only the size
+        # refuses it, never a line cut short by the read.
+        def ref_line(local: bytes, remote: bytes) -> bytes:
+            # 84 bytes besides the two refs: two objects, three spaces, \n.
+            return local + b" " + b"a" * 40 + b" " + remote + b" " + b"b" * 40 + b"\n"
+        line = ref_line(b"refs/heads/main", b"refs/heads/main")
+        count = (gaterun.MAX_REFS + 1) // len(line) - 1
+        names = gaterun.MAX_REFS + 1 - count * len(line) - 84
+        local = b"refs/heads/" + b"x" * (names // 2 - 11)
+        remote = b"refs/heads/" + b"y" * (names - len(local) - 11)
+        self.refs_input = line * count + ref_line(local, remote)
+        self.assertEqual(len(self.refs_input), gaterun.MAX_REFS + 1)
         self.commands(kind="pre-push")
         self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "refused")
         self.assertEqual(self.ran, [])
         self.assertEqual(self.reads, [gaterun.MAX_REFS + 1])
+        with self.assertRaises(GateRunError) as caught:
+            gaterun.ref_lines(self.refs_input)
+        self.assertIn("over", str(caught.exception))
+        # The same lines, one byte shorter, pass: the shape is not the cause.
+        shorter = line * count + ref_line(local, remote[:-1])
+        self.assertEqual(gaterun.ref_lines(shorter), shorter)
 
     def test_every_other_kind_reads_no_input(self) -> None:
         for kind in ("check", "prepare"):
