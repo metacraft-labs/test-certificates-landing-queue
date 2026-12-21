@@ -91,7 +91,7 @@ class Fixture(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.root, True)
         # Modes set explicitly: mkdir's are masked by the caller's umask.
         for name in ("gate", "exchange", "state", "state/commands", "install", "proc",
-                     "cgroup"):
+                     "cgroup", "run"):
             (self.root / name).mkdir()
             (self.root / name).chmod(0o755)
         (self.root / "proc/sys/kernel/yama").mkdir(parents=True)
@@ -110,7 +110,7 @@ class Fixture(unittest.TestCase):
                          cgroup_root=self.root / "cgroup", proc=self.root / "proc",
                          kill=self.kill, sleep=lambda _: None,
                          uid_map={GATE_UID: ME, QUEUE_UID: ME},
-                         linger_dir=self.root / "linger")
+                         linger_dir=self.root / "linger", lock_dir=self.root / "run")
         self.config = gaterun.parse_config(config_text(self.root).encode())
 
     def run_service(self, argv: list[str], timeout: int) -> int:
@@ -740,6 +740,56 @@ class ExecuteTest(Fixture):
             gaterun.execute(self.config, ID, self.host)
         fcntl.flock(fd, fcntl.LOCK_UN)
         self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "passed")
+
+    def test_one_runner_at_a_time_per_gate_user(self) -> None:
+        # Another instance (its own exchange and gate root) with the same
+        # gate user: its runner kills the gate user's processes and sweeps
+        # its IPC, so the two must never run side by side.
+        import fcntl
+
+        self.commands()
+        lock = self.root / "run" / f"landing-queue-gate-{GATE_UID}.lock"
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with self.assertRaises(GateRunError) as caught:
+            gaterun.execute(self.config, ID, self.host)
+        self.assertIn("gate user", str(caught.exception))
+        self.assertEqual(self.ran, [])
+        self.assertFalse((self.root / "exchange/verdict" / ID).exists())
+        # The exchange's own lock is free: it is the gate user's that refused.
+        probe = os.open(self.root / "exchange/lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(probe)
+        # Another gate user's lock does not hold this one up.
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        other = self.root / "run" / f"landing-queue-gate-{GATE_UID + 1}.lock"
+        held = os.open(other, os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, held)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "passed")
+
+    def test_the_gate_user_s_lock_is_a_file_only_root_can_write(self) -> None:
+        self.commands()
+        lock = self.root / "run" / f"landing-queue-gate-{GATE_UID}.lock"
+        target = self.root / "elsewhere"
+        target.write_text("")
+        for make in (lambda: lock.symlink_to(target),
+                     lambda: (lock.write_text(""), lock.chmod(0o666)),
+                     lambda: lock.mkdir()):
+            with self.subTest(make=make):
+                make()
+                with self.assertRaises(GateRunError):
+                    gaterun.execute(self.config, ID, self.host)
+                self.assertEqual(self.ran, [])
+                lock.rmdir() if lock.is_dir() and not lock.is_symlink() else lock.unlink()
+        (self.root / "run").chmod(0o777)
+        self.addCleanup((self.root / "run").chmod, 0o755)
+        with self.assertRaises(GateRunError):
+            gaterun.execute(self.config, ID, self.host)
+        self.assertEqual(self.ran, [])
 
     def test_a_reused_id_refuses_before_its_command_runs(self) -> None:
         self.commands()

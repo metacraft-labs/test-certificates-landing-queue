@@ -535,6 +535,9 @@ class Host:
     run_capturing: Callable[[list[str], int], tuple[int, bytes]] | None = None
     #: Where systemd-logind records the users that linger.
     linger_dir: Path = Path("/var/lib/systemd/linger")
+    #: Where the gate user's lock is: a root directory every instance's
+    #: runner shares.
+    lock_dir: Path = Path("/run")
 
     def __post_init__(self) -> None:
         if self.kill is None:
@@ -1125,7 +1128,11 @@ def execute(config: Config, command_id: str, host: Host) -> Outcome:
     _ptrace_scope(host)
     lock = _lock(config, host)
     try:
-        return _execute(config, command_id, tip, nonce, host)
+        user_lock = _lock(config, host, gate_user=True)
+        try:
+            return _execute(config, command_id, tip, nonce, host)
+        finally:
+            os.close(user_lock)
     finally:
         os.close(lock)
 
@@ -1142,22 +1149,32 @@ def _exists_no_follow(directory: Path, name: str) -> bool:
     return True
 
 
-def _lock(config: Config, host: Host) -> int:
-    """The runner's lock: one command at a time shares the attempt
-    directory, so a second runner refuses at once rather than running
-    beside the first. An exclusive ``flock`` on ``<exchange>/lock``,
-    root's, made from a descriptor on the exchange directory without
-    following a link; held until the runner exits.
+def _lock(config: Config, host: Host, gate_user: bool = False) -> int:
+    """One of the runner's two locks, each an exclusive ``flock`` on a
+    root file made from a descriptor on its root directory without
+    following a link, held until the runner exits, so a second runner
+    refuses at once rather than running beside the first:
+
+    * the exchange's, ``<exchange>/lock``: one command at a time shares
+      the attempt directory;
+    * with ``gate_user``, the gate user's, ``<lock dir>/landing-queue-gate-
+      <gate uid>.lock``, shared by every instance's runner: a runner kills
+      the gate user's leftover processes and its IPC goes with its
+      service, so two instances with one gate user must not overlap.
 
     Raises:
         GateRunError: another runner holds it, or it cannot be taken.
     """
     import fcntl
 
-    dirfd = _root_dir(config.exchange, host)
+    directory = host.lock_dir if gate_user else config.exchange
+    name = f"landing-queue-gate-{config.gate_uid}.lock" if gate_user else "lock"
+    holder = f"another runner is running a command as the gate user {config.gate_user}" \
+        if gate_user else "another runner is running a gate command"
+    dirfd = _root_dir(directory, host)
     try:
         try:
-            fd = os.open("lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+            fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
                          dir_fd=dirfd)
         except OSError as error:
             raise GateRunError(f"cannot open the runner's lock: {error}") from error
@@ -1167,11 +1184,12 @@ def _lock(config: Config, host: Host) -> int:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid not in host.root_owners \
                 or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-            raise GateRunError("the runner's lock is not a file only root can write")
+            raise GateRunError(f"the runner's lock {directory / name} is not a file only root "
+                               "can write")
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
-            raise GateRunError("another runner is running a gate command") from error
+            raise GateRunError(holder) from error
     except BaseException:
         os.close(fd)
         raise
