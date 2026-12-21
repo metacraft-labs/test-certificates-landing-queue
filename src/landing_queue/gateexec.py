@@ -15,14 +15,25 @@ arguments, each ended by NUL. It changes to the directory, checks it is
 that directory (no link on the way), and ``execv``s the program with
 exactly those arguments and the environment it was given.
 
+Before the ``execv`` it enters a Landlock domain scoped against abstract
+Unix sockets made outside it and against signals to processes outside it
+(Landlock ABI 6, Linux 6.12; https://docs.kernel.org/userspace-api/landlock.html,
+"Scope flags"). Abstract sockets have no path, so no file-system rule hides
+them, and a command that may reach the network shares the host's network
+namespace, where they live. A kernel without ABI 6 refuses the command.
+The domain is inherited by every process the command starts and cannot be
+left.
+
 Self-contained: it imports nothing of ``landing_queue``.
 """
 
 from __future__ import annotations
 
+import ctypes
 import os
 import re
 import stat
+import struct
 import sys
 
 _ID = re.compile(r"[0-9a-f]{40}-[0-9a-f]{32}")
@@ -31,6 +42,76 @@ _MAX = 1024 * 1024
 
 class ExecError(Exception):
     """The arguments file or the command is not as it must be."""
+
+
+# Landlock's system calls have one number on every architecture
+# (include/uapi/asm-generic/unistd.h).
+_SYS_LANDLOCK_CREATE_RULESET = 444
+_SYS_LANDLOCK_RESTRICT_SELF = 446
+_LANDLOCK_CREATE_RULESET_VERSION = 1
+#: struct landlock_ruleset_attr's scope flags (ABI 6).
+_SCOPE_ABSTRACT_UNIX_SOCKET = 1 << 0
+_SCOPE_SIGNAL = 1 << 1
+_SCOPE_ABI = 6
+_PR_SET_NO_NEW_PRIVS = 38
+
+
+def _libc() -> ctypes.CDLL:
+    return ctypes.CDLL(None, use_errno=True)
+
+
+def landlock_abi() -> int:
+    """The kernel's Landlock ABI version; negative when it has none."""
+    return _libc().syscall(_SYS_LANDLOCK_CREATE_RULESET, None, ctypes.c_size_t(0),
+                           ctypes.c_uint32(_LANDLOCK_CREATE_RULESET_VERSION))
+
+
+def _restrict(scoped: int) -> None:
+    """Enter a Landlock domain that handles no file-system or network
+    access (those are systemd's) and scopes ``scoped``.
+
+    Raises:
+        OSError: a call failed.
+    """
+    libc = _libc()
+    # struct landlock_ruleset_attr { u64 handled_access_fs;
+    # u64 handled_access_net; u64 scoped; }
+    attr = struct.pack("=QQQ", 0, 0, scoped)
+    buffer = ctypes.create_string_buffer(attr, len(attr))
+    fd = libc.syscall(_SYS_LANDLOCK_CREATE_RULESET, buffer, ctypes.c_size_t(len(attr)),
+                      ctypes.c_uint32(0))
+    if fd < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, f"landlock_create_ruleset: {os.strerror(error)}")
+    try:
+        # Unprivileged restriction needs no_new_privs; the service sets it
+        # too (NoNewPrivileges=yes), so this only makes the call self-sufficient.
+        if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, f"prctl(PR_SET_NO_NEW_PRIVS): {os.strerror(error)}")
+        if libc.syscall(_SYS_LANDLOCK_RESTRICT_SELF, ctypes.c_int(fd), ctypes.c_uint32(0)) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, f"landlock_restrict_self: {os.strerror(error)}")
+    finally:
+        os.close(fd)
+
+
+def enter_scope() -> None:
+    """Scope this process, and everything it starts, against abstract Unix
+    sockets and signals outside it.
+
+    Raises:
+        ExecError: the kernel has no Landlock ABI 6, or refused the domain.
+    """
+    abi = landlock_abi()
+    if abi < _SCOPE_ABI:
+        raise ExecError(f"this kernel has no Landlock ABI {_SCOPE_ABI} (it reports {abi}): "
+                        "the command cannot be kept from abstract sockets and signals "
+                        "outside it")
+    try:
+        _restrict(_SCOPE_ABSTRACT_UNIX_SOCKET | _SCOPE_SIGNAL)
+    except OSError as error:
+        raise ExecError(f"cannot enter the Landlock scope: {error}") from error
 
 
 def read_arguments(path: str, command_id: str, owners: tuple[int, ...] = (0,)) -> list[str]:
@@ -85,6 +166,7 @@ def main(argv: list[str] | None = None, owners: tuple[int, ...] = (0,)) -> int:
         os.chdir(cwd)
         if os.getcwd() != cwd:
             raise ExecError("the working directory is reached through a link")
+        enter_scope()
         os.execv(program[0], program)
     except (ExecError, OSError) as error:
         print(f"gateexec: {error}", file=sys.stderr)

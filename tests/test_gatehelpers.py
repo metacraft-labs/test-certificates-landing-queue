@@ -105,6 +105,126 @@ class ExecTest(Scratch):
         self.assertFalse(marker.exists())
 
 
+def _landlock_abi() -> int:
+    """The kernel's Landlock ABI, asked here and not through gateexec, so a
+    broken probe there cannot skip the tests that judge it."""
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    # landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)
+    return libc.syscall(444, None, ctypes.c_size_t(0), ctypes.c_uint32(1))
+
+
+#: What a command run through gateexec tries: an abstract socket the test
+#: made outside it, a signal to the test, and an abstract socket of its own.
+SCOPE_PROGRAM = """
+import os, socket, sys
+out, parent = sys.argv[1], int(sys.argv[3])
+name = "\\0" + sys.argv[2]
+results = []
+outer = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    outer.connect(name.encode())
+    results.append("outer:connected")
+except OSError as error:
+    results.append(f"outer:{error.errno}")
+try:
+    os.kill(parent, 0)
+    results.append("signal:sent")
+except OSError as error:
+    results.append(f"signal:{error.errno}")
+inner = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+inner.bind(name.encode() + b"-inner")
+inner.listen(1)
+own = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+own.connect(name.encode() + b"-inner")
+results.append("inner:connected")
+open(out, "w").write(" ".join(results))
+"""
+
+
+@unittest.skipUnless(_landlock_abi() >= 6, "this kernel has no Landlock ABI 6 (Linux 6.12)")
+class ScopeTest(Scratch):
+    """The command gateexec runs is scoped by Landlock: no abstract Unix
+    socket made outside it, no signal to a process outside it. Real
+    kernel, real sockets."""
+
+    def run_scoped(self, through_gateexec: bool) -> str:
+        word = "tclq-scope-" + os.urandom(8).hex()
+        name = "\0" + word
+        listening = __import__("socket").socket(__import__("socket").AF_UNIX,
+                                                __import__("socket").SOCK_STREAM)
+        self.addCleanup(listening.close)
+        listening.bind(name.encode())
+        listening.listen(4)
+        out = self.root / "out"
+        script = self.root / "scope.py"
+        script.write_text(SCOPE_PROGRAM)
+        program = [sys.executable, "-I", str(script), str(out), word, str(os.getpid())]
+        if through_gateexec:
+            path = self.root / "args"
+            path.write_bytes("".join(w + "\0" for w in [ID, str(self.root), *program]).encode())
+            path.chmod(0o444)
+            argv = [sys.executable, "-c",
+                    "import sys; from landing_queue import gateexec; "
+                    f"sys.exit(gateexec.main([{str(path)!r}, {ID!r}], ({ME},)))"]
+        else:
+            argv = program
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=60,
+                              env={**os.environ, "PYTHONPATH": os.environ.get("PYTHONPATH", "")})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return out.read_text()
+
+    def test_a_command_reaches_nothing_abstract_or_signalled_outside_it(self) -> None:
+        import errno
+        self.assertEqual(self.run_scoped(through_gateexec=True),
+                         f"outer:{errno.EPERM} signal:{errno.EPERM} inner:connected")
+
+    def test_control_without_gateexec_both_are_reached(self) -> None:
+        self.assertEqual(self.run_scoped(through_gateexec=False),
+                         "outer:connected signal:sent inner:connected")
+
+
+class ScopeRefusalTest(Scratch):
+    """A kernel that cannot scope refuses the command before it runs."""
+
+    def test_a_kernel_without_abi_6_refuses_and_runs_nothing(self) -> None:
+        out = self.root / "ran"
+        path = self.root / "args"
+        path.write_bytes("".join(w + "\0" for w in [
+            ID, str(self.root), "/bin/sh", "-c", f"echo ran > {out}"]).encode())
+        path.chmod(0o444)
+        for abi in (-1, 0, 5):
+            with self.subTest(abi=abi):
+                code = subprocess.run(
+                    [sys.executable, "-c",
+                     "import sys; from landing_queue import gateexec; "
+                     f"gateexec.landlock_abi = lambda: {abi}; "
+                     f"sys.exit(gateexec.main([{str(path)!r}, {ID!r}], ({ME},)))"],
+                    env={**os.environ, "PYTHONPATH": os.environ.get("PYTHONPATH", "")},
+                    capture_output=True, text=True)
+                self.assertEqual(code.returncode, 127)
+                self.assertIn("Landlock", code.stderr)
+                self.assertFalse(out.exists())
+
+    def test_a_kernel_that_refuses_the_scope_refuses_the_command(self) -> None:
+        out = self.root / "ran"
+        path = self.root / "args"
+        path.write_bytes("".join(w + "\0" for w in [
+            ID, str(self.root), "/bin/sh", "-c", f"echo ran > {out}"]).encode())
+        path.chmod(0o444)
+        code = subprocess.run(
+            [sys.executable, "-c",
+             "import sys; from landing_queue import gateexec; "
+             "gateexec.landlock_abi = lambda: 6\n"
+             "def fail(*a):\n raise OSError(22, 'refused')\n"
+             "gateexec._restrict = fail\n"
+             f"sys.exit(gateexec.main([{str(path)!r}, {ID!r}], ({ME},)))"],
+            env={**os.environ, "PYTHONPATH": os.environ.get("PYTHONPATH", "")},
+            capture_output=True, text=True)
+        self.assertEqual(code.returncode, 127, code.stderr)
+        self.assertFalse(out.exists())
+
+
 class ResetTest(Scratch):
     def setUp(self) -> None:
         super().setUp()
