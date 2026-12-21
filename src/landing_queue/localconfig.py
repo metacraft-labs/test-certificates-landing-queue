@@ -265,8 +265,12 @@ def rewritten_history(git_dir: Path) -> list[str]:
         if not stat.S_ISDIR(info.st_mode):
             problems.append(f"{replace} is not a directory")
         else:
-            for _, _, names in os.walk(replace):
-                if names:
+            # Any entry but a real folder counts: a file is a ref, and a
+            # link (to a folder or a file) is followed by git but not by
+            # this walk, which never follows links, so it is refused unread.
+            for folder, folders, names in os.walk(replace):
+                if names or any(os.path.islink(os.path.join(folder, name))
+                                for name in folders):
                     problems.append(f"{replace} holds replace refs")
                     break
     packed = git_dir / "packed-refs"

@@ -198,6 +198,33 @@ class AllowListTest(unittest.TestCase):
         problems = check_checkout(self.checkout)
         self.assertTrue(any("packed-refs holds replace refs" in p for p in problems), problems)
 
+    def test_a_replace_ref_behind_a_linked_folder_is_refused(self) -> None:
+        # A folder under refs/replace that is a link to one holding the
+        # ref: git follows it, a walk that does not follow links would see
+        # an empty folder. So would a link at refs/replace itself.
+        head = git(self.checkout, "rev-parse", "HEAD")
+        stand_in = git(self.checkout, "commit-tree", f"{head}^{{tree}}", "-m", "stand-in")
+        replace = self.checkout / ".git" / "refs" / "replace"
+        held = self.scratch.root / "held-refs"
+        held.mkdir()
+        (held / head).write_text(stand_in + "\n")
+        for link, target in ((replace / "linked", held), (replace, held)):
+            with self.subTest(link=str(link.relative_to(self.checkout))):
+                shutil.rmtree(replace, ignore_errors=True)
+                if link != replace:
+                    replace.mkdir()
+                link.symlink_to(target)
+                # Control: git reads the ref through the link.
+                listed = git(self.checkout, "for-each-ref", "--format=%(refname)", "refs/replace/")
+                self.assertIn(head, listed)
+                problems = check_checkout(self.checkout)
+                self.assertTrue(any("refs/replace" in p for p in problems), problems)
+                if link == replace:
+                    replace.unlink()
+                else:
+                    shutil.rmtree(replace)
+        self.assertEqual(check_checkout(self.checkout), [])
+
     def test_a_replace_path_that_is_not_a_directory_is_refused(self) -> None:
         (self.checkout / ".git" / "refs" / "replace").write_text("")
         problems = check_checkout(self.checkout)
