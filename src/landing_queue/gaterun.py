@@ -113,6 +113,8 @@ CANARY_WORDS = ("${HOME}", "$HOME", "%n", "a b", '"q"')
 CANARY_OUTPUT = ("".join(word + "\n" for word in CANARY_WORDS) * 2).encode()
 #: A kind's program: a file in the Nix store, by its absolute path (no
 #: shell, no PATH lookup).
+#: A directory in the Nix store: a store path, or a directory below one.
+_STORE_DIR = re.compile(r"/nix/store/[0-9a-z]{32}-[0-9A-Za-z+._-]+(?:/[0-9A-Za-z+._-]+)*")
 _STORE_PROGRAM = re.compile(r"/nix/store/[0-9a-z]{32}-[0-9A-Za-z+._-]+(?:/[0-9A-Za-z+._-]+)+")
 #: A character systemd or a line reader would treat specially: whitespace,
 #: ``$``, ``%``, ``"``, ``\\``, a control character.
@@ -135,6 +137,9 @@ _OUTCOMES = ("passed", "failed", "leftover-killed", "refused")
 #: The nix daemon's socket: inaccessible unless the configuration says the
 #: gate builds through it (and then the gate user must not be trusted).
 NIX_DAEMON_SOCKET = "/nix/var/nix/daemon-socket"
+#: The nix daemon's garbage-collector socket: hidden from every command,
+#: when it exists (the gate builds, when it does, through the daemon's).
+NIX_GC_SOCKET = "/nix/var/nix/gc-socket"
 #: The nix root asks whether the daemon trusts the gate or the queue user:
 #: the system's, as for the store-path check (a root-owned profile).
 NIX = Path("/run/current-system/sw/bin/nix")
@@ -151,20 +156,31 @@ _NIX_ENV = {"NIX_CONFIG": "experimental-features = nix-command", "HOME": "/var/e
                 "XDG_CONFIG_HOME", "XDG_CONFIG_DIRS", "XDG_CACHE_HOME", "XDG_DATA_HOME",
                 "XDG_STATE_HOME", "NIX_CONFIG_HOME", "NIX_CACHE_HOME", "NIX_DATA_HOME",
                 "NIX_STATE_HOME")}}
-#: The host's world-connectable unix sockets that would carry the gate past
-#: its network sandbox or to a privileged service: nscd and resolved
-#: (name lookups, so DNS that leaves the host) and the system bus. Each is
-#: hidden from every command (a leading "-": a host without one is fine).
-#: Unix sockets themselves stay allowed (socketpair, builds' own); which
-#: paths are reachable is the file system's answer.
-HOST_SOCKETS = ("/run/nscd", "/run/systemd/resolve", "/run/dbus")
+#: Where the host keeps most of its world-connectable sockets (nscd and
+#: resolved, whose name lookups leave the host; the system bus, which
+#: reaches privileged services). Every service but the probe gets an empty
+#: file system here, into which only the sockets its kind names are bound.
+RUN = "/run"
+#: What every service but the probe cannot see at all, whatever the
+#: configuration: an empty /run (TemporaryFileSystem=), a private /tmp and
+#: /var/tmp (PrivateTmp=), a private /dev (PrivateDevices=, with an empty
+#: /dev/shm), /home, /root and /run/user (ProtectHome=), and the kernel's
+#: and the store's trees, where no socket is bound.
+SANDBOX_HIDDEN = ("/run", "/tmp", "/var/tmp", "/dev", "/proc", "/sys", "/home", "/root",
+                  "/nix/store")
+#: One line of /proc/net/unix (net/unix/af_unix.c, unix_seq_show):
+#: "%pK: %08X %08X %08X %04X %02X %5lu", then " " and the name when bound.
+_UNIX_LINE = re.compile(rb"[0-9a-f]+: [0-9A-F]{8} [0-9A-F]{8} [0-9A-F]{8} [0-9A-F]{4} "
+                        rb"[0-9A-F]{2} +[0-9]+(?: (.+))?")
 #: The programs root runs or hands the gate: each a /nix/store path.
 _STORE_KEYS = ("python", "exec_program", "reset_program", "env_program", "systemd_run")
 _PATH_KEYS = ("gate_root", "exchange", "state_dir", "python", "exec_program", "reset_program",
               "env_program", "systemd_run", "ssl_cert_file", "signing_key", "pinned_git_config")
 _LIST_KEYS = ("path", "inaccessible", "read_only")
 #: A kind's own table: its keys, exactly.
-_KIND_KEYS = ("argv", "network")
+_KIND_KEYS = ("argv", "network", "sockets")
+#: The keys a kind's table may leave out: ``sockets`` (none).
+_KIND_OPTIONAL = ("sockets",)
 _KEYS = {"schema": str, "gate_user": str, "gate_group": str, "gate_uid": int, "gate_gid": int,
          "queue_uid": int, "gate_timeout_seconds": int, "gate_memory_max": str,
          "nix_daemon": bool, "kinds": dict,
@@ -315,6 +331,10 @@ class KindSpec:
     argv: tuple[str, ...]
     slots: frozenset[str]
     network: tuple[str, ...]
+    #: The Unix sockets of the host the kind may reach, by path: under
+    #: ``/run`` each is bound into the service's empty ``/run``; elsewhere
+    #: each is left visible to this kind (and hidden from the others).
+    sockets: tuple[str, ...] = ()
 
 
 def _never_allowed():
@@ -340,8 +360,10 @@ def _parse_kind(kind: str, table: object) -> KindSpec:
         raise GateRunError(f"kinds names an unknown kind {kind!r}")
     if kind in BUILT_IN_KINDS:
         raise GateRunError(f"kinds.{kind} is the runner's own: a configuration cannot define it")
-    if not isinstance(table, dict) or set(table) != set(_KIND_KEYS):
-        raise GateRunError(f"kinds.{kind} must hold exactly {' and '.join(_KIND_KEYS)}")
+    required = set(_KIND_KEYS) - set(_KIND_OPTIONAL)
+    if not isinstance(table, dict) or not required <= set(table) <= set(_KIND_KEYS):
+        raise GateRunError(f"kinds.{kind} must hold {' and '.join(sorted(required))}, and "
+                           f"may hold {' and '.join(_KIND_OPTIONAL)}, nothing else")
     argv, network = table["argv"], table["network"]
     if not isinstance(argv, list) or not argv or not all(isinstance(w, str) for w in argv):
         raise GateRunError(f"kinds.{kind}.argv must be a list of words")
@@ -374,7 +396,17 @@ def _parse_kind(kind: str, table: object) -> KindSpec:
             raise GateRunError(f"kinds.{kind}.network: {prefix!r} is wider than "
                                f"/{_SHORTEST_PREFIX[parsed.version]}: name the hosts the "
                                "kind needs, never a share of the internet")
-    return KindSpec(tuple(argv), frozenset(slots), tuple(network))
+    sockets = table.get("sockets", [])
+    if not isinstance(sockets, list) or not all(isinstance(item, str) for item in sockets) \
+            or ("sockets" in table and not sockets) or len(set(sockets)) != len(sockets):
+        raise GateRunError(f"kinds.{kind}.sockets must be a non-empty list of distinct paths "
+                           "(leave it out for none)")
+    for item in sockets:
+        _plain_path(item, f"kinds.{kind}.sockets")
+        if item.count("/") < 2:
+            raise GateRunError(f"kinds.{kind}.sockets: {item} names a top directory, not a "
+                               "socket")
+    return KindSpec(tuple(argv), frozenset(slots), tuple(network), tuple(sockets))
 
 
 @dataclass(frozen=True)
@@ -468,6 +500,11 @@ def parse_config(data: bytes) -> Config:
             _plain_path(item, key)
     if not table["path"]:
         raise GateRunError("path must name at least one directory")
+    for item in table["path"]:
+        # /run is an empty file system in each service, and only a store
+        # path cannot change in place.
+        if _STORE_DIR.fullmatch(item) is None:
+            raise GateRunError(f"path: {item} is not a directory in /nix/store")
     if not table["kinds"]:
         raise GateRunError(f"kinds must define some of {', '.join(COMMAND_KINDS)}")
     kinds = {kind: _parse_kind(kind, spec) for kind, spec in table["kinds"].items()}
@@ -475,7 +512,7 @@ def parse_config(data: bytes) -> Config:
     kinds["canary"] = KindSpec(
         (str(Path(table["env_program"]).parent / "printf"), "%s\\n", *CANARY_WORDS),
         frozenset(), ())
-    return Config(
+    config = Config(
         gate_user=table["gate_user"], gate_group=table["gate_group"],
         gate_uid=table["gate_uid"], gate_gid=table["gate_gid"], queue_uid=table["queue_uid"],
         **{key: Path(table[key]) for key in _PATH_KEYS},
@@ -484,6 +521,20 @@ def parse_config(data: bytes) -> Config:
         nix_daemon=table["nix_daemon"],
         gate_timeout_seconds=table["gate_timeout_seconds"],
         gate_memory_max=table["gate_memory_max"])
+    # A kind never names what the queue protects, or the nix daemon's
+    # socket, which only nix_daemon opens (for every kind at once).
+    closed = [*protected_paths(config), *unwritable_paths(config), NIX_DAEMON_SOCKET]
+    for kind, spec in kinds.items():
+        for item in spec.sockets:
+            if any(_under(item, path) for path in closed):
+                raise GateRunError(f"kinds.{kind}.sockets: {item} is something the queue "
+                                   "protects, or the nix daemon's socket")
+    return config
+
+
+def _under(path: str, top: str) -> bool:
+    """Whether ``path`` is ``top`` or below it, by whole components."""
+    return path == top or path.startswith(top.rstrip("/") + "/")
 
 
 # --- The commands file ----------------------------------------------------
@@ -607,6 +658,10 @@ class Host:
     #: The host's POSIX shared-memory folder, which the runner sweeps of
     #: the gate user's entries before each command.
     shm_dir: Path = Path("/dev/shm")
+    #: Every network namespace's Unix socket table (:func:`unix_socket_tables`).
+    socket_tables: Callable[[], list[bytes]] = None  # type: ignore[assignment]
+    #: What the sandbox hides from every service but the probe.
+    hidden_roots: tuple[str, ...] = SANDBOX_HIDDEN
     #: Reads at most that many bytes of the runner's standard input (the
     #: pre-push hook's, through sudo).
     read_input: Callable[[int], bytes] = None  # type: ignore[assignment]
@@ -623,6 +678,9 @@ class Host:
             self.user_name = _user_name
         if self.group_members is None:
             self.group_members = _group_members
+        if self.socket_tables is None:
+            proc = self.proc
+            self.socket_tables = lambda: unix_socket_tables(proc)
 
     def on_disk(self, uid: int) -> int:
         return self.uid_map.get(uid, uid)
@@ -666,6 +724,118 @@ def _group_members(group: str) -> set:
         return set()
     return set(entry.gr_mem) | {user.pw_name for user in pwd.getpwall()
                                 if user.pw_gid == entry.gr_gid}
+
+
+def unix_socket_tables(proc: Path) -> list[bytes]:
+    """``/proc/<pid>/net/unix`` once for each network namespace a process
+    is in: each namespace lists only its own sockets, and a socket bound in
+    any of them may have a path the gate sees. A process gone while it is
+    read is passed over; its namespace is read through another."""
+    tables, seen = [], set()
+    try:
+        entries = sorted((e for e in os.listdir(proc) if e.isdigit()), key=int)
+    except OSError as error:
+        raise GateRunError(f"cannot list {proc}: {error}") from error
+    for pid in entries:
+        try:
+            namespace = os.readlink(proc / pid / "ns" / "net")
+        except OSError:
+            continue
+        if namespace in seen:
+            continue
+        try:
+            with open(proc / pid / "net" / "unix", "rb") as table:
+                data = table.read()
+        except OSError:
+            continue
+        seen.add(namespace)
+        tables.append(data)
+    return tables
+
+
+def unix_socket_paths(tables: list[bytes]) -> list[str]:
+    """The path of every bound path socket in ``tables``, read strictly:
+    each line as the kernel writes it, or the table refuses. Abstract
+    names ("@...") and unbound sockets have no path (the exec program's
+    Landlock scope covers the abstract ones).
+
+    A path holding a newline splits its line; the rest is no line of the
+    kernel's form, so such a table refuses rather than hides it.
+
+    Raises:
+        GateRunError: a line not of the kernel's form, or a relative path
+            (bound relative to a directory the table does not say).
+    """
+    if not tables:
+        raise GateRunError("no Unix socket table could be read")
+    paths = []
+    for data in tables:
+        if not data.endswith(b"\n"):
+            raise GateRunError("a Unix socket table does not end with a newline")
+        lines = data[:-1].split(b"\n")
+        if not lines[0].startswith(b"Num "):
+            raise GateRunError("a Unix socket table has no header")
+        for line in lines[1:]:
+            match = _UNIX_LINE.fullmatch(line)
+            if match is None:
+                raise GateRunError(f"a Unix socket table line is not the kernel's: {line[:120]!r}")
+            name = match.group(1)
+            if name is None or name.startswith(b"@"):
+                continue
+            path = os.fsdecode(name)
+            if not path.startswith("/"):
+                raise GateRunError(f"a Unix socket is bound at a relative path, {path!r}: "
+                                   "where it is cannot be told")
+            paths.append(path)
+    return paths
+
+
+def exposed_sockets(config: Config, kind: str, paths: list[str],
+                    hidden_roots: tuple[str, ...]) -> list[str]:
+    """The sockets of ``paths`` that a command of ``kind`` could reach and
+    its configuration does not allow: each judged where it really is (its
+    path resolved as root sees it), passed over when it is no socket now,
+    and allowed when it is under what the service hides
+    (``hidden_roots``, its ``InaccessiblePaths=``), under the gate root
+    (the gate's own), named by the kind, or the nix daemon's when the gate
+    builds through it."""
+    def real(path: str) -> str:
+        return os.path.realpath(path)
+
+    hidden = [*hidden_roots, str(config.gate_root),
+              *(item.lstrip("-") for item in service_inaccessible(config, kind))]
+    hidden += [real(item) for item in hidden]
+    named = set(config.kinds[kind].sockets)
+    if config.nix_daemon:
+        named.add(NIX_DAEMON_SOCKET + "/socket")
+    named |= {real(item) for item in named}
+    exposed = []
+    for path in paths:
+        where = real(path)
+        try:
+            if not stat.S_ISSOCK(os.lstat(where).st_mode):
+                continue
+        except OSError:
+            continue
+        if where in named or any(_under(where, top) for top in hidden):
+            continue
+        if where not in exposed:
+            exposed.append(where)
+    return exposed
+
+
+def sweep_sockets(config: Config, kind: str, host: Host) -> None:
+    """Refuse the command unless every Unix socket bound on the host that
+    it could see is hidden from it or named by its kind (:func:`exposed_sockets`).
+
+    Raises:
+        GateRunError: naming each socket, or the table that cannot be read.
+    """
+    exposed = exposed_sockets(config, kind, unix_socket_paths(host.socket_tables()),
+                              host.hidden_roots)
+    if exposed:
+        raise GateRunError(f"the gate could reach these Unix sockets: {', '.join(exposed)} "
+                           f"(add each to inaccessible, or name it in kinds.{kind}.sockets)")
 
 
 def sweep_shm(config: Config, host: Host) -> list[str]:
@@ -1086,19 +1256,48 @@ def unwritable_paths(config: Config) -> list[str]:
 
 
 def inaccessible_paths(config: Config) -> list[str]:
-    """What the sandbox hides from the gate: the protected paths, the ones
-    it must not write (:func:`unwritable_paths`), the nix
-    daemon's socket unless the gate builds through it, and the host's
-    sockets (:data:`HOST_SOCKETS`, each optional). Those sockets are open
-    to every user by design, so only the sandbox keeps the gate from them,
-    and the probe never asks about them. A gate that builds through the
-    nix daemon can reach the network through fixed-output builds: turning
-    ``nix_daemon`` on grants that."""
+    """What the sandbox hides from every command: the protected paths, the
+    ones it must not write (:func:`unwritable_paths`), and the nix daemon's
+    socket unless the gate builds through it, and its garbage collector's
+    socket always (optional: a host may have none). A gate that builds through
+    the nix daemon can reach the network through fixed-output builds:
+    turning ``nix_daemon`` on grants that. (What is under :data:`RUN` is
+    hidden by the empty ``/run``; :func:`service_inaccessible` leaves it
+    out of the service's list.)"""
     paths = protected_paths(config)
     paths += [path for path in unwritable_paths(config) if path not in paths]
     if not config.nix_daemon and NIX_DAEMON_SOCKET not in paths:
         paths.append(NIX_DAEMON_SOCKET)
-    return paths + [f"-{path}" for path in HOST_SOCKETS if path not in paths]
+    if NIX_GC_SOCKET not in paths:
+        paths.append(f"-{NIX_GC_SOCKET}")
+    return paths
+
+
+def _under_run(path: str) -> bool:
+    return _under(path, RUN)
+
+
+def service_inaccessible(config: Config, kind: str | None) -> list[str]:
+    """The service's ``InaccessiblePaths=``: :func:`inaccessible_paths`
+    without what is under ``/run`` (not there: the empty ``/run`` would
+    make a listed path a missing one, which fails the service), and every
+    other kind's sockets outside ``/run``, each optional (a leading ``-``):
+    a socket one kind may reach is hidden from the rest."""
+    paths = [path for path in inaccessible_paths(config) if not _under_run(path)]
+    own = set(config.kinds[kind].sockets) if kind is not None else set()
+    for other, spec in config.kinds.items():
+        for item in spec.sockets:
+            if item not in own and not _under_run(item) and f"-{item}" not in paths:
+                paths.append(f"-{item}")
+    return paths
+
+
+def run_sockets(config: Config, kind: str | None) -> list[str]:
+    """The kind's sockets under ``/run``, bound read-only into its empty
+    ``/run`` (a socket on a read-only mount still connects)."""
+    if kind is None:
+        return []
+    return [item for item in config.kinds[kind].sockets if _under_run(item)]
 
 
 def service_argv(config: Config, command_id: str, arguments: Path | None,
@@ -1154,6 +1353,12 @@ def service_argv(config: Config, command_id: str, arguments: Path | None,
         # where any user can leave files and sockets: each service gets an
         # empty one of its own instead.
         "TemporaryFileSystem=/dev/shm",
+        # The host's /run (nscd, resolved, the system bus, every daemon's
+        # socket) is replaced by an empty one; the kind's sockets there are
+        # bound back. The probe asks the plain permissions instead.
+        None if probe else f"TemporaryFileSystem={RUN}",
+        f"BindReadOnlyPaths={' '.join(run_sockets(config, kind))}"
+        if not probe and run_sockets(config, kind) else None,
         "ProtectKernelTunables=yes",
         "ProtectKernelModules=yes",
         "ProtectKernelLogs=yes",
@@ -1173,7 +1378,7 @@ def service_argv(config: Config, command_id: str, arguments: Path | None,
         # ProtectSystem=strict. No netlink, no packet sockets.
         "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6" if network
         else "RestrictAddressFamilies=AF_UNIX",
-        None if probe else f"InaccessiblePaths={' '.join(inaccessible_paths(config))}",
+        None if probe else f"InaccessiblePaths={' '.join(service_inaccessible(config, kind))}",
         f"ReadOnlyPaths={' '.join(config.read_only)}" if config.read_only and not probe
         else None,
         None if probe else
@@ -1196,7 +1401,7 @@ def service_argv(config: Config, command_id: str, arguments: Path | None,
     else:
         argv += [str(config.exec_program), str(arguments), command_id]
     lists = ("InaccessiblePaths=", "ReadOnlyPaths=", "RestrictAddressFamilies=",
-             "IPAddressAllow=", "ExecStartPre=")
+             "IPAddressAllow=", "ExecStartPre=", "BindReadOnlyPaths=")
     for token in argv:
         # A list property is space-separated on purpose; everything else is
         # one plain word (CapabilityBoundingSet= is empty on purpose).
@@ -1481,6 +1686,9 @@ def _execute(config: Config, command_id: str, tip: str, nonce: str, host: Host) 
                            "disable-linger it)")
     result = Outcome("refused", None)
     try:
+        if command.kind != "probe":
+            # The probe runs without the file-system narrowing, on purpose.
+            sweep_sockets(config, command.kind, host)
         swept = sweep_shm(config, host)
         if swept:
             print(f"gaterun: removed the gate user's {', '.join(sorted(swept))} from "

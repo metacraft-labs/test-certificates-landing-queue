@@ -23,6 +23,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -65,7 +66,7 @@ def config_text(root: Path, **changes) -> str:
         "ssl_cert_file": "/etc/ssl/certs/ca-certificates.crt",
         "signing_key": f"{root}/state/keys/signing",
         "pinned_git_config": f"{root}/etc/gitconfig",
-        "path": ["/run/current-system/sw/bin"],
+        "path": [f"{STORE}-coreutils-9.5/bin"],
         "inaccessible": [f"{root}/queue-home"],
         "read_only": [f"{root}/checkout"],
         "kinds": KINDS,
@@ -115,7 +116,9 @@ class Fixture(unittest.TestCase):
                          uid_map={GATE_UID: ME, QUEUE_UID: ME},
                          linger_dir=self.root / "linger", lock_dir=self.root / "run",
                          run_nix=self.run_nix, user_name=self.user_name,
-                         group_members=self.group_members, shm_dir=self.root / "shm")
+                         group_members=self.group_members, shm_dir=self.root / "shm",
+                         # No socket bound anywhere (SocketSweepTest gives some).
+                         socket_tables=lambda: [unix_table()])
         self.shm_seen: list[list[str]] = []
         # The nix daemon's answers: as each uid, and the configuration.
         self.nix_trusted = {GATE_UID: b'{"trusted":false,"url":"daemon"}',
@@ -215,8 +218,9 @@ class ConfigFormatTest(unittest.TestCase):
         "env_program": str, "systemd_run": str, "ssl_cert_file": str, "signing_key": str,
         "pinned_git_config": str, "path": list, "inaccessible": list, "read_only": list, "kinds": dict,
     }
-    #: A kind's own table.
-    DOCUMENTED_KIND = {"argv", "network"}
+    #: A kind's own table; ``sockets`` may be left out (none).
+    DOCUMENTED_KIND = {"argv", "network", "sockets"}
+    DOCUMENTED_KIND_OPTIONAL = {"sockets"}
 
     def test_the_schema_names_the_implementation_that_parses_it(self) -> None:
         self.assertEqual(gaterun.SCHEMA, "test-certificates-landing-queue.gate-run.v1")
@@ -226,6 +230,7 @@ class ConfigFormatTest(unittest.TestCase):
 
     def test_a_kind_holds_exactly_the_documented_keys(self) -> None:
         self.assertEqual(set(gaterun._KIND_KEYS), self.DOCUMENTED_KIND)
+        self.assertEqual(set(gaterun._KIND_OPTIONAL), self.DOCUMENTED_KIND_OPTIONAL)
 
 
 class ConfigTest(unittest.TestCase):
@@ -272,6 +277,41 @@ class ConfigTest(unittest.TestCase):
                 value = [bad] if key == "inaccessible" else bad
                 with self.subTest(bad=bad, key=key), self.assertRaises(GateRunError):
                     self.parse(**{key: value})
+
+    def test_the_path_is_store_directories_only(self) -> None:
+        # /run is an empty file system in each service: a PATH entry there
+        # (or anywhere outside the store) would be missing or changeable.
+        for bad in (["/run/current-system/sw/bin"], ["/usr/bin"], ["/nix/store"],
+                    [f"{STORE}-coreutils-9.5/bin", "/bin"], ["/nix/var/nix/profiles/x/bin"]):
+            with self.subTest(path=bad), self.assertRaises(GateRunError) as caught:
+                self.parse(path=bad)
+            self.assertIn("path", str(caught.exception))
+        self.assertEqual(self.parse(path=[f"{STORE}-git-2.47/bin", f"{STORE}-coreutils-9.5/bin"])
+                         .path, (f"{STORE}-git-2.47/bin", f"{STORE}-coreutils-9.5/bin"))
+
+    def test_a_kind_may_name_its_sockets(self) -> None:
+        kinds = {"check": {"argv": [STEP], "network": [],
+                           "sockets": ["/run/nscd/socket", "/var/lib/svc/api.sock"]}}
+        self.assertEqual(self.parse(kinds=kinds).kinds["check"].sockets,
+                         ("/run/nscd/socket", "/var/lib/svc/api.sock"))
+        self.assertEqual(self.parse().kinds["check"].sockets, ())
+        for bad in ("relative.sock", "/run/a b", "/run/$x", "/run/../etc/x", "/", "/run",
+                    "/var/lib/lq/state/x.sock", "/var/lib/lq/queue-home/agent.sock",
+                    f"/run/user/{QUEUE_UID}/bus", "/var/lib/lq/state/keys/signing",
+                    "/nix/var/nix/daemon-socket/socket"):
+            with self.subTest(socket=bad), self.assertRaises(GateRunError) as caught:
+                self.parse(kinds={"check": {"argv": [STEP], "network": [], "sockets": [bad]}})
+            self.assertIn("sockets", str(caught.exception))
+        for bad in ("/run/x.sock", ["/run/x", 1], [], ["/run/x", "/run/x"]):
+            with self.subTest(value=bad), self.assertRaises(GateRunError):
+                self.parse(kinds={"check": {"argv": [STEP], "network": [], "sockets": bad}})
+
+    def test_the_nix_daemon_socket_is_the_switch_s_never_a_kind_s(self) -> None:
+        # Reaching the daemon grants the network through fixed-output
+        # builds: only nix_daemon turns that on, for every kind at once.
+        with self.assertRaises(GateRunError):
+            self.parse(kinds={"check": {"argv": [STEP], "network": [],
+                                        "sockets": ["/nix/var/nix/daemon-socket/socket"]}})
 
     def test_identities(self) -> None:
         for changes in ({"gate_uid": QUEUE_UID}, {"gate_uid": 0}, {"queue_uid": 0},
@@ -500,16 +540,71 @@ class ServiceArgvTest(Fixture):
         self.assertNotIn(gaterun.NIX_DAEMON_SOCKET, inaccessible)
         self.assertIn(f"{self.root}/state/keys/signing", inaccessible)
 
-    def test_the_host_s_sockets_are_hidden_from_every_command(self) -> None:
+    def socket_config(self):
+        kinds = dict(KINDS)
+        kinds["check"] = {**KINDS["check"], "sockets": ["/run/nscd/socket", "/srv/api/api.sock"]}
+        kinds["pre-push"] = {**KINDS["pre-push"], "sockets": ["/var/lib/agent/agent.sock"]}
+        return gaterun.parse_config(config_text(self.root, kinds=kinds).encode())
+
+    def listed(self, properties: list[str], name: str) -> list[str]:
+        values = [p.split("=", 1)[1] for p in properties if p.startswith(name + "=")]
+        return [word for value in values for word in value.split(" ") if word]
+
+    def test_run_is_empty_but_for_the_kind_s_sockets(self) -> None:
         # nscd and resolved would carry name lookups off the host, the
-        # system bus reaches privileged services: none is the gate's.
-        for kind in ("check", "pre-push"):
-            inaccessible = [p for p in self.properties(self.argv(kind=kind))
-                            if p.startswith("InaccessiblePaths=")][0].split("=", 1)[1].split(" ")
-            for path in ("/run/nscd", "/run/systemd/resolve", "/run/dbus"):
-                self.assertIn(f"-{path}", inaccessible, kind)
-        # The probe asks about what the queue protects, not about these.
-        self.assertFalse(set(gaterun.HOST_SOCKETS) & set(gaterun.protected_paths(self.config)))
+        # system bus reaches privileged services: under /run, only what
+        # the kind's configuration names is there.
+        config = self.socket_config()
+        for kind, bound in (("check", ["/run/nscd/socket"]), ("pre-push", []),
+                            ("prepare", []), ("canary", [])):
+            with self.subTest(kind=kind):
+                properties = self.properties(self.argv(config, kind=kind))
+                self.assertIn("/run", self.listed(properties, "TemporaryFileSystem"))
+                self.assertEqual(self.listed(properties, "BindReadOnlyPaths"), bound)
+        reset = self.properties(self.argv(config, arguments=None))
+        self.assertIn("/run", self.listed(reset, "TemporaryFileSystem"))
+        self.assertEqual(self.listed(reset, "BindReadOnlyPaths"), [])
+
+    def test_a_socket_elsewhere_is_hidden_from_every_kind_but_its_own(self) -> None:
+        config = self.socket_config()
+        expected = {"check": {"-/var/lib/agent/agent.sock"},
+                    "pre-push": {"-/srv/api/api.sock"},
+                    "prepare": {"-/srv/api/api.sock", "-/var/lib/agent/agent.sock"}}
+        for kind, hidden in expected.items():
+            with self.subTest(kind=kind):
+                inaccessible = set(self.listed(self.properties(self.argv(config, kind=kind)),
+                                               "InaccessiblePaths"))
+                self.assertEqual(inaccessible & {"-/srv/api/api.sock",
+                                                 "-/var/lib/agent/agent.sock",
+                                                 "/srv/api/api.sock",
+                                                 "/var/lib/agent/agent.sock"}, hidden)
+
+    def test_the_nix_gc_socket_is_hidden_from_every_command(self) -> None:
+        # The gate builds, when it does, through the daemon's socket; the
+        # garbage collector's is never its own.
+        for nix_daemon in (False, True):
+            config = gaterun.parse_config(config_text(self.root, nix_daemon=nix_daemon).encode())
+            for kind in ("check", "pre-push", "canary"):
+                with self.subTest(nix_daemon=nix_daemon, kind=kind):
+                    self.assertIn(f"-{gaterun.NIX_GC_SOCKET}", self.listed(
+                        self.properties(self.argv(config, kind=kind)), "InaccessiblePaths"))
+        self.assertEqual(gaterun.NIX_GC_SOCKET, "/nix/var/nix/gc-socket")
+
+    def test_nothing_under_run_is_listed_on_top_of_the_empty_run(self) -> None:
+        # /run/user/<queue uid> is protected, but it is not in the empty
+        # /run: listing it there would fail every service on a missing path.
+        for kind in ("check", "pre-push", "canary"):
+            inaccessible = self.listed(self.properties(self.argv(kind=kind)), "InaccessiblePaths")
+            self.assertTrue(inaccessible)
+            self.assertFalse([p for p in inaccessible if p.lstrip("-").startswith("/run/")],
+                             inaccessible)
+        self.assertIn(f"/run/user/{QUEUE_UID}", gaterun.protected_paths(self.config))
+
+    def test_the_probe_sees_the_host_s_run(self) -> None:
+        # The probe asks the plain permissions, which an empty /run hides.
+        properties = self.properties(self.argv(kind="probe"))
+        self.assertNotIn("/run", self.listed(properties, "TemporaryFileSystem"))
+        self.assertEqual(self.listed(properties, "BindReadOnlyPaths"), [])
 
     def test_the_environment_is_built_from_nothing(self) -> None:
         argv = self.argv()
@@ -1121,6 +1216,199 @@ class ExecuteTest(Fixture):
 
 REFS = (b"refs/heads/main " + b"a" * 40 + b" refs/heads/main " + b"b" * 40 + b"\n"
         b"refs/tags/v1 " + b"c" * 40 + b" refs/tags/v1 " + b"0" * 40 + b"\n")
+
+
+def unix_table(*paths: str) -> bytes:
+    """/proc/net/unix as the kernel writes it: a header, then one line per
+    socket, its path last when it has one (an abstract name starts "@")."""
+    lines = [b"Num       RefCount Protocol Flags    Type St Inode Path\n"]
+    for number, path in enumerate(paths):
+        line = f"{number:016x}: 00000002 00000000 00010000 0001 01 {1000 + number}"
+        lines.append((line + (f" {path}" if path else "") + "\n").encode())
+    return b"".join(lines)
+
+
+class SocketSweepTest(Fixture):
+    """Before each command (the probe's aside), root lists every bound Unix
+    socket of the host, in every network namespace, and refuses unless each
+    the gate could see is hidden from the command or named by its kind.
+    Real sockets on the real file system; the socket tables are given."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        # The fixture lives under the temporary directory, which the
+        # sandbox hides: the hidden roots here are the fixture's own.
+        self.host.hidden_roots = (f"{self.root}/run", f"{self.root}/home")
+        self.tables = [unix_table()]
+        self.host.socket_tables = lambda: list(self.tables)
+        for name in ("srv", "home", "queue-home"):
+            (self.root / name).mkdir(exist_ok=True)
+
+    def bind(self, path: Path) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        listening = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(listening.close)
+        listening.bind(str(path))
+        return path
+
+    def outcome(self, kind: str = "check", config=None) -> str:
+        self.commands(kind=kind)
+        if kind == "pre-push":
+            self.host.read_input = lambda limit: b""
+        return gaterun.execute(config or self.config, ID, self.host).outcome
+
+    def with_sockets(self, **kinds_sockets):
+        kinds = {kind: dict(spec) for kind, spec in KINDS.items()}
+        for kind, sockets in kinds_sockets.items():
+            kinds[kind.replace("_", "-")]["sockets"] = sockets
+        return gaterun.parse_config(config_text(self.root, kinds=kinds).encode())
+
+    def test_a_socket_the_gate_could_reach_refuses_and_nothing_runs(self) -> None:
+        exposed = self.bind(self.root / "srv/api.sock")
+        self.tables = [unix_table(str(exposed))]
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(self.outcome(), "refused")
+        self.assertEqual(self.ran, [])
+        self.assertIn(str(exposed), stderr.getvalue())
+        self.assertIn("refused", self.verdict())
+
+    def test_control_with_no_socket_it_runs(self) -> None:
+        self.assertEqual(self.outcome(), "passed")
+        self.assertEqual(len(self.ran), 1)
+
+    def test_a_socket_the_kind_names_runs(self) -> None:
+        named = self.bind(self.root / "srv/api.sock")
+        self.tables = [unix_table(str(named))]
+        self.assertEqual(self.outcome(config=self.with_sockets(check=[str(named)])), "passed")
+
+    def test_a_socket_another_kind_names_is_hidden_from_this_one(self) -> None:
+        named = self.bind(self.root / "srv/api.sock")
+        self.tables = [unix_table(str(named))]
+        config = self.with_sockets(pre_push=[str(named)])
+        self.assertEqual(self.outcome(config=config), "passed")
+        self.assertIn(f"-{named}", gaterun.service_inaccessible(config, "check"))
+
+    def test_a_socket_under_a_hidden_path_runs(self) -> None:
+        for path in (self.root / "queue-home/agent.sock", self.root / "home/u/x.sock",
+                     self.root / "run/dbus/system_bus_socket"):
+            with self.subTest(path=path):
+                self.tables = [unix_table(str(self.bind(path)))]
+                self.ran.clear()
+                self.assertEqual(self.outcome(), "passed")
+                (self.root / "exchange/verdict" / ID).unlink()
+
+    def test_a_socket_is_judged_where_it_really_is(self) -> None:
+        # Bound through a link: the gate reaches it at its real place.
+        real = self.bind(self.root / "srv/real/api.sock")
+        (self.root / "srv/link").symlink_to(self.root / "srv/real")
+        self.tables = [unix_table(f"{self.root}/srv/link/api.sock")]
+        self.assertEqual(self.outcome(), "refused")
+        self.assertEqual(self.ran, [])
+        # And a link into a hidden path is hidden.
+        (self.root / "exchange/verdict" / ID).unlink()
+        hidden = self.bind(self.root / "queue-home/agent.sock")
+        (self.root / "srv/into-home").symlink_to(self.root / "queue-home")
+        self.tables = [unix_table(f"{self.root}/srv/into-home/agent.sock")]
+        self.assertEqual(self.outcome(), "passed")
+        self.assertTrue(real.exists() and hidden.exists())
+
+    def test_every_network_namespace_s_table_is_read(self) -> None:
+        exposed = self.bind(self.root / "srv/api.sock")
+        self.tables = [unix_table(), unix_table(str(exposed))]
+        self.assertEqual(self.outcome(), "refused")
+
+    def test_what_is_no_reachable_socket_is_passed_over(self) -> None:
+        # Abstract and unnamed sockets (the Landlock scope's), a path gone
+        # or a file that is no socket now, and the gate root (the gate's own).
+        (self.root / "srv/plain").write_text("x")
+        own = self.bind(self.root / "gate/attempt/work/own.sock")
+        self.tables = [unix_table("@/tmp/.X11-unix/X0", "", f"{self.root}/srv/gone.sock",
+                                  f"{self.root}/srv/plain", str(own))]
+        self.assertEqual(self.outcome(), "passed")
+
+    def test_a_table_not_as_the_kernel_writes_it_refuses(self) -> None:
+        good = unix_table(f"{self.root}/srv/gone.sock")
+        for bad in (good + b"/srv/continued\n",                     # a path's newline
+                    good.replace(b": 00000002", b":00000002"),
+                    good + b"0000000000000000: 00000002\n",
+                    good + b"0000000000000000: 00000002 00000000 00010000 0001 01 7 rel.sock\n",
+                    good[:-1]):                                     # no final newline
+            with self.subTest(bad=bad[-40:]):
+                self.tables = [bad]
+                self.ran.clear()
+                self.assertEqual(self.outcome(), "refused")
+                self.assertEqual(self.ran, [])
+                (self.root / "exchange/verdict" / ID).unlink()
+
+    def test_the_nix_sockets_are_judged_as_the_service_hides_them(self) -> None:
+        # Paths outside the fixture: judged by name, never bound here.
+        config = self.config
+        self.assertEqual(gaterun.exposed_sockets(config, "check", [], ()), [])
+        hidden = [p.lstrip("-") for p in gaterun.service_inaccessible(config, "check")]
+        self.assertIn(gaterun.NIX_GC_SOCKET, hidden)
+        self.assertIn(gaterun.NIX_DAEMON_SOCKET, hidden)
+
+    def test_the_probe_is_not_swept(self) -> None:
+        # The probe runs without the file-system narrowing on purpose.
+        exposed = self.bind(self.root / "srv/api.sock")
+        self.tables = [unix_table(str(exposed))]
+        self.commands(kind="probe")
+        self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "passed")
+
+    def test_the_canary_and_pre_push_are_swept(self) -> None:
+        exposed = self.bind(self.root / "srv/api.sock")
+        self.tables = [unix_table(str(exposed))]
+        for kind in ("canary", "pre-push", "prepare"):
+            with self.subTest(kind=kind):
+                self.ran.clear()
+                self.assertEqual(self.outcome(kind=kind), "refused")
+                self.assertEqual(self.ran, [])
+                (self.root / "exchange/verdict" / ID).unlink()
+
+    def test_the_sandbox_s_hidden_roots_are_the_documented_ones(self) -> None:
+        self.assertEqual(set(gaterun.SANDBOX_HIDDEN),
+                         {"/run", "/tmp", "/var/tmp", "/dev", "/proc", "/sys", "/home",
+                          "/root", "/nix/store"})
+        self.assertEqual(Host().hidden_roots, gaterun.SANDBOX_HIDDEN)
+
+
+class SocketTablesTest(unittest.TestCase):
+    """The default table reader: one /proc/<pid>/net/unix per network
+    namespace, on a /proc laid out as the kernel lays it out."""
+
+    def setUp(self) -> None:
+        base = Path(os.environ.get("TMPDIR") or tempfile.gettempdir())
+        self.proc = Path(tempfile.mkdtemp(prefix="gaterun-proc-", dir=base))
+        self.addCleanup(shutil.rmtree, self.proc, True)
+
+    def process(self, pid: int, namespace: int | None, table: bytes | None) -> None:
+        (self.proc / str(pid) / "ns").mkdir(parents=True)
+        (self.proc / str(pid) / "net").mkdir()
+        if namespace is not None:
+            (self.proc / str(pid) / "ns/net").symlink_to(f"net:[{namespace}]")
+        if table is not None:
+            (self.proc / str(pid) / "net/unix").write_bytes(table)
+
+    def test_one_table_per_namespace(self) -> None:
+        self.process(1, 100, unix_table("/a"))
+        self.process(2, 100, unix_table("/b"))      # the same namespace: not read again
+        self.process(3, 200, unix_table("/c"))
+        self.process(4, 300, None)                   # gone while read: the next of 300
+        self.process(5, 300, unix_table("/e"))
+        self.process(6, None, unix_table("/f"))      # gone before its namespace is read
+        (self.proc / "self").mkdir()                 # not a process
+        tables = gaterun.unix_socket_tables(self.proc)
+        self.assertEqual(sorted(tables), sorted([unix_table("/a"), unix_table("/c"),
+                                                 unix_table("/e")]))
+
+    def test_the_real_proc_gives_this_process_s_namespace(self) -> None:
+        tables = gaterun.unix_socket_tables(Path("/proc"))
+        self.assertTrue(tables)
+        own = Path("/proc/self/net/unix").read_bytes()
+        self.assertTrue(all(t.startswith(b"Num ") for t in tables))
+        self.assertTrue(own.startswith(b"Num "))
+        gaterun.unix_socket_paths(tables)  # the host's tables parse
 
 
 class RefsTest(Fixture):

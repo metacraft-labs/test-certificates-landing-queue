@@ -31,7 +31,9 @@ ssl_cert_file = "/etc/ssl/certs/ca-certificates.crt"
 signing_key = "/var/lib/landing-queue/main/keys/signing"
 # The queue's pinned global git configuration (its --pinned-git-config).
 pinned_git_config = "/etc/landing-queue/gitconfig"
-path = ["/run/current-system/sw/bin"]
+# The services' PATH: directories in /nix/store only. /run is an empty
+# file system in each service, so /run/current-system would not be there.
+path = ["/nix/store/<hash>-git-<version>/bin", "/nix/store/<hash>-coreutils-<version>/bin"]
 # What else the gate may neither read nor write: the queue's home, hold
 # repository, record store and instance file, and every local daemon
 # socket the gate does not need.
@@ -52,6 +54,14 @@ read_only = ["/var/lib/landing-queue/checkouts/main"]
 # - pre-push (verify-only): empty, unless a measured run shows it must
 #   fetch; then exactly the remote's (or substituter's) prefixes, each
 #   named in a comment, with the measurement recorded beside it.
+#
+# sockets (optional, none when left out): the host's Unix sockets the kind
+# may reach, by path. Each service gets an empty /run; a socket named under
+# /run is bound into it, read-only. Before each command the runner, as
+# root, looks for every other socket the gate could see (outside
+# /nix/store, /proc, /sys and /dev) and refuses unless each is hidden by
+# `inaccessible` or named by a kind. A socket of the queue's, or the nix
+# daemon's (which only nix_daemon opens), is never a kind's.
 [kinds.prepare]
 argv = ["/nix/store/<hash>-landing-queue/bin/gate-prepare", "{tip}"]
 network = []

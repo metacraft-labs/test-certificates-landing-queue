@@ -41,6 +41,24 @@ let
   okProgram = pkgs.writeText "ok.py" "import sys\nsys.exit(0)\n";
   attackProgram = pkgs.writeText "attack.py" (builtins.readFile ./attack.py);
   netProgram = pkgs.writeText "netcheck.py" (builtins.readFile ./netcheck.py);
+  # The host's sockets the network check expects: one the pre-push kind
+  # names, bound into its empty /run, and an abstract one no kind reaches.
+  allowedSocket = "/run/lq-test/allowed.sock";
+  socketFixtures = pkgs.writeText "socket-fixtures.py" ''
+    import os, socket, threading
+    os.makedirs("/run/lq-test", exist_ok=True)
+    def serve(address, mode=None):
+        listening = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listening.bind(address)
+        if mode is not None:
+            os.chmod(address, mode)
+        listening.listen(16)
+        while True:
+            connection, _ = listening.accept()
+            connection.close()
+    threading.Thread(target=serve, args=(b"\0lq-host-abstract",), daemon=True).start()
+    serve("${allowedSocket}", 0o666)
+  '';
   leftoverProgram = pkgs.writeShellScript "leftover.sh" ''
     # A double fork into a new session: the classic way to outlive a parent.
     ${pkgs.util-linux}/bin/setsid ${pkgs.coreutils}/bin/sleep 600 </dev/null >/dev/null 2>&1 &
@@ -113,6 +131,7 @@ let
     [kinds.pre-push]
     argv = ["${pythonBin}", "-I", "-S", "${netProgram}", "open"]
     network = ["${server}/32"]
+    sockets = ["${allowedSocket}"]
   '';
   configFile = pkgs.writeText "gate-run.toml" configText;
   configSha = builtins.hashString "sha256" configText;
@@ -249,6 +268,11 @@ pkgs.testers.runNixOSTest {
     '';
 
     # A local listener the network cases must not reach.
+    systemd.services.socket-fixtures = {
+      wantedBy = [ "multi-user.target" ];
+      serviceConfig.ExecStart = "${pythonBin} -I ${socketFixtures}";
+    };
+
     systemd.services.local-listener = {
       wantedBy = [ "multi-user.target" ];
       serviceConfig.ExecStart = "${pythonBin} -m http.server 8001 --bind 127.0.0.1";
@@ -322,6 +346,8 @@ pkgs.testers.runNixOSTest {
     server.wait_for_unit("listener.service")
     machine.wait_for_unit("multi-user.target")
     machine.wait_for_unit("local-listener.service")
+    machine.wait_for_unit("socket-fixtures.service")
+    machine.wait_until_succeeds("test -S ${allowedSocket}")
     # The queue's lingering user manager, which makes /run/user/991.
     machine.wait_for_unit("user@991.service")
 
@@ -791,10 +817,19 @@ pkgs.testers.runNixOSTest {
         machine.succeed(f"${pythonBin} -I -c \"{check}\"")
 
     with case("9", "network per kind"):
+        # Outside the sandbox the gate user reaches both host sockets
+        # (anti-vacuity for what netcheck.py finds closed or open).
+        status, out = as_gate("${pythonBin} -I -c \"import socket; "
+                              "socket.socket(socket.AF_UNIX).connect(b'\\\\0lq-host-abstract'); "
+                              "socket.socket(socket.AF_UNIX).connect('${allowedSocket}')\"")
+        expect("outside the sandbox both host sockets connect", status, 0, out)
         outcome, out = call("candidate-check")
         expect("a kind with no prefix reaches nothing", outcome, "passed", out)
+        expect("its /run is empty", "run=[]" in out, True, out)
         outcome, out = call("pre-push")
         expect("a kind with a prefix reaches only it", outcome, "passed", out)
+        expect("its /run holds only its socket", "run=['lq-test']" in out, True, out)
+        expect("the program ran (anti-vacuity)", "NET-DONE" in out, True, out)
 
     with case("10", "ptrace scope 0 refuses"):
         outcome, out = call("prepare")
@@ -813,5 +848,27 @@ pkgs.testers.runNixOSTest {
         line = machine.succeed(f"cat ${exchange}/verdict/{newest}")
         expect("its verdict is the canary's", " passed canary 0 " in line, True, line + verdicts)
         expect("no arguments file stays", machine.succeed("ls -A ${exchange}/args").strip(), "")
+
+    with case("12", "sockets: one the gate could reach refuses the command"):
+        outcome, out = call("check")
+        expect("a check runs with no stray socket (positive control)", outcome, "passed", out)
+        machine.succeed(
+            "mkdir -p /srv/stray",
+            "${pythonBin} -I -c \"import os, socket; s = socket.socket(socket.AF_UNIX); "
+            "s.bind('/srv/stray/api.sock'); os.chmod('/srv/stray/api.sock', 0o666); s.listen(); "
+            "os.fork() or os.pause()\" >/dev/null 2>&1 &",
+            "for i in $(seq 50); do test -S /srv/stray/api.sock && break; sleep 0.1; done",
+            "test -S /srv/stray/api.sock")
+        status, out = as_gate("${pythonBin} -I -c \"import socket; "
+                              "socket.socket(socket.AF_UNIX).connect('/srv/stray/api.sock')\"")
+        expect("the gate user reaches it outside the sandbox (anti-vacuity)", status, 0, out)
+        outcome, out = call("check")
+        expect("the runner refuses the check", outcome, "refused", out)
+        expect("it names the socket", "/srv/stray/api.sock" in out, True, out)
+        outcome, out = call("canary")
+        expect("and the canary", outcome, "refused", out)
+        machine.succeed("pkill -f /srv/stray/api.sock || true", "rm -rf /srv/stray")
+        outcome, out = call("check")
+        expect("with it gone the check runs again", outcome, "passed", out)
   '';
 }
