@@ -2020,6 +2020,19 @@ class UnitShapesTest(FlagDriftTest):
             f"run \\\n    {flags}\n")
         self.drift_queue(unit).start()
 
+    def test_a_comment_ending_in_a_backslash_hides_no_setting(self) -> None:
+        # systemd drops a comment before joining lines (systemd.syntax(7)), so
+        # the reset after it applies and the unit runs no queue command.
+        unit = self.unit("", install_check=True)
+        dropins = Path(f"{unit}.d")
+        dropins.mkdir()
+        (dropins / "flags.conf").write_text(
+            "[Service]\nExecStart=\nExecStart=/usr/bin/env /p/python -m landing_queue.cli "
+            f"run {self.full_flags()}\n# a note \\\nExecStart=\n")
+        with self.assertRaises(ConfigError) as caught:
+            self.drift_queue(unit).start()
+        self.assertIn("does not run the queue's run command", str(caught.exception))
+
 
 class OpenPgpFormTest(PinnedGitConfigStartTest):
     def test_the_openpgp_form_refuses_this_queue_s_start(self) -> None:
@@ -2658,6 +2671,25 @@ class RootInstallUnitTest(PinnedGitConfigStartTest):
                          "[Service]\nnot a key line\n"):
                 with self.subTest(where=where, text=text):
                     self.refuses(with_text(where, text), "the install-check unit")
+
+    def test_the_key_list_reads_lines_as_systemd_does(self) -> None:
+        # systemd.syntax(7), as systemd-analyze verify reads these: a comment
+        # line is dropped before continuations are joined, so a backslash
+        # ending a comment continues nothing, and a comment inside a
+        # continued line is skipped; a doubled backslash is not a
+        # continuation. A key hidden from the list would still be set.
+        problem = run_module._check_unit_key_problem
+        for text in ("[Service]\n# a note \\\nBindReadOnlyPaths=/x:/etc\n",
+                     "[Service]\n; a note \\\nBindReadOnlyPaths=/x:/etc\n",
+                     "[Service]\n   # an indented note \\\nBindReadOnlyPaths=/x:/etc\n",
+                     "[Service]\nType=oneshot\\\\\nBindReadOnlyPaths=/x:/etc\n"):
+            with self.subTest(text=text):
+                self.assertIn("Service.BindReadOnlyPaths", problem(text) or "")
+        # A comment inside a continued line is skipped, and the line goes on.
+        self.assertIsNone(problem("[Service]\nExecStart=/a \\\n# between\n  /b\n"))
+        self.assertIsNone(problem("[Service]\nExecStart=/a \\\n; between\n  /b\n"))
+        # The joined line is one setting: the key after the comment is its value.
+        self.assertIsNone(problem("[Service]\nExecStart=/a \\\n# c\nBindPaths=/x\n"))
 
     def test_the_check_ran_for_this_start_and_passed(self) -> None:
         for prop, signature, value in (

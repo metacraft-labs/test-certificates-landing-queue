@@ -284,16 +284,45 @@ _CHECK_UNIT_KEYS = {"Unit": frozenset({"Description", "Documentation"}),
                                           "ExecStart"})}
 
 
+def _unit_lines(text: str) -> list[str]:
+    """A unit file's settings and section headers as systemd reads them
+    (systemd.syntax(7)), each stripped, comments and blank lines dropped.
+
+    A comment line (``#`` or ``;`` first, after leading space) is dropped
+    before continuations are joined, so a backslash ending a comment
+    continues nothing, and a comment inside a continued line is skipped. A
+    line ending in an odd number of backslashes continues on the next, the
+    last backslash read as a space; an even number is literal. Joining
+    first would let ``# note \\`` hide the setting on the next line,
+    which systemd still applies."""
+    lines: list[str] = []
+    pending: str | None = None
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if stripped.startswith(("#", ";")):
+            continue
+        if pending is None and not stripped:
+            continue
+        trailing = len(raw) - len(raw.rstrip("\\"))
+        if trailing % 2 == 1:
+            pending = (pending or "") + raw[:-1] + " "
+            continue
+        whole = ((pending or "") + raw).strip()
+        pending = None
+        if whole:
+            lines.append(whole)
+    if pending is not None and pending.strip():
+        lines.append(pending.strip())
+    return lines
+
+
 def _check_unit_key_problem(text: str) -> str | None:
     """What in a unit file's text the install-check unit may not have, or
     ``None``: a section other than [Unit] and [Service], a key outside
     :data:`_CHECK_UNIT_KEYS`, or a line that is neither (systemd.syntax(7):
     ``#`` and ``;`` start comments, a trailing backslash continues a line)."""
     section = None
-    for line in re.sub(r"\\\n[ \t]*", " ", text).splitlines():
-        line = line.strip()
-        if not line or line.startswith(("#", ";")):
-            continue
+    for line in _unit_lines(text):
         if line.startswith("[") and line.endswith("]"):
             section = line[1:-1]
             if section not in _CHECK_UNIT_KEYS:
@@ -1616,11 +1645,9 @@ class Queue:
         commands: list[str] = []
         pre_commands: list[str] = []
         for path in files:
-            # A line ending in a backslash continues on the next
-            # (systemd.syntax(7)).
-            text = re.sub(r"\\\n[ \t]*", " ", _trusted_unit_text(path, owners))
-            for line in text.splitlines():
-                line = line.strip()
+            # Read as systemd reads it (systemd.syntax(7)): comments
+            # dropped first, then continued lines joined.
+            for line in _unit_lines(_trusted_unit_text(path, owners)):
                 if line.startswith("ExecStartPre="):
                     value = line[len("ExecStartPre="):].strip()
                     pre_commands = [] if not value else pre_commands + [value]
