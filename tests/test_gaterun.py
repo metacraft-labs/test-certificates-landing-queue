@@ -141,8 +141,10 @@ class Fixture(unittest.TestCase):
     def group_members(self, group: str) -> set[str]:
         return self.groups.get(group, set())
 
-    def run_service(self, argv: list[str], timeout: int) -> int:
+    def run_service(self, argv: list[str], timeout: int, stdin: Path | None = None) -> int:
         self.ran.append(argv)
+        # What the service would read as its standard input.
+        self.stdin_seen = None if stdin is None else Path(stdin).read_bytes()
         # What the host's /dev/shm holds as each service starts.
         self.shm_seen.append(sorted(os.listdir(self.root / "shm")))
         if "--" in argv and str(self.config.reset_program) not in argv:
@@ -1115,6 +1117,100 @@ class ExecuteTest(Fixture):
         gaterun.prune(self.root / "exchange/verdict", 1200, self.host,
                       now=old.stat().st_ctime + 1201)
         self.assertFalse(old.exists())
+
+
+REFS = (b"refs/heads/main " + b"a" * 40 + b" refs/heads/main " + b"b" * 40 + b"\n"
+        b"refs/tags/v1 " + b"c" * 40 + b" refs/tags/v1 " + b"0" * 40 + b"\n")
+
+
+class RefsTest(Fixture):
+    """The pre-push hook's ref lines: read once by the runner, checked, and
+    given to the service, and only that kind's, as its standard input."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        (self.root / "exchange/refs").mkdir()
+        (self.root / "exchange/refs").chmod(0o711)
+        self.refs_input = REFS
+        self.reads: list[int] = []
+        self.host.read_input = self.read_input
+
+    def read_input(self, limit: int) -> bytes:
+        self.reads.append(limit)
+        return self.refs_input[:limit]
+
+    def test_the_pre_push_hook_gets_the_refs_as_its_input(self) -> None:
+        self.commands(kind="pre-push")
+        outcome = gaterun.execute(self.config, ID, self.host)
+        self.assertEqual(outcome.outcome, "passed")
+        self.assertEqual(self.stdin_seen, REFS)
+        self.assertEqual(len(self.reads), 1)
+        self.assertEqual(list((self.root / "exchange/refs").iterdir()), [])
+
+    def test_no_refs_is_an_empty_input(self) -> None:
+        self.refs_input = b""
+        self.commands(kind="pre-push")
+        self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "passed")
+        self.assertEqual(self.stdin_seen, b"")
+
+    def test_a_malformed_ref_line_refuses_and_runs_nothing(self) -> None:
+        good = b"refs/heads/a " + b"a" * 40 + b" refs/heads/a " + b"b" * 40
+        for bad in (good,                                   # no newline
+                    good.replace(b"a" * 40, b"A" * 40) + b"\n",
+                    good.replace(b"a" * 40, b"a" * 39) + b"\n",
+                    good + b" x\n",
+                    good.replace(b"refs/heads/a ", b"refs/he ads/a ", 1) + b"\n",
+                    good.replace(b"refs/heads/a", b"refs/heads/\x01", 1) + b"\n",
+                    good.replace(b"refs/heads/a", b"refs/heads/\xc3\xa9", 1) + b"\n",
+                    b"\n",
+                    REFS + b"\n"):
+            with self.subTest(bad=bad):
+                self.ran.clear()
+                self.refs_input = bad
+                self.commands(kind="pre-push", command_id=ID)
+                self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome,
+                                 "refused")
+                self.assertEqual(self.ran, [])
+                self.assertIn(" refused pre-push ", self.verdict())
+                self.assertEqual(list((self.root / "exchange/refs").iterdir()), [])
+                (self.root / "exchange/verdict" / ID).unlink()
+                (self.root / "state/commands" / f"{ID}.json").unlink()
+
+    def test_more_than_a_mebibyte_of_refs_refuses(self) -> None:
+        line = b"refs/heads/main " + b"a" * 40 + b" refs/heads/main " + b"b" * 40 + b"\n"
+        self.refs_input = line * (gaterun.MAX_REFS // len(line) + 1)
+        self.commands(kind="pre-push")
+        self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "refused")
+        self.assertEqual(self.ran, [])
+        self.assertEqual(self.reads, [gaterun.MAX_REFS + 1])
+
+    def test_every_other_kind_reads_no_input(self) -> None:
+        for kind in ("check", "prepare"):
+            with self.subTest(kind=kind):
+                self.ran.clear()
+                self.commands(kind=kind)
+                gaterun.execute(self.config, ID, self.host)
+                self.assertTrue(self.ran)
+                self.assertIsNone(self.stdin_seen)
+                self.assertEqual(self.reads, [])
+                (self.root / "exchange/verdict" / ID).unlink()
+                (self.root / "state/commands" / f"{ID}.json").unlink()
+
+    def test_the_refs_file_goes_when_the_service_is_interrupted(self) -> None:
+        def interrupted(argv, timeout, stdin=None):
+            self.assertTrue(Path(stdin).exists())
+            raise gaterun.Interrupted("SIGTERM")
+        self.host.run_service = interrupted
+        self.commands(kind="pre-push")
+        with self.assertRaises(gaterun.Interrupted):
+            gaterun.execute(self.config, ID, self.host)
+        self.assertEqual(list((self.root / "exchange/refs").iterdir()), [])
+
+    def test_the_refs_directory_must_be_root_s(self) -> None:
+        (self.root / "exchange/refs").chmod(0o733)
+        self.commands(kind="pre-push")
+        self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "refused")
+        self.assertEqual(self.ran, [])
 
 
 class MainTest(Fixture):

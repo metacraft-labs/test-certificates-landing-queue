@@ -30,6 +30,15 @@ is recorded as a security event), runs the reset program as the gate user
 (it makes ``attempt/`` again, empty), looks again, and then runs its argv
 (the attempt's clones). Every other kind runs on what ``prepare`` laid out.
 
+``pre-push`` is the queue's landing push's hook, run through the queue's
+hook wrapper. git gives that hook its ref lines on standard input, which
+sudo passes to the runner. For this kind alone, the runner reads them once:
+at most :data:`MAX_REFS` bytes, every line ``<ref> <40 hex> <ref> <40
+hex>``. Anything else refuses. It keeps them in the root-written
+``<exchange>/refs/<id>``, the service's standard input, and removes that
+file when the command ends. Every other kind's standard input is
+``/dev/null``, and no other kind reads the runner's input.
+
 Each command runs in a transient system service of its own, as the gate
 user, in the sandbox the configuration describes (``InaccessiblePaths=``
 for what the queue protects, the signing key always among them,
@@ -109,6 +118,13 @@ _STORE_PROGRAM = re.compile(r"/nix/store/[0-9a-z]{32}-[0-9A-Za-z+._-]+(?:/[0-9A-
 #: ``$``, ``%``, ``"``, ``\\``, a control character.
 _SPECIAL = re.compile(r'[\s$%"\\\x00-\x1f\x7f]')
 _MAX_CONFIG = 64 * 1024
+#: The most bytes of ref lines a pre-push hook's standard input may hold.
+MAX_REFS = 1024 * 1024
+#: One of git's ref lines to a pre-push hook
+#: (https://git-scm.com/docs/githooks#_pre_push): ``<local ref> <local
+#: object> <remote ref> <remote object>``, each ref printable ASCII with no
+#: space, each object 40 lower-case hex digits.
+_REF_LINE = re.compile(rb"[!-~]+ [0-9a-f]{40} [!-~]+ [0-9a-f]{40}\n")
 _MAX_COMMANDS = 1024 * 1024
 #: The most paths a probe's commands file may name as the queue's.
 _MAX_PROTECTED = 64
@@ -591,6 +607,9 @@ class Host:
     #: The host's POSIX shared-memory folder, which the runner sweeps of
     #: the gate user's entries before each command.
     shm_dir: Path = Path("/dev/shm")
+    #: Reads at most that many bytes of the runner's standard input (the
+    #: pre-push hook's, through sudo).
+    read_input: Callable[[int], bytes] = None  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
         if self.kill is None:
@@ -598,6 +617,8 @@ class Host:
             self.kill = lambda pid, uid: kill_if_uid(proc, pid, uid)
         if self.run_nix is None:
             self.run_nix = run_nix_as
+        if self.read_input is None:
+            self.read_input = _read_input
         if self.user_name is None:
             self.user_name = _user_name
         if self.group_members is None:
@@ -763,9 +784,48 @@ def kill_if_uid(proc: Path, pid: int, uid: int) -> None:
         os.close(pidfd)
 
 
-def _service_runner(argv: list[str], timeout: int) -> int:
-    """Run ``systemd-run`` and copy its output to the runner's, capped."""
-    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+def _read_input(limit: int) -> bytes:
+    """At most ``limit`` bytes of the runner's standard input."""
+    kept = bytearray()
+    while len(kept) < limit:
+        chunk = sys.stdin.buffer.read1(limit - len(kept))
+        if not chunk:
+            break
+        kept += chunk
+    return bytes(kept)
+
+
+def ref_lines(data: bytes) -> bytes:
+    """``data`` when it is git's ref lines to a pre-push hook, every line
+    of :data:`_REF_LINE`'s shape and no more than :data:`MAX_REFS` bytes.
+
+    Raises:
+        GateRunError: anything else. The message holds none of ``data``.
+    """
+    if len(data) > MAX_REFS:
+        raise GateRunError(f"the pre-push hook's ref lines are over {MAX_REFS} bytes")
+    for line in data.splitlines(keepends=True):
+        if _REF_LINE.fullmatch(line) is None:
+            raise GateRunError("the pre-push hook's input is not git's ref lines")
+    return data
+
+
+def _service_runner(argv: list[str], timeout: int, stdin: Path | None = None) -> int:
+    """Run ``systemd-run`` and copy its output to the runner's, capped.
+    ``stdin`` (the pre-push hook's ref lines) is the service's standard
+    input; without it, ``/dev/null``."""
+    source = subprocess.DEVNULL
+    if stdin is not None:
+        source = os.open(stdin, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        return _wait_service(argv, timeout, source)
+    finally:
+        if stdin is not None:
+            os.close(source)
+
+
+def _wait_service(argv: list[str], timeout: int, source: int) -> int:
+    with subprocess.Popen(argv, stdin=source, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT) as process:
         try:
             _copy_output(process)
@@ -1239,9 +1299,11 @@ class Outcome:
     arguments: str = "-"
 
 
-def _service(config: Config, command: Command | None, command_id: str, host: Host) -> Outcome:
+def _service(config: Config, command: Command | None, command_id: str, host: Host,
+             refs: Path | None = None) -> Outcome:
     """One service: the command (or, with ``None``, the reset), then the
-    ending checks."""
+    ending checks. ``refs`` is the pre-push hook's ref lines, the
+    service's standard input."""
     args_dir = config.exchange / "args"
     arguments = None
     digest = "-"
@@ -1265,7 +1327,9 @@ def _service(config: Config, command: Command | None, command_id: str, host: Hos
                 status, output = (host.run_capturing or _service_capture)(
                     argv, config.gate_timeout_seconds)
             else:
-                status = (host.run_service or _service_runner)(argv, config.gate_timeout_seconds)
+                run = host.run_service or _service_runner
+                status = run(argv, config.gate_timeout_seconds) if refs is None else \
+                    run(argv, config.gate_timeout_seconds, refs)
         except BaseException:
             # Interrupted, or systemd-run failed: whatever the service
             # started still ends before the runner goes.
@@ -1396,6 +1460,7 @@ def _execute(config: Config, command_id: str, tip: str, nonce: str, host: Host) 
                                f"probes: {', '.join(missing)} (add each to inaccessible)")
     verdict_dir = config.exchange / "verdict"
     events_dir = config.exchange / "events"
+    refs_dir = config.exchange / "refs"
     for directory in (verdict_dir, events_dir):
         # Root's, 0755 exactly: the queue reads them, nobody else writes.
         dirfd = _root_dir(directory, host)
@@ -1438,13 +1503,23 @@ def _execute(config: Config, command_id: str, tip: str, nonce: str, host: Host) 
                 raise GateRunError("; ".join(problems))
         if command.kind not in ("probe", "canary"):
             check_cwd(config, command.cwd, host)
-        result = _service(config, command, command_id, host)
+        refs = None
+        if command.kind == "pre-push":
+            # The hook's ref lines, read once and checked, kept in a root
+            # file for the service's standard input; no other kind reads
+            # the caller's input.
+            data = ref_lines(host.read_input(MAX_REFS + 1))
+            _remove_root_file(refs_dir, command_id, host)
+            refs = write_root_file(refs_dir, command_id, data, host)
+        result = _service(config, command, command_id, host, refs)
         return result
     except GateRunError as error:
         print(f"gaterun: {error}", file=sys.stderr)
         result = Outcome("refused", None)
         return result
     finally:
+        if command.kind == "pre-push":
+            _remove_root_file(refs_dir, command_id, host)
         write_root_file(verdict_dir, command_id,
                         verdict_line(result.outcome, command.kind, result.status, tip,
                                      command.tree, nonce, result.arguments).encode(), host)
