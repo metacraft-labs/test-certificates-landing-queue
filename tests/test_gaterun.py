@@ -1400,6 +1400,9 @@ class SocketSweepTest(Fixture):
         libc = ctypes.CDLL(None, use_errno=True)
         self.assertEqual(Host().landlock_abi(),
                          libc.syscall(444, None, ctypes.c_size_t(0), ctypes.c_uint32(1)))
+        # On a kernel with ABI 6 a constant 6 would answer the same: the
+        # default must be the kernel's answer itself.
+        self.assertIs(Host().landlock_abi, gaterun.kernel_landlock_abi)
 
 
 class SocketTablesTest(unittest.TestCase):
