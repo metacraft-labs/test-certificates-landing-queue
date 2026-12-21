@@ -178,6 +178,39 @@ class HookEnvNoSystemTest(unittest.TestCase):
             self.assertEqual(hookenv.git_env()["GIT_CONFIG_NOSYSTEM"], "1")
 
 
+class HookEnvNoReplaceTest(unittest.TestCase):
+    """The hook's git, like the queue's, never follows a replace ref."""
+
+    def test_the_hook_s_git_env_ignores_replace_refs(self) -> None:
+        from landing_queue import hookenv
+        with mock.patch.dict(os.environ, {"GIT_NO_REPLACE_OBJECTS": "0"}):
+            self.assertEqual(hookenv.git_env()["GIT_NO_REPLACE_OBJECTS"], "1")
+
+    def test_the_hook_s_git_never_follows_a_replace_ref(self) -> None:
+        from landing_queue import hookenv
+        with tempfile.TemporaryDirectory() as scratch:
+            repo = Path(scratch) / "repo"
+            environment = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1",
+                           "GIT_CONFIG_GLOBAL": os.devnull}
+            subprocess.run(["git", "init", "-q", str(repo)], check=True, env=environment)
+            ids = []
+            for message in ("real", "stand-in"):
+                done = subprocess.run(
+                    ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                     "commit-tree", "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "-m", message],
+                    cwd=repo, check=True, capture_output=True, text=True, env=environment)
+                ids.append(done.stdout.strip())
+            subprocess.run(["git", "replace", ids[0], ids[1]], cwd=repo, check=True,
+                           env=environment)
+            # Control: a plain git follows the replace ref.
+            plain = subprocess.run(["git", "log", "-1", "--format=%s", ids[0]], cwd=repo,
+                                   check=True, capture_output=True, text=True, env=environment)
+            self.assertEqual(plain.stdout.strip(), "stand-in")
+            with mock.patch.dict(os.environ, {"GIT_NO_REPLACE_OBJECTS": "0"}):
+                status, shown = hookenv.run_git(repo, "log", "-1", "--format=%s", ids[0])
+            self.assertEqual((status, shown.strip()), (0, "real"))
+
+
 class PinnedGlobalTest(unittest.TestCase):
     """With a pinned global configuration registered (the switch on), every
     git command reads it as its global configuration, and a pin that no
