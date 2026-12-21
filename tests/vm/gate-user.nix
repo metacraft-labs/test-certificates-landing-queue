@@ -374,7 +374,14 @@ pkgs.testers.runNixOSTest {
         expect("the rule names only the launcher, pinned by its digest",
                bool(re.search(r"\(root\) NOPASSWD: sha256:[0-9a-f]{64} ${launcherPath}", listing)),
                True, listing)
-        expect("no other root command is listed", listing.count("NOPASSWD:"), 1, listing)
+        # The only other rule is this test's own: the two env recorders of
+        # the received-environment case, never a command of the queue's.
+        rules = [line.strip() for line in listing.splitlines() if "NOPASSWD:" in line]
+        expect("one rule names the launcher", sum("${launcherPath}" in r for r in rules), 1,
+               listing)
+        expect("no other root command is listed",
+               [r for r in rules if "${launcherPath}" not in r],
+               ['(root) NOPASSWD: ${envRecorder} "", ${envRecorderOld} ""'], listing)
         status, out = as_queue(f"sudo -n -l ${launcherPath} run {good}")
         expect("sudo allows run <id> (positive control)", status, 0, out)
         for name, args in (
