@@ -59,7 +59,10 @@ let
     threading.Thread(target=serve, args=(b"\0lq-host-abstract",), daemon=True).start()
     serve("${allowedSocket}", 0o666)
   '';
-  leftoverProgram = pkgs.writeShellScript "leftover.sh" ''
+  leftoverProgram = "${leftoverPackage}/bin/leftover";
+  # A program the runner accepts: a file below a store path, never a bare
+  # store path (a writeShellScript), which the configuration refuses.
+  leftoverPackage = pkgs.writeShellScriptBin "leftover" ''
     # A double fork into a new session: the classic way to outlive a parent.
     ${pkgs.util-linux}/bin/setsid ${pkgs.coreutils}/bin/sleep 600 </dev/null >/dev/null 2>&1 &
     ( ${pkgs.util-linux}/bin/setsid ${pkgs.coreutils}/bin/sleep 600 </dev/null >/dev/null 2>&1 & )
