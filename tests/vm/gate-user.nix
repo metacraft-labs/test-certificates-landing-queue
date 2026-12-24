@@ -315,7 +315,7 @@ pkgs.testers.runNixOSTest {
   };
 
   testScript = ''
-    import contextlib, json, re, shlex
+    import contextlib, json, os, re, shlex
 
     ID_TIP = "a" * 40
     TREE = "b" * 40
@@ -324,6 +324,23 @@ pkgs.testers.runNixOSTest {
     # and a check that a refusal says something must see where it is said.
     def as_queue(command):
         return machine.execute(f"runuser -u landing-queue -- {command} 2>&1")
+
+    def listen_at(path, unit, user="root"):
+        """A listening socket at path, of user, mode 0777 for a queue
+        user's (0666 for root's), in a transient service of its own: a
+        listener started in the background of a test command dies once the
+        command returns. Bound under another name and renamed into place
+        once it listens, so the name never stands for a socket that
+        refuses. Stopped with systemctl stop <unit>."""
+        mode = "0o666" if user == "root" else "0o777"
+        new = os.path.join(os.path.dirname(path), "." + os.path.basename(path) + ".new")
+        machine.succeed(
+            f"systemd-run --unit {unit} -p Type=exec -p User={user} "
+            f"${pythonBin} -I -c \"import os, socket; s = socket.socket(socket.AF_UNIX); "
+            f"s.bind('{new}'); os.chmod('{new}', {mode}); s.listen(); "
+            f"os.rename('{new}', '{path}'); os.pause()\"",
+            f"for i in $(seq 50); do test -S {path} && break; sleep 0.1; done",
+            f"test -S {path}")
 
     def as_gate(command):
         return machine.execute(
@@ -795,14 +812,9 @@ pkgs.testers.runNixOSTest {
             "chmod 0644 /dev/shm/queue-planted'",
             # Bound under another name and renamed into place once it
             # listens, so the name never stands for a socket that refuses.
-            "runuser -u landing-queue -- ${pythonBin} -c \"import os, socket; "
-            "s = socket.socket(socket.AF_UNIX); s.bind('/dev/shm/.queue.sock.new'); "
-            "os.chmod('/dev/shm/.queue.sock.new', 0o777); s.listen(); "
-            "os.rename('/dev/shm/.queue.sock.new', '/dev/shm/queue.sock'); "
-            "os.fork() or os.pause()\" >/dev/null 2>&1 &",
-            "for i in $(seq 50); do test -S /dev/shm/queue.sock && break; sleep 0.1; done",
             "runuser -u landing-gate -- ${pkgs.coreutils}/bin/touch /dev/shm/gate-old",
         )
+        listen_at("/dev/shm/queue.sock", "lq-test-queue-sock", user="landing-queue")
         status, out = as_gate("cat /dev/shm/queue-planted && ${pythonBin} -c \"import socket; "
                               "socket.socket(socket.AF_UNIX).connect('/dev/shm/queue.sock')\"")
         if status != 0:
@@ -817,7 +829,7 @@ pkgs.testers.runNixOSTest {
         expect("the runner swept the gate user's /dev/shm entry", "gate-old" in out, True, out)
         expect("nothing of the gate's is left in the host's /dev/shm",
                machine.succeed("find /dev/shm -user landing-gate").strip(), "", out)
-        machine.succeed(f"kill {queue_pid}", "pkill -u landing-queue -f queue.sock || true",
+        machine.succeed(f"kill {queue_pid}", "systemctl stop lq-test-queue-sock",
                         "rm -f /dev/shm/queue-planted /dev/shm/queue.sock")
 
     with case("4", "leftovers: nothing of the gate outlives its command"):
@@ -933,12 +945,8 @@ pkgs.testers.runNixOSTest {
         outcome, out = call("check")
         expect("a check runs with no stray socket (positive control)", outcome, "passed", out)
         machine.succeed(
-            "mkdir -p /srv/stray",
-            "${pythonBin} -I -c \"import os, socket; s = socket.socket(socket.AF_UNIX); "
-            "s.bind('/srv/stray/api.sock'); os.chmod('/srv/stray/api.sock', 0o666); s.listen(); "
-            "os.fork() or os.pause()\" >/dev/null 2>&1 &",
-            "for i in $(seq 50); do test -S /srv/stray/api.sock && break; sleep 0.1; done",
-            "test -S /srv/stray/api.sock")
+            "mkdir -p /srv/stray")
+        listen_at("/srv/stray/api.sock", "lq-test-stray-sock")
         status, out = as_gate("${pythonBin} -I -c \"import socket; "
                               "socket.socket(socket.AF_UNIX).connect('/srv/stray/api.sock')\"")
         expect("the gate user reaches it outside the sandbox (anti-vacuity)", status, 0, out)
@@ -947,7 +955,7 @@ pkgs.testers.runNixOSTest {
         expect("it names the socket", "/srv/stray/api.sock" in out, True, out)
         outcome, out = call("canary")
         expect("and the canary", outcome, "refused", out)
-        machine.succeed("pkill -f /srv/stray/api.sock || true", "rm -rf /srv/stray")
+        machine.succeed("systemctl stop lq-test-stray-sock", "rm -rf /srv/stray")
         outcome, out = call("check")
         expect("with it gone the check runs again", outcome, "passed", out)
   '';
