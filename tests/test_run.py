@@ -2017,25 +2017,9 @@ class ManagedHooksDriftTest(FlagDriftTest):
 
 class GateUserTest(LoopFixture):
     """run --gate-user <name>: the gate user's identity, by name, which the
-    file:// reach checks judge against; off by default."""
-
-    def manifest(self) -> Path:
-        manifest = self.root / "managed-hooks"
-        manifest.write_text("product pre-push " + "a" * 64 + "\n")
-        return manifest
-
-    def gate_queue(self, identity: tuple[int, tuple[int, ...]], name: str = "lq-gate") -> Queue:
-        queue = self.queue_with(gate_user=name, managed_hooks=self.manifest())
-        self.looked_up: list[str] = []
-
-        def lookup(user: str) -> tuple[int, tuple[int, ...]]:
-            self.looked_up.append(user)
-            if user != "lq-gate":
-                raise KeyError(user)
-            return identity
-
-        queue.user_lookup = lookup
-        return queue
+    file:// reach checks judge against once the switch is on; off by
+    default, and refused with the switch off, where gate code still runs
+    as the queue user."""
 
     def test_off_by_default(self) -> None:
         from landing_queue import cli
@@ -2057,46 +2041,23 @@ class GateUserTest(LoopFixture):
             args, {**self.env, "LAND_QUEUE_GATE_USER": "lq-gate",
                    "LANDING_GATE_USER": "lq-gate"}).gate_user)
 
-    def test_the_gate_user_needs_the_hooks_check(self) -> None:
-        # A hook planted while the check was off would keep running as
-        # the queue user after the switch.
-        queue = self.queue_with(gate_user="lq-gate")
+    def test_the_gate_user_needs_the_switch_on(self) -> None:
+        # With the switch off, gate code runs as the queue user: judging a
+        # file:// remote by another user would pass one the queue user, and
+        # so the code it runs, can write. The origin here is this test's
+        # (the queue user's) own, so a foreign gate identity would pass it.
+        manifest = self.root / "managed-hooks"
+        manifest.write_text("product pre-push " + "a" * 64 + "\n")
+        queue = self.queue_with(gate_user="lq-gate", managed_hooks=manifest)
         queue.user_lookup = lambda user: (65534, ())
         with self.assertRaises(ConfigError) as caught:
             queue.start()
-        self.assertIn("--managed-hooks", str(caught.exception))
         self.assertIn("--gate-user", str(caught.exception))
-
-    def test_the_remote_is_judged_against_the_gate_user(self) -> None:
-        # The origin is this test's (the queue user's): out of a foreign
-        # gate user's reach, so the start passes; the queue's own identity
-        # would refuse it.
-        queue = self.gate_queue((65534, ()))
-        queue.start()
-        self.assertEqual(queue.gate_identity, (65534, ()))
-        self.assertEqual(self.looked_up, ["lq-gate"])
-        # A gate user who can write the origin through a group refuses the
-        # start, whatever identity the queue was built with.
-        os.chown(self.origin, -1, os.getgid())
-        self.origin.chmod(0o775)
-        with self.assertRaises(ConfigError) as caught:
-            self.gate_queue((65534, (os.getgid(),))).start()
-        self.assertIn("writable by the gate user", str(caught.exception))
-        # Its groups count: without the group, the same uid passes.
-        self.gate_queue((65534, ())).start()
-
-    def test_an_unknown_root_or_own_gate_user_refuses(self) -> None:
-        for name, identity, said in (
-            ("nobody-here", (65534, ()), "no user"),
-            ("lq-gate", (0, ()), "root"),
-            ("lq-gate", (os.geteuid(), ()), "the queue's own"),
-        ):
-            with self.subTest(said=said):
-                queue = self.gate_queue(identity, name)
-                with self.assertRaises(ConfigError) as caught:
-                    queue.start()
-                self.assertIn(said, str(caught.exception))
-                self.assertIn("--gate-user", str(caught.exception))
+        self.assertIn("--pinned-git-config", str(caught.exception))
+        # The reach checks keep the identity the queue was built with.
+        self.assertEqual(queue.gate_identity, TEST_GATE_IDENTITY)
+        # Control: the same queue without --gate-user starts.
+        self.queue_with(managed_hooks=manifest).start()
 
     def test_the_real_lookup_gives_uid_and_groups(self) -> None:
         import pwd
@@ -2113,19 +2074,34 @@ class GateUserTest(LoopFixture):
             run_module.gate_user_identity(missing)
 
 
+
 class GateUserDriftTest(ManagedHooksDriftTest):
-    """--gate-user is drift-checked against the installed unit."""
+    """With the switch on: --gate-user is drift-checked against the
+    installed unit, needs the hooks check, and makes the gate user the
+    identity the file:// reach checks judge against."""
 
     def gate_flags(self) -> str:
         return self.pin_flags() + f" --managed-hooks {self.pinned_dir / 'managed-hooks'}"
 
-    def gate_user_queue(self, unit: Path) -> Queue:
+    def gate_user_queue(self, unit: Path, identity: tuple[int, tuple[int, ...]] = (65534, ()),
+                        name: str = "lq-gate") -> Queue:
         import dataclasses
 
         queue = self.hooks_queue(unit)
-        queue.config = dataclasses.replace(queue.config, gate_user="lq-gate")
-        queue.user_lookup = lambda user: (65534, ())
+        queue.config = dataclasses.replace(queue.config, gate_user=name)
+        self.looked_up: list[str] = []
+
+        def lookup(user: str) -> tuple[int, tuple[int, ...]]:
+            self.looked_up.append(user)
+            if user != "lq-gate":
+                raise KeyError(user)
+            return identity
+
+        queue.user_lookup = lookup
         return queue
+
+    def gate_unit(self) -> Path:
+        return self.unit(self.gate_flags() + " --gate-user lq-gate")
 
     def test_a_unit_without_the_gate_user_refuses(self) -> None:
         with self.assertRaises(ConfigError) as caught:
@@ -2139,7 +2115,49 @@ class GateUserDriftTest(ManagedHooksDriftTest):
         self.assertIn("--gate-user", str(caught.exception))
 
     def test_the_same_gate_user_passes(self) -> None:
-        self.gate_user_queue(self.unit(self.gate_flags() + " --gate-user lq-gate")).start()
+        self.gate_user_queue(self.gate_unit()).start()
+
+    def test_the_gate_user_needs_the_hooks_check(self) -> None:
+        # A hook planted while the check was off would keep running as the
+        # queue user after the switch.
+        import dataclasses
+
+        queue = self.gate_user_queue(self.gate_unit())
+        queue.config = dataclasses.replace(queue.config, managed_hooks=None)
+        with self.assertRaises(ConfigError) as caught:
+            queue.start()
+        self.assertIn("--managed-hooks", str(caught.exception))
+        self.assertIn("--gate-user", str(caught.exception))
+
+    def test_the_remote_is_judged_against_the_gate_user(self) -> None:
+        # The origin is this test's (the queue user's): out of a foreign
+        # gate user's reach, so the start passes.
+        queue = self.gate_user_queue(self.gate_unit())
+        queue.start()
+        self.assertEqual(queue.gate_identity, (65534, ()))
+        self.assertEqual(self.looked_up, ["lq-gate"])
+        # A gate user who can write the origin through a group refuses the
+        # start, whatever identity the queue was built with.
+        os.chown(self.origin, -1, os.getgid())
+        self.origin.chmod(0o775)
+        with self.assertRaises(ConfigError) as caught:
+            self.gate_user_queue(self.gate_unit(), (65534, (os.getgid(),))).start()
+        self.assertIn("writable by the gate user", str(caught.exception))
+        # Its groups count: without the group, the same uid passes.
+        self.gate_user_queue(self.gate_unit()).start()
+
+    def test_an_unknown_root_or_own_gate_user_refuses(self) -> None:
+        for name, identity, said in (
+            ("nobody-here", (65534, ()), "no user"),
+            ("lq-gate", (0, ()), "root"),
+            ("lq-gate", (os.geteuid(), ()), "the queue's own"),
+        ):
+            with self.subTest(said=said):
+                queue = self.gate_user_queue(self.gate_unit(), identity, name)
+                with self.assertRaises(ConfigError) as caught:
+                    queue.start()
+                self.assertIn(said, str(caught.exception))
+                self.assertIn("--gate-user", str(caught.exception))
 
 
 class SigningKeyDriftTest(FlagDriftTest):

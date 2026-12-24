@@ -611,7 +611,7 @@ class InstanceConfig:
             unit's argv only. The checks that a ``file://`` remote or
             submodule URL is out of the gate user's reach judge by its uid
             and groups; without it they judge the queue's own. It needs the
-            hooks check on.
+            switch on (the pin flags) and the hooks check on.
         keys: The queue's registered-key store for the certificate fast path
             (``LANDING_KEYS``; ``registered-keys.toml`` in the state
             directory). It must lie outside the gate checkout and the
@@ -2208,7 +2208,9 @@ class Queue:
         return urls
 
     def _check_gate_user(self) -> None:
-        """With ``--gate-user``, refuse a start while the hooks check is off,
+        """With ``--gate-user``, refuse a start while the switch is off (gate
+        code then runs as the queue user, whose reach is the one to judge)
+        or while the hooks check is off,
         and make the gate user's uid and groups the identity every check of
         the gate user's reach judges against, in place of the queue's own: a
         ``file://`` path the queue user owns is out of the gate user's
@@ -2220,6 +2222,13 @@ class Queue:
         name = self.config.gate_user
         if name is None:
             return
+        if self.config.pinned_git_config is None:
+            # With the switch off, gate code runs as the queue user: what
+            # that user can write is what candidate code can write, so the
+            # reach checks must keep judging by the queue's own identity.
+            raise ConfigError("--gate-user is given but the gate-user switch is off (no "
+                              "--pinned-git-config): gate code still runs as the queue user, "
+                              "so file:// reach is judged as the queue user")
         if self.config.managed_hooks is None:
             raise ConfigError("--gate-user is given but the hooks check is off (no "
                               "--managed-hooks): a hook planted while it was off would keep "
