@@ -85,6 +85,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 from dataclasses import dataclass, field
@@ -642,7 +643,7 @@ class Host:
     uid_map: dict[int, int] = field(default_factory=dict)
     #: Runs the service and returns its exit status and its output (the
     #: canary's, which the runner compares); None is the real one.
-    run_capturing: Callable[[list[str], int], tuple[int, bytes]] | None = None
+    run_capturing: Callable[[list[str], int], tuple[int, bytes, bytes]] | None = None
     #: Where systemd-logind records the users that linger.
     linger_dir: Path = Path("/var/lib/systemd/linger")
     #: Where the gate user's lock is: a root directory every instance's
@@ -1029,24 +1030,41 @@ def _wait_service(argv: list[str], timeout: int, source: int) -> int:
             raise
 
 
-def _service_capture(argv: list[str], timeout: int) -> tuple[int, bytes]:
-    """Run ``systemd-run`` and return its exit status and its output, of
-    which the runner keeps no more than :data:`_MAX_CANARY_OUTPUT` bytes."""
-    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL) as process:
+def _service_capture(argv: list[str], timeout: int) -> tuple[int, bytes, bytes]:
+    """Run ``systemd-run`` and return its exit status, its output, of which
+    the runner keeps no more than :data:`_MAX_CANARY_OUTPUT` bytes, and the
+    last :data:`_MAX_CANARY_OUTPUT` bytes of its stderr (kept apart, so that
+    a word on stderr never counts as output). The stderr goes to an
+    unnamed temporary file, so a full stderr pipe cannot stall the read."""
+    with tempfile.TemporaryFile() as errors, \
+            subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=errors) as process:
         try:
             assert process.stdout is not None
             kept = bytearray()
             while chunk := process.stdout.read1(65536):
                 if len(kept) <= _MAX_CANARY_OUTPUT:
                     kept += chunk
-            return process.wait(timeout=timeout + 120), bytes(kept[:_MAX_CANARY_OUTPUT + 1])
+            status = process.wait(timeout=timeout + 120)
         except BaseException:
             process.kill()
             raise
+        size = errors.seek(0, os.SEEK_END)
+        errors.seek(max(0, size - _MAX_CANARY_OUTPUT))
+        return status, bytes(kept[:_MAX_CANARY_OUTPUT + 1]), errors.read()
 
 
 _MAX_CANARY_OUTPUT = 4096
+
+
+def _shown(data: bytes) -> str:
+    """``data``'s last :data:`_MAX_CANARY_OUTPUT` bytes as text for one log
+    line: decoded leniently, stripped, each control character but tab
+    shown escaped (newlines too), so a service's stderr cannot rewrite the
+    runner's own lines."""
+    text = data[-_MAX_CANARY_OUTPUT:].decode("utf-8", "replace").strip()
+    return re.sub(r"[\x00-\x08\x0a-\x1f\x7f]", lambda m: f"\\x{ord(m.group()):02x}",
+                  text) or "(nothing)"
 
 
 def _copy_output(process: subprocess.Popen) -> None:
@@ -1550,7 +1568,7 @@ def _service(config: Config, command: Command | None, command_id: str, host: Hos
                             None if command is None else command.kind, pre)
         try:
             if canary:
-                status, output = (host.run_capturing or _service_capture)(
+                status, output, errors = (host.run_capturing or _service_capture)(
                     argv, config.gate_timeout_seconds)
             else:
                 run = host.run_service or _service_runner
@@ -1574,7 +1592,8 @@ def _service(config: Config, command: Command | None, command_id: str, host: Hos
     if canary and output != CANARY_OUTPUT:
         # A systemd or an exec program that changed a word, or ran one
         # stage only: the canary's words did not arrive as they were sent.
-        print(f"gaterun: the canary printed {output!r}, not its words twice", file=sys.stderr)
+        print(f"gaterun: the canary printed {output!r}, not its words twice (exit {status}; "
+              f"its stderr: {_shown(errors)})", file=sys.stderr)
         return Outcome("failed", status, digest)
     return Outcome("passed" if status == 0 else "failed", status, digest)
 

@@ -705,7 +705,7 @@ class ExecuteTest(Fixture):
             seen["pre"] = Path(pre[-2]).read_bytes(), pre[-1], os.stat(pre[-2]).st_mode & 0o777
             seen["main"] = Path(main[-2]).read_bytes(), main[-1], os.stat(main[-2]).st_mode & 0o777
             seen["pre_words"], seen["main_words"] = pre[1:-2], main[:-2]
-            return status, output
+            return status, output, b""
 
         self.host.run_capturing = capturing
         self.commands(kind="canary")
@@ -740,10 +740,44 @@ class ExecuteTest(Fixture):
                 ("a failing status", gaterun.CANARY_OUTPUT, 1)):
             with self.subTest(name):
                 command_id = hashlib.sha256(name.encode()).hexdigest()[:40] + "-" + "0" * 32
-                self.host.run_capturing = lambda argv, timeout: (status, output)
+                self.host.run_capturing = lambda argv, timeout: (status, output, b"")
                 self.commands(kind="canary", command_id=command_id)
                 self.assertEqual(gaterun.execute(self.config, command_id, self.host).outcome,
                                  "failed")
+
+    def test_a_failed_canary_says_its_status_and_what_it_printed_to_stderr(self) -> None:
+        # The runner's own stderr is the only account of why a host's
+        # canary fails: its status and the tail of its stderr, escaped.
+        self.host.run_capturing = lambda argv, timeout: (
+            127, b"", b"x" * 10000 + b"gateexec: cannot enter the scope\x1b[2K\n")
+        self.commands(kind="canary")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            outcome = gaterun.execute(self.config, ID, self.host)
+        said = stderr.getvalue()
+        self.assertEqual(outcome.outcome, "failed")
+        self.assertIn("exit 127", said)
+        self.assertIn("gateexec: cannot enter the scope\\x1b[2K", said)
+        self.assertNotIn("\x1b", said)
+        self.assertLess(len(said), 6000)
+        # A passing canary says nothing of its stderr.
+        self.host.run_capturing = lambda argv, timeout: (0, gaterun.CANARY_OUTPUT, b"noise")
+        self.commands(kind="canary", command_id=ID2)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(gaterun.execute(self.config, ID2, self.host).outcome, "passed")
+        self.assertNotIn("noise", stderr.getvalue())
+
+    def test_the_service_capture_keeps_status_output_and_stderr_apart(self) -> None:
+        status, output, errors = gaterun._service_capture(
+            ["sh", "-c", "printf out; printf err >&2; exit 3"], 30)
+        self.assertEqual((status, output, errors), (3, b"out", b"err"))
+        # Its stderr is bounded, by its tail.
+        status, _, errors = gaterun._service_capture(
+            ["sh", "-c", "head -c 100000 /dev/zero | tr '\\0' y >&2; printf end >&2"], 30)
+        self.assertEqual(status, 0)
+        self.assertLessEqual(len(errors), gaterun._MAX_CANARY_OUTPUT)
+        self.assertTrue(errors.endswith(b"yend"))
 
     def test_no_configuration_defines_the_canary(self) -> None:
         kinds = dict(KINDS)
