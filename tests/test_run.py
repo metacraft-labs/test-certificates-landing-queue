@@ -2049,7 +2049,10 @@ class GateUserTest(LoopFixture):
         manifest = self.root / "managed-hooks"
         manifest.write_text("product pre-push " + "a" * 64 + "\n")
         queue = self.queue_with(gate_user="lq-gate", managed_hooks=manifest)
-        queue.user_lookup = lambda user: (65534, ())
+        # An identity unlike the one the queue was built with, so that
+        # taking it before refusing would show.
+        queue.user_lookup = lambda user: (65533, (4242,))
+        self.assertNotEqual((65533, (4242,)), TEST_GATE_IDENTITY)
         with self.assertRaises(ConfigError) as caught:
             queue.start()
         self.assertIn("--gate-user", str(caught.exception))
