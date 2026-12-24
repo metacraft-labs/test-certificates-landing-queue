@@ -793,15 +793,22 @@ pkgs.testers.runNixOSTest {
         machine.succeed(
             "runuser -u landing-queue -- sh -c 'echo q > /dev/shm/queue-planted && "
             "chmod 0644 /dev/shm/queue-planted'",
+            # Bound under another name and renamed into place once it
+            # listens, so the name never stands for a socket that refuses.
             "runuser -u landing-queue -- ${pythonBin} -c \"import os, socket; "
-            "s = socket.socket(socket.AF_UNIX); s.bind('/dev/shm/queue.sock'); "
-            "os.chmod('/dev/shm/queue.sock', 0o777); s.listen(); "
+            "s = socket.socket(socket.AF_UNIX); s.bind('/dev/shm/.queue.sock.new'); "
+            "os.chmod('/dev/shm/.queue.sock.new', 0o777); s.listen(); "
+            "os.rename('/dev/shm/.queue.sock.new', '/dev/shm/queue.sock'); "
             "os.fork() or os.pause()\" >/dev/null 2>&1 &",
             "for i in $(seq 50); do test -S /dev/shm/queue.sock && break; sleep 0.1; done",
             "runuser -u landing-gate -- ${pkgs.coreutils}/bin/touch /dev/shm/gate-old",
         )
         status, out = as_gate("cat /dev/shm/queue-planted && ${pythonBin} -c \"import socket; "
                               "socket.socket(socket.AF_UNIX).connect('/dev/shm/queue.sock')\"")
+        if status != 0:
+            # Whether the listener is still there, for the failure's report.
+            out += machine.execute("${pkgs.procps}/bin/ps -u landing-queue -o pid,stat,args; "
+                                   "ls -la /dev/shm")[1]
         expect("outside the sandbox the gate user reaches both (anti-vacuity)", status, 0, out)
         outcome, out = call("check")
         print(out)
