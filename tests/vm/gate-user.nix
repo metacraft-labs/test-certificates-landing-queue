@@ -553,11 +553,17 @@ pkgs.testers.runNixOSTest {
         expect("the runner refuses a probe naming a path its configuration does not cover",
                outcome, None, out)
         expect("and the queue says it got no verdict", "NO-VERDICT" in out, True, out)
-        # A protected path that is missing protects nothing.
-        machine.succeed("mv ${signingKey} /root/signing.saved")
+        # A protected path that is missing protects nothing. The probe can
+        # say so only where the gate user can see the path is gone: the
+        # instance file, in a directory the gate may search (the key sits in
+        # the queue's 0700 directory, where missing and closed look alike).
+        machine.succeed("mv ${instanceFile} /root/instance.saved")
         outcome, out = call("probe")
         expect("the probe fails on a missing protected path", outcome, "failed", out)
-        machine.succeed("mv /root/signing.saved ${signingKey}")
+        expect("and names it missing", "${instanceFile} missing" in out, True, out)
+        machine.succeed("mv /root/instance.saved ${instanceFile}")
+        outcome, out = call("probe")
+        expect("the probe passes again once it is back", outcome, "passed", out)
         # The queue user plants a nix.conf in its own home while the switch is
         # off. The trust probe runs nix as that user with HOME=/var/empty,
         # which it does not own, so nix falls back to the passwd home; this
