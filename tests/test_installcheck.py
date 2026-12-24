@@ -19,6 +19,7 @@ import unittest
 from unittest import mock
 from pathlib import Path
 
+import envcheck
 from gitfixture import Scratch, git, pin_git_environment
 
 from landing_queue.installcheck import InstallCheckError, Record, parse_record, verify_install
@@ -338,8 +339,8 @@ class VerifyInstallTest(unittest.TestCase):
         self.assertTrue(calls)
         for argv, env in calls:
             self.assertFalse(any(token in word or header in word for word in argv), argv)
-            self.assertEqual(env.get("GIT_CONFIG_KEY_0"), "http.extraHeader")
-            self.assertEqual(env.get("GIT_CONFIG_VALUE_0"), f"Authorization: Basic {header}")
+            envcheck.assert_variable(self, env, "GIT_CONFIG_KEY_0", "http.extraHeader")
+            envcheck.assert_variable(self, env, "GIT_CONFIG_VALUE_0", f"Authorization: Basic {header}")
 
     def test_the_credential_never_appears_in_a_refusal(self) -> None:
         _, token = self.credential()

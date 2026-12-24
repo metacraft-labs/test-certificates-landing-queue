@@ -16,6 +16,7 @@ import unittest.mock
 from pathlib import Path
 from unittest import mock
 
+import envcheck
 from gitfixture import Scratch, git, pin_git_environment
 
 from landing_queue import gitcmd
@@ -30,19 +31,19 @@ class GitEnvTest(unittest.TestCase):
             saved = os.environ.pop(name, None)
             if saved is not None:
                 self.addCleanup(os.environ.__setitem__, name, saved)
-        self.assertEqual(gitcmd.git_env()["GIT_SSH_COMMAND"], "ssh -o BatchMode=yes")
+        envcheck.assert_variable(self, gitcmd.git_env(), "GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
 
     def test_a_callers_ssh_command_is_kept(self) -> None:
         os.environ["GIT_SSH_COMMAND"] = "ssh -i key"
         self.addCleanup(os.environ.pop, "GIT_SSH_COMMAND", None)
-        self.assertEqual(gitcmd.git_env()["GIT_SSH_COMMAND"], "ssh -i key")
+        envcheck.assert_variable(self, gitcmd.git_env(), "GIT_SSH_COMMAND", "ssh -i key")
 
     def test_no_askpass_dialog(self) -> None:
         os.environ["SSH_ASKPASS"] = "some-dialog"
         self.addCleanup(os.environ.pop, "SSH_ASKPASS", None)
         env = gitcmd.git_env()
-        self.assertEqual(env["GIT_ASKPASS"], "false")
-        self.assertEqual(env["SSH_ASKPASS_REQUIRE"], "never")
+        envcheck.assert_variable(self, env, "GIT_ASKPASS", "false")
+        envcheck.assert_variable(self, env, "SSH_ASKPASS_REQUIRE", "never")
 
     def test_object_store_redirections_are_dropped(self) -> None:
         for name in ("GIT_REPLACE_REF_BASE", "GIT_NO_REPLACE_OBJECTS", "GIT_GRAFT_FILE",
@@ -50,11 +51,10 @@ class GitEnvTest(unittest.TestCase):
             os.environ[name] = "x"
             self.addCleanup(os.environ.pop, name, None)
         env = gitcmd.git_env()
-        for name in ("GIT_REPLACE_REF_BASE", "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE",
-                     "GIT_QUARANTINE_PATH", "GIT_DIR"):
-            self.assertNotIn(name, env)
+        envcheck.assert_lacks(self, env, "GIT_REPLACE_REF_BASE", "GIT_GRAFT_FILE",
+                              "GIT_SHALLOW_FILE", "GIT_QUARANTINE_PATH", "GIT_DIR")
         # Not dropped but set: replace refs are never followed.
-        self.assertEqual(env["GIT_NO_REPLACE_OBJECTS"], "1")
+        envcheck.assert_variable(self, env, "GIT_NO_REPLACE_OBJECTS", "1")
 
 
 class SshChoiceTest(unittest.TestCase):
@@ -80,10 +80,10 @@ class SshChoiceTest(unittest.TestCase):
     def test_git_ssh_is_left_alone(self) -> None:
         os.environ["GIT_SSH"] = "/usr/local/bin/ssh-wrapper"
         self.addCleanup(os.environ.pop, "GIT_SSH", None)
-        self.assertNotIn("GIT_SSH_COMMAND", gitcmd.git_env(self.clone))
+        envcheck.assert_lacks(self, gitcmd.git_env(self.clone), "GIT_SSH_COMMAND")
 
     def test_without_configuration_plain_ssh_in_batch_mode(self) -> None:
-        self.assertEqual(gitcmd.git_env(self.clone)["GIT_SSH_COMMAND"], "ssh -o BatchMode=yes")
+        envcheck.assert_variable(self, gitcmd.git_env(self.clone), "GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
 
 
 class TimeoutTest(unittest.TestCase):
@@ -140,11 +140,11 @@ class NoSystemConfigTest(unittest.TestCase):
 
     def test_git_env_always_sets_nosystem(self) -> None:
         with mock.patch.dict(os.environ, {"GIT_CONFIG_NOSYSTEM": "0"}):
-            self.assertEqual(gitcmd.git_env()["GIT_CONFIG_NOSYSTEM"], "1")
+            envcheck.assert_variable(self, gitcmd.git_env(), "GIT_CONFIG_NOSYSTEM", "1")
 
     def test_git_env_always_ignores_replace_refs(self) -> None:
         with mock.patch.dict(os.environ, {"GIT_NO_REPLACE_OBJECTS": "0"}):
-            self.assertEqual(gitcmd.git_env()["GIT_NO_REPLACE_OBJECTS"], "1")
+            envcheck.assert_variable(self, gitcmd.git_env(), "GIT_NO_REPLACE_OBJECTS", "1")
 
     def test_a_replace_ref_is_never_followed(self) -> None:
         # With one, git reads another commit wherever the replaced one is
@@ -175,7 +175,7 @@ class HookEnvNoSystemTest(unittest.TestCase):
     def test_the_hook_client_never_reads_the_system_config(self) -> None:
         from landing_queue import hookenv
         with mock.patch.dict(os.environ, {"GIT_CONFIG_NOSYSTEM": "0"}):
-            self.assertEqual(hookenv.git_env()["GIT_CONFIG_NOSYSTEM"], "1")
+            envcheck.assert_variable(self, hookenv.git_env(), "GIT_CONFIG_NOSYSTEM", "1")
 
 
 class HookEnvNoReplaceTest(unittest.TestCase):
@@ -184,7 +184,7 @@ class HookEnvNoReplaceTest(unittest.TestCase):
     def test_the_hook_s_git_env_ignores_replace_refs(self) -> None:
         from landing_queue import hookenv
         with mock.patch.dict(os.environ, {"GIT_NO_REPLACE_OBJECTS": "0"}):
-            self.assertEqual(hookenv.git_env()["GIT_NO_REPLACE_OBJECTS"], "1")
+            envcheck.assert_variable(self, hookenv.git_env(), "GIT_NO_REPLACE_OBJECTS", "1")
 
     def test_the_hook_s_git_never_follows_a_replace_ref(self) -> None:
         from landing_queue import hookenv
@@ -242,7 +242,7 @@ class PinnedGlobalTest(unittest.TestCase):
         other = self.dir / "other-gitconfig"
         other.write_text("[landingqueue]\n\tmarker = other\n")
         with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(other)}):
-            self.assertEqual(gitcmd.git_env(self.dir / "repo")["GIT_CONFIG_GLOBAL"],
+            envcheck.assert_variable(self, gitcmd.git_env(self.dir / "repo"), "GIT_CONFIG_GLOBAL",
                              str(self.pinned))
             self.assertEqual(gitcmd.git(self.dir / "repo", "config", "--global",
                                         "landingqueue.marker"), "pinned")

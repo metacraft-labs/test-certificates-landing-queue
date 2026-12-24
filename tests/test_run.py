@@ -27,6 +27,7 @@ from unittest import mock
 from datetime import datetime, timezone
 from pathlib import Path
 
+import envcheck
 from gitfixture import TEST_GATE_IDENTITY, Scratch, git, pin_git_environment
 
 from landing_queue import report as report_module
@@ -1414,7 +1415,7 @@ class HoldPushNamesTheStoreTest(LoopFixture):
             queue.round()
         self.assertTrue(envs, "no hold push was seen")
         for env in envs:
-            self.assertEqual(env.get("LANDING_STORE"), str(queue.config.store))
+            envcheck.assert_variable(self, env, "LANDING_STORE", str(queue.config.store))
 
 
 PINNED = """[user]
@@ -2312,7 +2313,7 @@ class PinnedGitRunsTest(PinnedGitConfigStartTest):
         self.addCleanup(gitcmd.unpin_global)
         queue = self.pinned_queue()
         queue.start()
-        self.assertEqual(os.environ["GIT_CONFIG_GLOBAL"], str(self.pinned))
+        envcheck.assert_variable(self, os.environ, "GIT_CONFIG_GLOBAL", str(self.pinned))
         self.assertEqual(gitcmd.git(self.gate, "config", "--global", "user.name"),
                          "Landing Queue")
         self.assertEqual(queue.signer.name, "Landing Queue")
@@ -2343,12 +2344,12 @@ class PinnedGitRunsTest(PinnedGitConfigStartTest):
             queue.round()
         self.assertTrue(seen, "no gate step was launched")
         for env in seen:
-            self.assertNotEqual(env["GIT_CONFIG_GLOBAL"], str(self.pinned))
-            self.assertNotIn("GIT_CONFIG_PARAMETERS", env)
+            envcheck.assert_variable_not(self, env, "GIT_CONFIG_GLOBAL", str(self.pinned))
+            envcheck.assert_lacks(self, env, "GIT_CONFIG_PARAMETERS")
             # The switch on: the design's full list, a fixed PATH and the
             # attempt's own home.
-            self.assertEqual(env["PATH"], gate_module.GATE_PATH)
-            self.assertNotEqual(env["HOME"], os.environ.get("HOME"))
+            envcheck.assert_variable(self, env, "PATH", gate_module.GATE_PATH)
+            envcheck.assert_variable_not(self, env, "HOME", os.environ.get("HOME"))
 
 
 
@@ -3288,7 +3289,7 @@ class BusctlTest(unittest.TestCase):
                                              "LD_PRELOAD": "/tmp/x.so"}):
             run_module._busctl_get("a.service", run_module.UNIT, "Requires")
         self.assertEqual(seen["argv"][0], "/abs/busctl")
-        self.assertEqual(seen["env"], {"LC_ALL": "C"})
+        envcheck.assert_environment_equal(self, seen["env"], {"LC_ALL": "C"})
 
 
 class SystemdUnitTest(unittest.TestCase):

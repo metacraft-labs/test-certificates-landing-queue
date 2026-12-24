@@ -30,6 +30,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import envcheck
 from gitfixture import Scratch, git, pin_git_environment
 
 from landing_queue import gate, hookset, processes, pushhooks
@@ -1470,10 +1471,10 @@ class GateStepEnvTest(unittest.TestCase):
                   "GIT_CONFIG_VALUE_0": "/tmp/h", "GIT_ASKPASS": "false",
                   "GIT_DIR": "/elsewhere", "PATH": "/bin", "HOME": "/home/q"}
         env = gate.gate_step_env(parent, directory / "gate-gitconfig")
-        self.assertEqual({k: v for k, v in env.items() if k.startswith("GIT_")},
-                         {"GIT_CONFIG_NOSYSTEM": "1",
-                          "GIT_CONFIG_GLOBAL": str(directory / "gate-gitconfig"),
-                          "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"})
+        envcheck.assert_environment_equal(
+            self, {k: v for k, v in env.items() if k.startswith("GIT_")},
+            {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": str(directory / "gate-gitconfig"),
+             "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}, what="its GIT_")
         self.assertEqual((directory / "gate-gitconfig").read_text(), "")
         self.assertEqual((env["PATH"], env["HOME"]), ("/bin", "/home/q"))
 
@@ -1515,8 +1516,7 @@ class GateStepEnvTest(unittest.TestCase):
         self.assertEqual((env["LANG"], env["USER"], env["LOGNAME"]), ("C.UTF-8", "queue", "queue"))
         self.assertEqual(env["PYTHONNOUSERSITE"], "1")
         self.assertEqual(env["SSL_CERT_FILE"], gate.GATE_CA_FILE)
-        for absent in ("TERM", "NIX_PATH", "TZ", "SOME_VARIABLE"):
-            self.assertNotIn(absent, env)
+        envcheck.assert_lacks(self, env, "TERM", "NIX_PATH", "TZ", "SOME_VARIABLE")
         self.assertTrue(set(env) <= set(gate.GATE_ALLOW_LIST), set(env) - set(gate.GATE_ALLOW_LIST))
 
     def test_the_certificate_store_variables_exactly(self) -> None:
@@ -1524,7 +1524,7 @@ class GateStepEnvTest(unittest.TestCase):
             "TEST_CERTIFICATES_DIR": "/var/lib/q/../q/certs/",
             "TEST_CERTIFICATES_SYSTEM_DIR": "relative/certs",
             "TEST_CERTIFICATES_OTHER": "/x", "TEST_SOMETHING": "/y"})
-        self.assertEqual(env, {"TEST_CERTIFICATES_DIR": "/var/lib/q/certs"})
+        envcheck.assert_environment_equal(self, env, {"TEST_CERTIFICATES_DIR": "/var/lib/q/certs"})
 
     def test_no_credential_reaches_the_step(self) -> None:
         directory = Path(tempfile.mkdtemp(prefix="landing-queue-stepenv-"))
@@ -1738,10 +1738,10 @@ class QueuePushTest(GateFixture):
         subprocess.run([shutil.which("env"), "-i", str(recorder)], input="", text=True,
                        check=True)
         empty = json.loads(record.read_text())["env"]
-        self.assertEqual(handed["env"], empty, sorted(handed["env"]))
+        envcheck.assert_environment_equal(self, handed["env"], empty, what="the runner's")
         for key, value in credentials.items():
-            self.assertNotIn(key, handed["env"])
-            self.assertNotIn(value, handed["env"].values())
+            envcheck.assert_lacks(self, handed["env"], key, what="the runner's")
+            envcheck.assert_no_value(self, handed["env"], value, what="the runner's")
         self.assertFalse([key for key in handed["env"] if key.startswith("GIT_")])
         self.assertEqual(handed["argv"][:3], ["-n", str(launcher), "run"])
         self.assertRegex(handed["argv"][3], f"^{tip}-[0-9a-f]{{32}}$")

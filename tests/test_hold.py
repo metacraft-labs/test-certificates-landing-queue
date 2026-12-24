@@ -13,6 +13,7 @@ import urllib.parse
 import unittest
 from unittest import mock
 
+import envcheck
 from gitfixture import Scratch, git, pin_git_environment
 
 from landing_queue import hold as hold_module
@@ -271,7 +272,8 @@ class KeeperTest(RemoteTest):
     def test_exemption_environment(self) -> None:
         keeper = self.keeper("gate@ci:4")
         self.assertEqual(keeper.instance, "gate-ci-4")
-        self.assertEqual(keeper.exemption_env(), {name: "gate-ci-4" for name in INSTANCE_VARIABLES})
+        envcheck.assert_environment_equal(self, keeper.exemption_env(),
+                                          {name: "gate-ci-4" for name in INSTANCE_VARIABLES})
 
     def test_fractional_times_are_whole_seconds(self) -> None:
         keeper = self.keeper()

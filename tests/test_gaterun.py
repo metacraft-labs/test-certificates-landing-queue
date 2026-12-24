@@ -32,6 +32,8 @@ import time
 import unittest
 from pathlib import Path
 
+import envcheck
+
 from landing_queue import gaterun
 from landing_queue.gaterun import GateRunError, Host
 
@@ -1933,12 +1935,12 @@ class NixUserConfigTest(unittest.TestCase):
 
     def test_the_environment_names_no_user_configuration(self) -> None:
         env = gaterun._NIX_ENV
-        self.assertEqual(env["NIX_USER_CONF_FILES"], "")
+        envcheck.assert_variable(self, env, "NIX_USER_CONF_FILES", "")
         for key in ("XDG_CONFIG_HOME", "XDG_CONFIG_DIRS", "XDG_CACHE_HOME", "XDG_DATA_HOME",
                     "XDG_STATE_HOME", "NIX_CONFIG_HOME", "NIX_CACHE_HOME", "NIX_DATA_HOME",
                     "NIX_STATE_HOME"):
             with self.subTest(key=key):
-                self.assertEqual(env[key], "/var/empty")
+                envcheck.assert_variable(self, env, key, "/var/empty")
 
     def planted_home(self) -> Path:
         home = Path(tempfile.mkdtemp())
