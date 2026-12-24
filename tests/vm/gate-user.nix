@@ -426,13 +426,22 @@ pkgs.testers.runNixOSTest {
                    if line.startswith("Defaults!")]
         expect("the VM's Defaults are deploy/sudoers.example's",
                [line.split(" ", 1)[1] for line in example], ["${sudoDefaults}"], str(example))
-        hostile = {"TZ": "Pacific/Kiritimati", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
-                   "TERMINFO": "/tmp/terminfo", "NIXOS_NO_CHECK": "1",
+        # Each value a marker nothing else sets, so a leak is told by value:
+        # PAM sets some of these names (LANG) with values of its own.
+        hostile = {"TZ": "Pacific/Kiritimati", "LANG": "fr_FR.UTF-8", "LC_ALL": "de_DE.UTF-8",
+                   "TERMINFO": "/tmp/terminfo", "NIXOS_NO_CHECK": "marker-nocheck",
                    "SSH_AUTH_SOCK": "/tmp/agent.sock", "GIT_CONFIG_PARAMETERS": "'core.x'='y'",
-                   "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.extraHeader",
+                   "GIT_CONFIG_COUNT": "17", "GIT_CONFIG_KEY_0": "http.extraHeader",
                    "GIT_CONFIG_VALUE_0": "AUTHORIZATION: bearer marker-token",
                    "LQ_MARKER": "marker-value", "TERM": "xterm-marker"}
         allowed = {"PATH", "HOME", "MAIL", "SHELL", "LOGNAME", "USER", "TERM"}
+        # Beside env_reset's own, root's PAM session adds the host's session
+        # variables (/etc/pam/environment: root's configuration, never the
+        # caller's), and the recorder's bash sets PWD and SHLVL. The
+        # launcher's env -i drops all of them before the runner starts.
+        pam = {line.split()[0] for line in
+               machine.succeed("cat /etc/pam/environment").splitlines() if line.strip()}
+        expected = allowed | pam | {"PWD", "SHLVL"}
 
         def received(recorder, env):
             name = recorder.rsplit("/", 1)[1]
@@ -447,21 +456,21 @@ pkgs.testers.runNixOSTest {
         got = received("${envRecorder}", {"PATH": "/run/wrappers/bin:/usr/bin:/bin",
                                           "LC_ALL": "C"})
         names = {k for k in got if not k.startswith("SUDO_")}
-        expect("through the caller, sudo hands only env_reset's variables",
-               names <= allowed and "LC_ALL" not in got, True, str(sorted(got)))
+        expect("through the caller, sudo hands only env_reset's and PAM's variables",
+               (sorted(names - expected), "LC_ALL" in got), ([], False), str(sorted(got)))
         # Directly, with every variable that must not get through.
         got = received("${envRecorder}", hostile)
         names = {k for k in got if not k.startswith("SUDO_")}
         leaked = sorted(k for k, v in got.items() if k != "TERM" and v in hostile.values())
-        expect("directly, sudo hands only env_reset's variables",
-               (sorted(names - allowed), leaked), ([], []), str(sorted(got)))
+        expect("directly, sudo hands only env_reset's and PAM's variables",
+               (sorted(names - expected), leaked), ([], []), str(sorted(got)))
         expect("directly, env_reset's own variables are there (positive control)",
                {"PATH", "HOME", "USER"} <= names, True, str(sorted(got)))
         # Negative control: env_reset alone lets some of them through.
         got = received("${envRecorderOld}", hostile)
-        expect("under env_reset alone a caller's variable gets through (negative control)",
-               bool({"TZ", "LANG", "LC_ALL", "TERMINFO", "NIXOS_NO_CHECK"} & set(got)), True,
-               str(sorted(got)))
+        expect("under env_reset alone a caller's value gets through (negative control)",
+               sorted(k for k, v in got.items() if k != "TERM" and v in hostile.values()) != [],
+               True, str(sorted(got.items())))
 
     with case("2", "probe: every protected class, opened three ways"):
         outcome, out = call("probe")
