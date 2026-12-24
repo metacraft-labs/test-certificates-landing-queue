@@ -667,6 +667,14 @@ pkgs.testers.runNixOSTest {
             f"--install-record-sha256 {record_sha} --work-root /var/lib/landing-queue-root/work "
             "--git ${pkgs.git}/bin/git --instance-file ${instanceFile}\n"
         )
+        # The switch on pins the queue push's chain copy
+        # (--managed-hook-sha256): its digest as the install's own code
+        # computes it, of the copy as it is (empty: no push ran yet).
+        hook_sha = machine.succeed(
+            f"cd / && ${pythonBin} -I -c \"import sys; sys.path.insert(0, '{install}/src'); "
+            "from pathlib import Path; from landing_queue.pushhooks import chain_digest; "
+            "print(chain_digest(Path('${exchange}/chain')))\"").strip()
+        expect("the chain copy's digest is one", len(hook_sha) == 64, True, hook_sha)
         unit_text = (
             f"[Unit]\nRequires={check_name}\nAfter={check_name}\n"
             "[Service]\nType=oneshot\nUser=landing-queue\nGroup=landing-queue\n"
@@ -677,7 +685,8 @@ pkgs.testers.runNixOSTest {
             f"--pinned-git-config /etc/landing-queue/gitconfig --pinned-git-config-sha256 {config_sha} "
             f"--signing-key-sha256 {key_sha} --gate-runner ${launcherPath} "
             f"--gate-exchange ${exchange} --install-check-unit {check_name} "
-            "--gate-user landing-gate --managed-hooks /etc/landing-queue/managed-hooks\n"
+            "--gate-user landing-gate --managed-hooks /etc/landing-queue/managed-hooks "
+            f"--managed-hook-sha256 {hook_sha}\n"
         )
         # The hooks check on, which --gate-user needs: one manifest
         # line, the product repositories' pre-push hook.
