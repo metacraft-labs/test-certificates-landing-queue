@@ -668,10 +668,12 @@ pkgs.testers.runNixOSTest {
             "--git ${pkgs.git}/bin/git --instance-file ${instanceFile}\n"
         )
         # The switch on pins the queue push's chain copy
-        # (--managed-hook-sha256): its digest as the install's own code
-        # computes it, of the copy as it is (empty: no push ran yet).
+        # (--managed-hook-sha256): its digest as the queue's code computes
+        # it, of the copy as it is (empty: no push ran yet). Imported from
+        # the store's read-only copy with -B: importing from the install
+        # would leave __pycache__ there, which the install check refuses.
         hook_sha = machine.succeed(
-            f"cd / && ${pythonBin} -I -c \"import sys; sys.path.insert(0, '{install}/src'); "
+            "cd / && ${pythonBin} -I -B -c \"import sys; sys.path.insert(0, '${src}'); "
             "from pathlib import Path; from landing_queue.pushhooks import chain_digest; "
             "print(chain_digest(Path('${exchange}/chain')))\"").strip()
         expect("the chain copy's digest is one", len(hook_sha) == 64, True, hook_sha)
