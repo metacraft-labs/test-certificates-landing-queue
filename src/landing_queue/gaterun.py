@@ -1390,8 +1390,11 @@ def service_argv(config: Config, command_id: str, arguments: Path | None,
         "RemoveIPC=yes",
         # PrivateDevices= binds the host's /dev/shm into the private /dev,
         # where any user can leave files and sockets: each service gets an
-        # empty one of its own instead.
-        "TemporaryFileSystem=/dev/shm",
+        # empty one of its own instead, writable by the gate as /tmp is
+        # (POSIX shared memory and semaphores live there). Without the
+        # mode, systemd mounts it root's, 0755, and the gate can make
+        # nothing in it. See systemd.exec(5), TemporaryFileSystem=.
+        "TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev",
         # The host's /run (nscd, resolved, the system bus, every daemon's
         # socket) is replaced by an empty one; the kind's sockets there are
         # bound back. The probe asks the plain permissions instead.

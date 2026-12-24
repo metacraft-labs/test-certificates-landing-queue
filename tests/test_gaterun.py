@@ -192,7 +192,11 @@ class Fixture(unittest.TestCase):
 HARDENING = ("PrivateIPC=yes", "RemoveIPC=yes", "ProtectKernelTunables=yes",
              "ProtectKernelModules=yes", "ProtectKernelLogs=yes", "ProtectControlGroups=yes",
              "ProtectClock=yes", "ProtectHostname=yes", "RestrictRealtime=yes",
-             "SystemCallArchitectures=native", "TemporaryFileSystem=/dev/shm")
+             "SystemCallArchitectures=native",
+             # Private and empty, but writable by the gate as /tmp is
+             # (POSIX shared memory and semaphores live there): systemd
+             # mounts it root's, 0755, unless told the mode.
+             "TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev")
 
 
 class IdTest(unittest.TestCase):
