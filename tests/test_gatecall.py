@@ -295,7 +295,14 @@ class CallerTest(FilesTest):
         message = str(caught.exception)
         self.assertLess(len(message), 5000)
         self.assertIn("gaterun: last", message)
+        # A control character inside the kept tail is shown, not passed on.
+        run, _ = self.runner(write=False, said=b"gaterun: a\x1b[2Kb\rc\n")
+        with self.assertRaises(GateCallError) as caught:
+            self.caller().probe(PROTECTED, run)
+        message = str(caught.exception)
         self.assertNotIn("\x1b", message)
+        self.assertNotIn("\r", message)
+        self.assertIn("gaterun: a\\x1b[2Kb\\x0dc", message)
 
 
 class HookWrapperTest(unittest.TestCase):
