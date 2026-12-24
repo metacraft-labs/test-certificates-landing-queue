@@ -706,7 +706,10 @@ pkgs.testers.runNixOSTest {
         status, journal = start_queue()
         print(journal)
         expect("a check unit with an environment refuses the start", status != 0, True, journal)
-        expect("for that reason", "no environment" in journal, True, journal)
+        # Whichever check catches it first, the unit file's keys or the
+        # loaded unit's properties, names the key the drop-in set.
+        expect("for that reason", "EnvironmentFile=" in journal
+               and "the install-check unit" in journal, True, journal)
         machine.succeed(f"rm -r {dropin}", "systemctl daemon-reload")
 
         # The instance file writable by the queue user: root's check fails,
