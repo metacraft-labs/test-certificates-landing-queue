@@ -336,11 +336,11 @@ pkgs.testers.runNixOSTest {
         new = os.path.join(os.path.dirname(path), "." + os.path.basename(path) + ".new")
         machine.succeed(
             f"systemd-run --unit {unit} -p Type=exec -p User={user} "
-            f"${pythonBin} -I -c \"import os, socket; s = socket.socket(socket.AF_UNIX); "
+            f"${pythonBin} -I -c \"import os, signal, socket; s = socket.socket(socket.AF_UNIX); "
             f"s.bind('{new}'); os.chmod('{new}', {mode}); s.listen(); "
-            f"os.rename('{new}', '{path}'); os.pause()\"",
+            f"os.rename('{new}', '{path}'); signal.pause()\"",
             f"for i in $(seq 50); do test -S {path} && break; sleep 0.1; done",
-            f"test -S {path}")
+            f"test -S {path}", f"sleep 0.5 && systemctl is-active {unit}")
 
     def as_gate(command):
         return machine.execute(
