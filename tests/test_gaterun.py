@@ -21,6 +21,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -35,6 +36,14 @@ from landing_queue import gaterun
 from landing_queue.gaterun import GateRunError, Host
 
 ME = os.getuid()
+
+
+def _unshown(shown: str) -> str:
+    """What ``gaterun._shown`` shows, read back: each escape it writes
+    (``\\\\``, ``\\xNN``, ``\\uNNNN``, ``\\UNNNNNNNN``) as its character, so
+    that a test can check the showing loses nothing and invents nothing."""
+    return re.sub(r"\\(\\|x[0-9a-f]{2}|u[0-9a-f]{4}|U[0-9a-f]{8})",
+                  lambda m: "\\" if m[1] == "\\" else chr(int(m[1][1:], 16)), shown)
 GATE_UID, GATE_GID, QUEUE_UID = 61000, 61000, 61001
 TIP = "a" * 40
 NONCE = "b" * 32
@@ -813,6 +822,19 @@ class ExecuteTest(Fixture):
         import unicodedata
         self.assertFalse([c for c in said if c != "\t" and
                           unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp")], said)
+
+    def test_shown_stderr_cannot_pass_text_off_as_an_escape(self) -> None:
+        # A literal backslash is escaped too, so the text "\x0a" a service
+        # prints cannot pass for the escape of a newline it did not print.
+        literal = gaterun._shown(b"one\\x0atwo")
+        newline = gaterun._shown(b"one\ntwo")
+        self.assertEqual(newline, "one\\x0atwo")
+        self.assertEqual(literal, "one\\\\x0atwo")
+        self.assertNotEqual(literal, newline)
+        # And the shown text reads back as what was printed, both ways.
+        for printed in ("one\\x0atwo", "one\ntwo", "a\\\\b\\", "x\\u202ey‮z"):
+            with self.subTest(printed=printed):
+                self.assertEqual(_unshown(gaterun._shown(printed.encode())), printed)
 
     def test_the_service_capture_keeps_status_output_and_stderr_apart(self) -> None:
         status, output, errors = gaterun._service_capture(

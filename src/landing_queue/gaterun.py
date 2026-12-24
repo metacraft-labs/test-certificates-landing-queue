@@ -1082,9 +1082,12 @@ def _shown(data: bytes) -> str:
     line: decoded leniently, stripped, and every character of
     :data:`_ESCAPED_CATEGORIES` but tab shown escaped (newlines too), so a
     service's stderr can neither rewrite, reorder nor hide the runner's
-    own lines."""
+    own lines. A backslash is shown doubled, so text that reads like an
+    escape (a printed ``\\x0a``) cannot pass for one, and every escape
+    shown reads back as exactly one character printed."""
     text = data[-_MAX_CANARY_OUTPUT:].decode("utf-8", "replace").strip()
     return "".join(
+        "\\\\" if c == "\\" else
         _escaped(c) if c != "\t" and unicodedata.category(c) in _ESCAPED_CATEGORIES else c
         for c in text) or "(nothing)"
 
