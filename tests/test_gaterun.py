@@ -789,6 +789,31 @@ class ExecuteTest(Fixture):
             self.assertEqual(gaterun.execute(self.config, ID2, self.host).outcome, "passed")
         self.assertNotIn("noise", stderr.getvalue())
 
+    def test_shown_stderr_cannot_reorder_or_hide_the_runner_s_line(self) -> None:
+        # Format characters (Unicode Cf: bidirectional overrides and
+        # isolates, zero-width ones, the BOM) reorder or hide what a reader
+        # sees; C1 controls (U+009B is a one-character CSI) and the Unicode
+        # line and paragraph separators act as the C0 ones do. Each comes
+        # out escaped; tab and ordinary text, accented included, unchanged.
+        hostile = ("ok\u202eevil\u202c|\u2066iso\u2069|zero\u200bwidth\u200d|"
+                   "\ufeffbom|\u061c|c1\u009b2K|ls\u2028ps\u2029|tag\U000e0001|tab\there|é")
+        said = gaterun._shown(hostile.encode())
+        for raw, escaped in (("\u202e", "\\u202e"), ("\u202c", "\\u202c"),
+                             ("\u2066", "\\u2066"), ("\u2069", "\\u2069"),
+                             ("\u200b", "\\u200b"), ("\u200d", "\\u200d"),
+                             ("\ufeff", "\\ufeff"), ("\u061c", "\\u061c"),
+                             ("\u009b", "\\x9b"), ("\u2028", "\\u2028"),
+                             ("\u2029", "\\u2029"), ("\U000e0001", "\\U000e0001")):
+            with self.subTest(character=escaped):
+                self.assertNotIn(raw, said)
+                self.assertIn(escaped, said)
+        self.assertIn("tab\there|é", said)
+        self.assertTrue(said.startswith("ok\\u202eevil"), said)
+        # Every character left is one a terminal shows as itself.
+        import unicodedata
+        self.assertFalse([c for c in said if c != "\t" and
+                          unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp")], said)
+
     def test_the_service_capture_keeps_status_output_and_stderr_apart(self) -> None:
         status, output, errors = gaterun._service_capture(
             ["sh", "-c", "printf out; printf err >&2; exit 3"], 30)

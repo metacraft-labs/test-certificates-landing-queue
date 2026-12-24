@@ -88,6 +88,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -1057,14 +1058,35 @@ def _service_capture(argv: list[str], timeout: int) -> tuple[int, bytes, bytes]:
 _MAX_CANARY_OUTPUT = 4096
 
 
+#: The Unicode categories :func:`_shown` escapes: controls (C0, DEL and
+#: C1, where U+009B is a one-character CSI), format characters
+#: (bidirectional overrides and isolates, zero-width characters, the BOM),
+#: and the line and paragraph separators. See
+#: https://www.unicode.org/reports/tr44/#General_Category_Values and, for
+#: what format characters do to displayed text,
+#: https://www.unicode.org/reports/tr9/ (Trojan Source, CVE-2021-42574).
+_ESCAPED_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
+
+
+def _escaped(character: str) -> str:
+    """``character`` as a visible escape: ``\\xNN`` up to U+00FF,
+    ``\\uNNNN`` and ``\\UNNNNNNNN`` above."""
+    code = ord(character)
+    if code <= 0xFF:
+        return f"\\x{code:02x}"
+    return f"\\u{code:04x}" if code <= 0xFFFF else f"\\U{code:08x}"
+
+
 def _shown(data: bytes) -> str:
     """``data``'s last :data:`_MAX_CANARY_OUTPUT` bytes as text for one log
-    line: decoded leniently, stripped, each control character but tab
-    shown escaped (newlines too), so a service's stderr cannot rewrite the
-    runner's own lines."""
+    line: decoded leniently, stripped, and every character of
+    :data:`_ESCAPED_CATEGORIES` but tab shown escaped (newlines too), so a
+    service's stderr can neither rewrite, reorder nor hide the runner's
+    own lines."""
     text = data[-_MAX_CANARY_OUTPUT:].decode("utf-8", "replace").strip()
-    return re.sub(r"[\x00-\x08\x0a-\x1f\x7f]", lambda m: f"\\x{ord(m.group()):02x}",
-                  text) or "(nothing)"
+    return "".join(
+        _escaped(c) if c != "\t" and unicodedata.category(c) in _ESCAPED_CATEGORIES else c
+        for c in text) or "(nothing)"
 
 
 def _copy_output(process: subprocess.Popen) -> None:
