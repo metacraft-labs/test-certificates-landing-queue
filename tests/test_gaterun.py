@@ -511,6 +511,23 @@ class ServiceArgvTest(Fixture):
         self.assertNotIn("PrivateNetwork=yes", pushing)
         self.assertIn("PrivateNetwork=yes", self.properties(self.argv(arguments=None)))
 
+    def test_the_canary_may_run_before_any_attempt_exists(self) -> None:
+        # The start's canary can come before any gate made attempt/; a
+        # missing ReadWritePaths= target fails systemd's namespace setup
+        # (226/NAMESPACE) and the canary with it. Its own is optional ("-"),
+        # and it writes nothing; every other kind needs attempt/.
+        canary = self.properties(gaterun.service_argv(
+            self.config, ID, Path("/x/args"), "canary", Path("/x/pre")))
+        self.assertIn(f"ReadWritePaths=-{self.root}/gate/attempt", canary)
+        self.assertNotIn(f"ReadWritePaths={self.root}/gate/attempt", canary)
+        for kind in ("check", "prepare", "pre-push"):
+            with self.subTest(kind=kind):
+                properties = self.properties(self.argv(kind=kind))
+                self.assertIn(f"ReadWritePaths={self.root}/gate/attempt", properties)
+                self.assertFalse([p for p in properties if p.startswith("ReadWritePaths=-")])
+        self.assertIn(f"ReadWritePaths={self.root}/gate",
+                      self.properties(self.argv(arguments=None)))
+
     def test_the_probe_sees_plain_permissions(self) -> None:
         properties = self.properties(self.argv(kind="probe"))
         for prefix in ("InaccessiblePaths=", "ReadOnlyPaths=", "ProtectSystem=", "ProtectHome=",

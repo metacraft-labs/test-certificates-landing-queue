@@ -1420,8 +1420,12 @@ def service_argv(config: Config, command_id: str, arguments: Path | None,
         None if probe else f"InaccessiblePaths={' '.join(service_inaccessible(config, kind))}",
         f"ReadOnlyPaths={' '.join(config.read_only)}" if config.read_only and not probe
         else None,
+        # The canary's is optional ("-"): it may run at the queue's start,
+        # before any gate made attempt/, and writes nothing. For every
+        # other service a missing target fails the service (closed).
         None if probe else
-        f"ReadWritePaths={config.gate_root if reset else config.attempt_dir}",
+        f"ReadWritePaths={'-' if kind == 'canary' else ''}"
+        f"{config.gate_root if reset else config.attempt_dir}",
         "WorkingDirectory=/",
     ]
     argv = [str(config.systemd_run), "--wait", "--pipe", "--collect", "--quiet",
