@@ -281,6 +281,22 @@ class CallerTest(FilesTest):
             self.caller().probe(PROTECTED, run)
         self.assertEqual(list((self.state / "commands").iterdir()), [])
 
+    def test_no_verdict_carries_what_the_runner_said(self) -> None:
+        # The runner refuses before any verdict with a reason on stderr;
+        # the queue can only report it if the error carries it.
+        run, _ = self.runner(write=False, said=b"gaterun: the reason it refused\n")
+        with self.assertRaises(GateCallError) as caught:
+            self.caller().probe(PROTECTED, run)
+        self.assertIn("gaterun: the reason it refused", str(caught.exception))
+        # Bounded, and with no control character of the runner's.
+        run, _ = self.runner(write=False, said=b"\x1b[31mx" + b"y" * 100000 + b"gaterun: last\n")
+        with self.assertRaises(GateCallError) as caught:
+            self.caller().probe(PROTECTED, run)
+        message = str(caught.exception)
+        self.assertLess(len(message), 5000)
+        self.assertIn("gaterun: last", message)
+        self.assertNotIn("\x1b", message)
+
 
 class HookWrapperTest(unittest.TestCase):
     """The queue's hook wrapper: one exec of env -i, then sudo."""

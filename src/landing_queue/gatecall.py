@@ -168,6 +168,19 @@ def parse_verdict(data: bytes, command_id: str, kind: str, tree: str) -> Verdict
                    arguments)
 
 
+#: How much of the runner's output a no-verdict error carries: its tail.
+_SAID_LIMIT = 4000
+
+
+def _tail(said: str) -> str:
+    """The last :data:`_SAID_LIMIT` characters of what the runner printed,
+    each control character but newline and tab shown escaped, so a log line
+    of the queue's cannot be rewritten by the runner's output."""
+    text = said[-_SAID_LIMIT:].strip()
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", lambda m: f"\\x{ord(m.group()):02x}",
+                  text) or "(nothing)"
+
+
 def read_verdict(exchange: Path, command_id: str, kind: str, tree: str, *,
                  owners: tuple[int, ...] = (0,), group: int = 0) -> Verdict:
     """The verdict root wrote for ``command_id``. ``owners`` and ``group``
@@ -238,8 +251,13 @@ class Caller:
                 said = (done.stdout + done.stderr).decode("utf-8", "replace")
             except (OSError, subprocess.SubprocessError) as error:
                 said = str(error)
-            verdict = read_verdict(self.exchange, command_id, kind, tree,
-                                   owners=self.owners, group=self.group)
+            try:
+                verdict = read_verdict(self.exchange, command_id, kind, tree,
+                                       owners=self.owners, group=self.group)
+            except GateCallError as error:
+                # The runner's reason (it refuses before any verdict with a
+                # line on stderr) is the only account of why: keep its tail.
+                raise GateCallError(f"{error}; the runner said: {_tail(said)}") from error
         finally:
             remove_commands(self.state_dir, command_id)
         return verdict, said
