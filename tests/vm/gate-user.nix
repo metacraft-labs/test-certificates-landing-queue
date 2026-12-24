@@ -299,7 +299,9 @@ pkgs.testers.runNixOSTest {
       "d ${stateDir}/commands 0700 landing-queue landing-queue -"
       "d ${queueHome} 0700 landing-queue landing-queue -"
       "d ${recordStore} 0700 landing-queue landing-queue -"
-      "d /var/lib/landing-queue-keys 0755 root root -"
+      # The queue's own, mode 0700, as its signer requires of the key's
+      # directory; the key in it is 0600.
+      "d /var/lib/landing-queue-keys 0700 landing-queue landing-queue -"
       "d /etc/landing-queue 0755 root root -"
       # Case 2b writes the real content; the probe needs the file from case 2.
       "f ${pinnedConfig} 0644 root root -"
@@ -483,10 +485,13 @@ pkgs.testers.runNixOSTest {
             ("the queue's home", "${queueHome}", True),
             ("the state directory", "${stateDir}", True),
             ("the record store", "${recordStore}", True),
+            # Inside the queue's 0700 directory: opened with that directory,
+            # since opening the key alone exposes nothing (checked below).
             ("the signing key", "${signingKey}", False),
             ("the instance file", "${instanceFile}", False),
             ("the queue's runtime directory", "/run/user/991", True),
         )
+        key_dir = "/var/lib/landing-queue-keys"
         for name, path, is_dir in classes:
             read = "rx" if is_dir else "r"
             saved = machine.succeed(f"stat -c '%a %U %G' {path}").split()
@@ -495,13 +500,33 @@ pkgs.testers.runNixOSTest {
                 ("the gate's group", f"chgrp landing-gate {path} && chmod g+{read} {path}"),
                 ("an ACL", f"setfacl -m u:landing-gate:{read} {path}"),
             )
+            # The key's directory is opened for search with the key, the same
+            # way: opening the key alone exposes nothing through 0700.
+            with_dir = path == "${signingKey}"
+            dir_saved = machine.succeed(f"stat -c '%a %U %G' {key_dir}").split()
+            dir_ways = {
+                "other": f"chmod o+x {key_dir}",
+                "the gate's group": f"chgrp landing-gate {key_dir} && chmod g+x {key_dir}",
+                "an ACL": f"setfacl -m u:landing-gate:x {key_dir}",
+            }
             for way, opening in ways:
                 machine.succeed(opening)
+                if with_dir:
+                    # The key opened alone stays closed (a control on the
+                    # directory's protection).
+                    outcome, out = call("probe")
+                    expect(f"{name} opened by {way} alone stays closed in its directory",
+                           outcome, "passed", out)
+                    machine.succeed(dir_ways[way])
                 outcome, out = call("probe")
                 expect(f"the probe fails on {name} opened by {way}", outcome, "failed", out)
                 machine.succeed(f"setfacl -b {path}",
                                 f"chown {saved[1]}:{saved[2]} {path}",
                                 f"chmod {saved[0]} {path}")
+                if with_dir:
+                    machine.succeed(f"setfacl -b {key_dir}",
+                                    f"chown {dir_saved[1]}:{dir_saved[2]} {key_dir}",
+                                    f"chmod {dir_saved[0]} {key_dir}")
                 outcome, out = call("probe")
                 expect(f"the probe passes again once {name} is closed", outcome, "passed", out)
         # The pinned git configuration may be read, never written.
@@ -706,8 +731,10 @@ pkgs.testers.runNixOSTest {
             machine.succeed("chown root:landing-queue ${instanceFile}",
                             "chmod 0640 ${instanceFile}")
 
-        # Open the signing key to the gate: the start refuses on the probe.
-        machine.succeed("chmod o+r ${signingKey}")
+        # Open the record store to the gate: the start refuses on the probe.
+        # (Not the signing key: the signer refuses a key of another mode
+        # before the probe runs.)
+        machine.succeed("chmod o+rx ${recordStore}")
         status, journal = start_queue()
         print(journal)
         expect("root's install check passed first (anti-vacuity)",
@@ -719,7 +746,7 @@ pkgs.testers.runNixOSTest {
                False, journal)
         expect("nor the canary", "the canary passed" in journal, False, journal)
         # Close it again: the start gets past the probe to the not-yet refusal.
-        machine.succeed("chmod o-r ${signingKey}")
+        machine.succeed("chmod o-rx ${recordStore}")
         status, journal = start_queue()
         print(journal)
         expect("the probe passes at start", "the access probe passed" in journal, True, journal)
