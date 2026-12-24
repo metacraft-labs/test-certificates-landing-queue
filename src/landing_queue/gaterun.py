@@ -898,7 +898,7 @@ def nix_trust_problems(config: Config, host: Host) -> list[str]:
     paths unsigned, which would break the store-path pin of everything
     root runs; empty when it may not. The running daemon is asked as each
     user (``nix store info --store daemon --json``: its ``trusted`` must be
-    ``false``), and the configuration is read as a second check: no
+    ``false``, or ``0``, which nix before 2.34 prints for the same answer), and the configuration is read as a second check: no
     ``trusted-users`` entry may match either user (``*`` matches everyone,
     ``@group`` its members), and ``require-sigs`` must be ``true``. A check
     that cannot run is a problem."""
@@ -916,7 +916,10 @@ def nix_trust_problems(config: Config, host: Host) -> list[str]:
             trusted = json.loads(out.decode("utf-8")).get("trusted") if status == 0 else None
         except (UnicodeDecodeError, ValueError, AttributeError):
             trusted = None
-        if trusted is not False:
+        # false, or the 0 nix before 2.34 prints for its enum; never 0.0,
+        # "0" or null. bool is an int subclass, so True must not pass as 1.
+        distrusted = trusted is False or (type(trusted) is int and trusted == 0)
+        if not distrusted:
             problems.append(f"the nix daemon does not say it distrusts {users[uid]} "
                             f"(nix store info exit {status}, trusted {trusted!r})")
     status, out = host.run_nix([str(NIX), "config", "show", "--json"], None)

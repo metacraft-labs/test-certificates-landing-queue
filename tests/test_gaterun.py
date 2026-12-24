@@ -921,6 +921,18 @@ class ExecuteTest(Fixture):
         gaterun.execute(self.config, ID2, self.host)
         self.assertEqual(self.nix_calls, [])
 
+    def test_an_older_nix_s_numeric_distrust_is_distrust(self) -> None:
+        # Nix before 2.34 prints the flag as a number: 0 for not trusted.
+        self.nix_trusted = {GATE_UID: b'{"trusted":0,"url":"daemon","version":"2.31.3"}',
+                            QUEUE_UID: b'{"trusted":0,"url":"daemon","version":"2.31.3"}'}
+        self.commands(kind="probe")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            outcome = gaterun.execute(self.config, ID, self.host)
+        self.assertNotIn("distrusts", stderr.getvalue())
+        self.assertNotEqual(outcome.outcome, "refused")
+        self.assertNotEqual(self.ran, [])
+
     def test_a_user_the_nix_daemon_trusts_refuses_the_probe(self) -> None:
         # Either can add store paths unsigned, which breaks the store-path
         # pin of everything root runs; asked of the running daemon.
@@ -931,6 +943,15 @@ class ExecuteTest(Fixture):
                 {QUEUE_UID: b'{"trusted":1}'}), "lq-queue"),
             ("no answer", lambda: self.nix_trusted.update({GATE_UID: b'{"url":"daemon"}'}),
              "lq-gate"),
+            # Only false, or the 0 an older nix prints for it, says distrust.
+            ("a string zero", lambda: self.nix_trusted.update({GATE_UID: b'{"trusted":"0"}'}),
+             "lq-gate"),
+            ("a float zero", lambda: self.nix_trusted.update({GATE_UID: b'{"trusted":0.0}'}),
+             "lq-gate"),
+            ("another number", lambda: self.nix_trusted.update({QUEUE_UID: b'{"trusted":2}'}),
+             "lq-queue"),
+            ("null", lambda: self.nix_trusted.update({QUEUE_UID: b'{"trusted":null}'}),
+             "lq-queue"),
             ("not JSON", lambda: self.nix_trusted.update({QUEUE_UID: b"trusted: false"}),
              "lq-queue"),
             ("nix failed", lambda: setattr(self, "nix_status", 1), "nix"),
