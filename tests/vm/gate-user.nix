@@ -315,7 +315,7 @@ pkgs.testers.runNixOSTest {
   };
 
   testScript = ''
-    import contextlib, json, os, re, shlex
+    import contextlib, json, re, shlex
 
     ID_TIP = "a" * 40
     TREE = "b" * 40
@@ -327,18 +327,17 @@ pkgs.testers.runNixOSTest {
 
     def listen_at(path, unit, user="root"):
         """A listening socket at path, of user, mode 0777 for a queue
-        user's (0666 for root's), in a transient service of its own: a
-        listener started in the background of a test command dies once the
-        command returns. Bound under another name and renamed into place
-        once it listens, so the name never stands for a socket that
-        refuses. Stopped with systemctl stop <unit>."""
+        user's (0666 for root's), in a transient service of its own, so
+        that it outlives the command that starts it. Bound at path itself,
+        never renamed into place: the kernel's socket table, which the
+        runner reads, keeps the name a socket was bound at. Ready once the
+        name exists and the service is still active. Stopped with
+        systemctl stop <unit>."""
         mode = "0o666" if user == "root" else "0o777"
-        new = os.path.join(os.path.dirname(path), "." + os.path.basename(path) + ".new")
         machine.succeed(
             f"systemd-run --unit {unit} -p Type=exec -p User={user} "
             f"${pythonBin} -I -c \"import os, signal, socket; s = socket.socket(socket.AF_UNIX); "
-            f"s.bind('{new}'); os.chmod('{new}', {mode}); s.listen(); "
-            f"os.rename('{new}', '{path}'); signal.pause()\"",
+            f"s.bind('{path}'); os.chmod('{path}', {mode}); s.listen(); signal.pause()\"",
             f"for i in $(seq 50); do test -S {path} && break; sleep 0.1; done",
             f"test -S {path}", f"sleep 0.5 && systemctl is-active {unit}")
 
