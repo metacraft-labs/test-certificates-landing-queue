@@ -222,7 +222,12 @@ def _parser() -> argparse.ArgumentParser:
                      help="the root runner's exchange directory, holding its verdicts")
     run.add_argument("--gate-user",
                      help="the gate user's name, whose reach the file:// checks judge "
-                          "(needs --managed-hooks)")
+                          "(needs --managed-hooks and --gate-run-config)")
+    run.add_argument("--gate-run-config", type=Path,
+                     help="the root runner's configuration file, whose gate_user, ids and "
+                          "exchange --gate-user and --gate-exchange must match")
+    run.add_argument("--gate-run-config-sha256",
+                     help="the pinned sha256 of the root runner's configuration file")
     run.add_argument("--managed-hook-sha256",
                      help="the pinned digest of the queue push's chain copy (switch on)")
     run.add_argument("--install-check-unit",
@@ -339,6 +344,9 @@ def run_config(args: argparse.Namespace, environ):
                                managed_hook_sha256=args.managed_hook_sha256,
                                gate_runner=args.gate_runner, gate_exchange=args.gate_exchange,
                                gate_user=getattr(args, "gate_user", None),
+                               gate_run_config=getattr(args, "gate_run_config", None),
+                               gate_run_config_sha256=getattr(args, "gate_run_config_sha256",
+                                                              None),
                                install_check_unit=getattr(args, "install_check_unit", None))
 
 

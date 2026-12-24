@@ -60,6 +60,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import grp
 import json
 import os
 import pwd
@@ -78,7 +79,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from landing_queue import gatecall, gitcmd, hookset, keystore, localconfig, pinnedconfig
+from landing_queue import gatecall, gaterun, gitcmd, hookset, keystore, localconfig, pinnedconfig
 from landing_queue.installcheck import ownership_problems
 from landing_queue.signing import Signer, SigningError
 from landing_queue.pushhooks import PushHooks, PushHooksError, copy_chain
@@ -646,6 +647,11 @@ class InstanceConfig:
     #: The gate user's name (run --gate-user): the identity the file://
     #: reach checks judge against. Off (None) by default.
     gate_user: str | None = None
+    #: The root runner's configuration file and its pinned sha256 (run
+    #: --gate-run-config, --gate-run-config-sha256): --gate-user must name
+    #: the account that file makes every gate service run as.
+    gate_run_config: Path | None = None
+    gate_run_config_sha256: str | None = None
     #: The root unit that checks the install (switch on), run's
     #: --install-check-unit.
     install_check_unit: str | None = None
@@ -908,16 +914,25 @@ def _contains(checkout: Path, descendant: str, ancestor: str) -> bool:
     return done.returncode == 0
 
 
-def gate_user_identity(name: str) -> tuple[int, tuple[int, ...]]:
-    """The uid and group ids of the user ``name``: its passwd entry's uid,
-    and its primary group with every group that lists it
-    (``getgrouplist(3)``).
+def gate_user_identity(name: str) -> tuple[int, int, tuple[int, ...]]:
+    """The uid, primary gid and group ids of the user ``name``: its passwd
+    entry's uid and gid, and its primary group with every group that lists
+    it (``getgrouplist(3)``).
 
     Raises:
         KeyError: there is no such user.
     """
     entry = pwd.getpwnam(name)
-    return entry.pw_uid, tuple(os.getgrouplist(name, entry.pw_gid))
+    return entry.pw_uid, entry.pw_gid, tuple(os.getgrouplist(name, entry.pw_gid))
+
+
+def group_id(name: str) -> int:
+    """The gid of the group ``name``.
+
+    Raises:
+        KeyError: there is no such group.
+    """
+    return grp.getgrnam(name).gr_gid
 
 
 class Queue:
@@ -939,8 +954,10 @@ class Queue:
         # Who must not be able to write the gate remote's file:// path
         # (J18-P4): the gate user (uid, group ids); by default this process.
         self.gate_identity = gate_identity or (os.geteuid(), tuple(os.getgroups()))
-        # How --gate-user's name becomes (uid, group ids); tests replace it.
-        self.user_lookup: Callable[[str], tuple[int, tuple[int, ...]]] = gate_user_identity
+        # How --gate-user's name becomes (uid, primary gid, group ids), and
+        # a group's name its gid; tests replace both.
+        self.user_lookup: Callable[[str], tuple[int, int, tuple[int, ...]]] = gate_user_identity
+        self.group_lookup: Callable[[str], int] = group_id
         # Who may own a trusted file (root), and the members of a group by
         # id; tests replace both, since they cannot make root-owned files.
         self.trusted_owners: tuple[int, ...] = (0,)
@@ -1696,7 +1713,8 @@ class Queue:
     #: installed unit's.
     PINNED_FLAGS = ("--pinned-git-config", "--pinned-git-config-sha256", "--managed-hooks",
                     "--signing-key-sha256", "--gate-runner", "--gate-exchange",
-                    "--install-check-unit", "--managed-hook-sha256", "--gate-user")
+                    "--install-check-unit", "--managed-hook-sha256", "--gate-user",
+                    "--gate-run-config", "--gate-run-config-sha256")
 
     def _check_flag_drift(self) -> None:
         """Refuse to start when the running security flags differ from the
@@ -1775,7 +1793,10 @@ class Queue:
                                        if self.config.gate_exchange else None),
                    "--install-check-unit": self.config.install_check_unit,
                    "--managed-hook-sha256": self.config.managed_hook_sha256,
-                   "--gate-user": self.config.gate_user}
+                   "--gate-user": self.config.gate_user,
+                   "--gate-run-config": (str(self.config.gate_run_config)
+                                         if self.config.gate_run_config else None),
+                   "--gate-run-config-sha256": self.config.gate_run_config_sha256}
         for flag in self.PINNED_FLAGS:
             if installed.get(flag) != running[flag]:
                 raise ConfigError(f"{flag} is {running[flag]!r} here but "
@@ -2210,14 +2231,26 @@ class Queue:
     def _check_gate_user(self) -> None:
         """With ``--gate-user``, refuse a start while the switch is off (gate
         code then runs as the queue user, whose reach is the one to judge)
-        or while the hooks check is off,
-        and make the gate user's uid and groups the identity every check of
-        the gate user's reach judges against, in place of the queue's own: a
-        ``file://`` path the queue user owns is out of the gate user's
-        reach. Root, the queue's own uid, or a name with no user refuses.
+        or while the hooks check is off, and tie the name to the root
+        runner's configuration file (``--gate-run-config``): the file is
+        read with the pinned file checks (root's, mode 0444, no link, every
+        parent root's), must hash to ``--gate-run-config-sha256``, and is
+        parsed by the runner's own parser. The start refuses unless
+        ``--gate-user`` is its ``gate_user``, that account's uid and primary
+        gid are its ``gate_uid`` and ``gate_gid``, its ``gate_group`` has
+        gid ``gate_gid``, its ``queue_uid`` is this process's uid and its
+        ``exchange`` is ``--gate-exchange``. A free name would let the reach
+        checks judge an account the runner's services never run as.
+
+        Then the gate user's uid and groups become the identity every check
+        of the gate user's reach judges against, in place of the queue's
+        own: a ``file://`` path the queue user owns is out of the gate
+        user's reach. Root, the queue's own uid, or a name with no user
+        refuses.
 
         Raises:
-            ConfigError: naming ``--gate-user``.
+            ConfigError: naming ``--gate-user`` or the file's key, with both
+                values.
         """
         name = self.config.gate_user
         if name is None:
@@ -2233,15 +2266,64 @@ class Queue:
             raise ConfigError("--gate-user is given but the hooks check is off (no "
                               "--managed-hooks): a hook planted while it was off would keep "
                               "running as the queue user")
+        runner = self._gate_run_config()
+        source = f"--gate-run-config {self.config.gate_run_config}"
+        if name != runner.gate_user:
+            raise ConfigError(f"--gate-user {name!r} differs from gate_user "
+                              f"{runner.gate_user!r} in {source}")
         try:
-            uid, groups = self.user_lookup(name)
+            uid, gid, groups = self.user_lookup(name)
         except KeyError as error:
             raise ConfigError(f"--gate-user {name!r} names no user") from error
         if uid == 0:
             raise ConfigError(f"--gate-user {name!r} is root")
         if uid == os.geteuid():
             raise ConfigError(f"--gate-user {name!r} is the queue's own user")
-        self.gate_identity = (uid, tuple(groups))
+        if uid != runner.gate_uid:
+            raise ConfigError(f"--gate-user {name!r} has uid {uid}, but gate_uid is "
+                              f"{runner.gate_uid} in {source}")
+        if gid != runner.gate_gid:
+            raise ConfigError(f"--gate-user {name!r} has primary gid {gid}, but gate_gid is "
+                              f"{runner.gate_gid} in {source}")
+        try:
+            group_gid = self.group_lookup(runner.gate_group)
+        except KeyError as error:
+            raise ConfigError(f"gate_group {runner.gate_group!r} in {source} names no "
+                              "group") from error
+        if group_gid != runner.gate_gid:
+            raise ConfigError(f"gate_group {runner.gate_group!r} has gid {group_gid}, but "
+                              f"gate_gid is {runner.gate_gid} in {source}")
+        if runner.queue_uid != os.geteuid():
+            raise ConfigError(f"queue_uid is {runner.queue_uid} in {source}, but this queue "
+                              f"runs as uid {os.geteuid()}")
+        if self.config.gate_exchange is None or runner.exchange != self.config.gate_exchange:
+            raise ConfigError(f"exchange is {str(runner.exchange)!r} in {source}, but "
+                              f"--gate-exchange is "
+                              f"{str(self.config.gate_exchange) if self.config.gate_exchange else None!r}")
+        self.gate_identity = (runner.gate_uid, tuple(groups))
+
+    def _gate_run_config(self) -> gaterun.Config:
+        """The root runner's configuration (``--gate-run-config``), read as
+        the runner reads it: root's, mode 0444, through no link or writable
+        directory, hashing to ``--gate-run-config-sha256``, and parsed by
+        the runner's own strict parser.
+
+        Raises:
+            ConfigError: the flag is missing, or any check fails; the
+                message names it.
+        """
+        path = self.config.gate_run_config
+        if path is None:
+            raise ConfigError("--gate-user is given without --gate-run-config: the gate user "
+                              "must be the account the root runner's configuration names")
+        try:
+            data = read_pinned_file(path, self.config.gate_run_config_sha256 or "",
+                                    owners=self.trusted_owners, group=self.trusted_group,
+                                    mode=0o444)
+            return gaterun.parse_config(data)
+        except (TrustedFileError, gaterun.GateRunError) as error:
+            raise ConfigError(f"the root runner's configuration (--gate-run-config): "
+                              f"{error}") from error
 
     def _check_remote(self) -> None:
         """Refuse to start on a gate remote that breaks the remote rule:

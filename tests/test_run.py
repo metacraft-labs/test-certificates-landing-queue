@@ -2052,7 +2052,7 @@ class GateUserTest(LoopFixture):
         queue = self.queue_with(gate_user="lq-gate", managed_hooks=manifest)
         # An identity unlike the one the queue was built with, so that
         # taking it before refusing would show.
-        queue.user_lookup = lambda user: (65533, (4242,))
+        queue.user_lookup = lambda user: (65533, 65533, (4242,))
         self.assertNotEqual((65533, (4242,)), TEST_GATE_IDENTITY)
         with self.assertRaises(ConfigError) as caught:
             queue.start()
@@ -2069,54 +2069,104 @@ class GateUserTest(LoopFixture):
         from landing_queue import run as run_module
 
         entry = pwd.getpwuid(os.getuid())
-        uid, groups = run_module.gate_user_identity(entry.pw_name)
+        uid, gid, groups = run_module.gate_user_identity(entry.pw_name)
         self.assertEqual(uid, entry.pw_uid)
+        self.assertEqual(gid, entry.pw_gid)
         self.assertIn(entry.pw_gid, groups)
         self.assertEqual(set(groups), set(os.getgrouplist(entry.pw_name, entry.pw_gid)))
         missing = "lq-no-such-user-" + "x" * 8
         with self.assertRaises(KeyError):
             run_module.gate_user_identity(missing)
 
+    def test_the_real_group_lookup_gives_the_gid(self) -> None:
+        import grp
+
+        from landing_queue import run as run_module
+
+        entry = grp.getgrgid(os.getgid())
+        self.assertEqual(run_module.group_id(entry.gr_name), entry.gr_gid)
+        with self.assertRaises(KeyError):
+            run_module.group_id("lq-no-such-group-" + "x" * 8)
+
 
 
 class GateUserDriftTest(ManagedHooksDriftTest):
     """With the switch on: --gate-user is drift-checked against the
-    installed unit, needs the hooks check, and makes the gate user the
-    identity the file:// reach checks judge against."""
+    installed unit, needs the hooks check, must be the account of the root
+    runner's configuration file (--gate-run-config), and makes the gate
+    user the identity the file:// reach checks judge against."""
+
+    GATE_ID = 65534
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.write_gate_run()
+
+    def write_gate_run(self, **changes) -> None:
+        """The root runner's configuration, as infra would install it (mode
+        0444, in the pinned directory), naming lq-gate and this test's
+        exchange; ``changes`` override its keys."""
+        from test_gaterun import config_text
+
+        values = {"gate_user": "lq-gate", "gate_group": "lq-gate", "gate_uid": self.GATE_ID,
+                  "gate_gid": self.GATE_ID, "queue_uid": os.geteuid(),
+                  "exchange": str(self.root / "exchange")}
+        values.update(changes)
+        self.gate_run = self.pinned_dir / "gate-run.toml"
+        if self.gate_run.exists():
+            self.gate_run.chmod(0o644)
+        data = config_text(self.root, **values).encode()
+        self.gate_run.write_bytes(data)
+        self.gate_run.chmod(0o444)
+        import hashlib
+
+        self.gate_run_sha = hashlib.sha256(data).hexdigest()
 
     def gate_flags(self) -> str:
         return self.pin_flags() + f" --managed-hooks {self.pinned_dir / 'managed-hooks'}"
 
+    def tie_flags(self) -> str:
+        return (f" --gate-exchange {self.root / 'exchange'} --gate-run-config {self.gate_run}"
+                f" --gate-run-config-sha256 {self.gate_run_sha}")
+
     def gate_user_queue(self, unit: Path, identity: tuple[int, tuple[int, ...]] = (65534, ()),
-                        name: str = "lq-gate") -> Queue:
+                        name: str = "lq-gate", gid: int = 65534,
+                        groups: dict[str, int] | None = None) -> Queue:
         import dataclasses
 
         queue = self.hooks_queue(unit)
-        queue.config = dataclasses.replace(queue.config, gate_user=name)
+        queue.config = dataclasses.replace(queue.config, gate_user=name,
+                                           gate_exchange=self.root / "exchange",
+                                           gate_run_config=self.gate_run,
+                                           gate_run_config_sha256=self.gate_run_sha)
         self.looked_up: list[str] = []
+        known_groups = {"lq-gate": self.GATE_ID} if groups is None else groups
 
-        def lookup(user: str) -> tuple[int, tuple[int, ...]]:
+        def lookup(user: str) -> tuple[int, int, tuple[int, ...]]:
             self.looked_up.append(user)
             if user != "lq-gate":
                 raise KeyError(user)
-            return identity
+            return identity[0], gid, identity[1]
 
         queue.user_lookup = lookup
+        queue.group_lookup = lambda group: known_groups[group]
         return queue
 
-    def gate_unit(self) -> Path:
-        return self.unit(self.gate_flags() + " --gate-user lq-gate")
+    def gate_unit(self, name: str = "lq-gate") -> Path:
+        return self.unit(self.gate_flags() + f" --gate-user {name}" + self.tie_flags())
+
+    def refusal(self, queue: Queue) -> str:
+        with self.assertRaises(ConfigError) as caught:
+            queue.start()
+        return str(caught.exception)
 
     def test_a_unit_without_the_gate_user_refuses(self) -> None:
-        with self.assertRaises(ConfigError) as caught:
-            self.gate_user_queue(self.unit(self.gate_flags())).start()
-        self.assertIn("--gate-user", str(caught.exception))
+        said = self.refusal(self.gate_user_queue(self.unit(self.gate_flags() + self.tie_flags())))
+        self.assertIn("--gate-user", said)
 
     def test_another_gate_user_in_the_unit_refuses(self) -> None:
-        unit = self.unit(self.gate_flags() + " --gate-user other")
-        with self.assertRaises(ConfigError) as caught:
-            self.gate_user_queue(unit).start()
-        self.assertIn("--gate-user", str(caught.exception))
+        said = self.refusal(self.gate_user_queue(self.gate_unit("other")))
+        self.assertIn("--gate-user", said)
 
     def test_the_same_gate_user_passes(self) -> None:
         self.gate_user_queue(self.gate_unit()).start()
@@ -2128,10 +2178,9 @@ class GateUserDriftTest(ManagedHooksDriftTest):
 
         queue = self.gate_user_queue(self.gate_unit())
         queue.config = dataclasses.replace(queue.config, managed_hooks=None)
-        with self.assertRaises(ConfigError) as caught:
-            queue.start()
-        self.assertIn("--managed-hooks", str(caught.exception))
-        self.assertIn("--gate-user", str(caught.exception))
+        said = self.refusal(queue)
+        self.assertIn("--managed-hooks", said)
+        self.assertIn("--gate-user", said)
 
     def test_the_remote_is_judged_against_the_gate_user(self) -> None:
         # The origin is this test's (the queue user's): out of a foreign
@@ -2144,9 +2193,8 @@ class GateUserDriftTest(ManagedHooksDriftTest):
         # start, whatever identity the queue was built with.
         os.chown(self.origin, -1, os.getgid())
         self.origin.chmod(0o775)
-        with self.assertRaises(ConfigError) as caught:
-            self.gate_user_queue(self.gate_unit(), (65534, (os.getgid(),))).start()
-        self.assertIn("writable by the gate user", str(caught.exception))
+        said = self.refusal(self.gate_user_queue(self.gate_unit(), (65534, (os.getgid(),))))
+        self.assertIn("writable by the gate user", said)
         # Its groups count: without the group, the same uid passes.
         self.gate_user_queue(self.gate_unit()).start()
 
@@ -2157,11 +2205,108 @@ class GateUserDriftTest(ManagedHooksDriftTest):
             ("lq-gate", (os.geteuid(), ()), "the queue's own"),
         ):
             with self.subTest(said=said):
-                queue = self.gate_user_queue(self.gate_unit(), identity, name)
-                with self.assertRaises(ConfigError) as caught:
-                    queue.start()
-                self.assertIn(said, str(caught.exception))
-                self.assertIn("--gate-user", str(caught.exception))
+                self.write_gate_run(gate_user=name)
+                queue = self.gate_user_queue(self.gate_unit(name), identity, name)
+                refused = self.refusal(queue)
+                self.assertIn(said, refused)
+                self.assertIn("--gate-user", refused)
+
+    # The tie to the root runner's configuration (Spec: a refusal per key,
+    # naming the key and both values; a control with all of them equal).
+
+    def test_the_tie_control_starts_and_judges_by_the_file_s_uid(self) -> None:
+        queue = self.gate_user_queue(self.gate_unit(), (self.GATE_ID, (self.GATE_ID, 4242)))
+        queue.start()
+        self.assertEqual(queue.gate_identity, (self.GATE_ID, (self.GATE_ID, 4242)))
+
+    def test_a_gate_user_other_than_the_file_s_refuses(self) -> None:
+        self.write_gate_run(gate_user="lq-other")
+        said = self.refusal(self.gate_user_queue(self.gate_unit()))
+        for part in ("gate_user", "'lq-gate'", "'lq-other'", "--gate-user"):
+            self.assertIn(part, said)
+
+    def test_an_account_with_another_uid_refuses(self) -> None:
+        said = self.refusal(self.gate_user_queue(self.gate_unit(), (65533, ())))
+        for part in ("gate_uid", "65533", str(self.GATE_ID)):
+            self.assertIn(part, said)
+
+    def test_an_account_with_another_primary_gid_refuses(self) -> None:
+        said = self.refusal(self.gate_user_queue(self.gate_unit(), gid=4242))
+        for part in ("gate_gid", "primary gid 4242", str(self.GATE_ID)):
+            self.assertIn(part, said)
+
+    def test_a_gate_group_with_another_gid_refuses(self) -> None:
+        said = self.refusal(self.gate_user_queue(self.gate_unit(), groups={"lq-gate": 4242}))
+        for part in ("gate_group", "gid 4242", str(self.GATE_ID)):
+            self.assertIn(part, said)
+        said = self.refusal(self.gate_user_queue(self.gate_unit(), groups={}))
+        self.assertIn("names no group", said)
+
+    def test_another_queue_uid_refuses(self) -> None:
+        self.write_gate_run(queue_uid=os.geteuid() + 1)
+        said = self.refusal(self.gate_user_queue(self.gate_unit()))
+        for part in ("queue_uid", str(os.geteuid() + 1), str(os.geteuid())):
+            self.assertIn(part, said)
+
+    def test_another_exchange_refuses(self) -> None:
+        other = str(self.root / "other-exchange")
+        self.write_gate_run(exchange=other)
+        said = self.refusal(self.gate_user_queue(self.gate_unit()))
+        for part in ("exchange", other, str(self.root / "exchange"), "--gate-exchange"):
+            self.assertIn(part, said)
+
+    def test_a_file_that_does_not_hash_to_its_pin_refuses(self) -> None:
+        import dataclasses
+
+        pinned = self.gate_run_sha
+        self.write_gate_run(gate_timeout_seconds=601)
+        self.gate_run_sha = pinned
+        said = self.refusal(self.gate_user_queue(self.gate_unit()))
+        self.assertIn("--gate-run-config", said)
+        self.assertIn("sha256", said)
+        # And with no pin at all.
+        queue = self.gate_user_queue(self.unit(
+            self.gate_flags() + " --gate-user lq-gate"
+            + f" --gate-exchange {self.root / 'exchange'} --gate-run-config {self.gate_run}"))
+        queue.config = dataclasses.replace(queue.config, gate_run_config_sha256=None)
+        self.assertIn("sha256", self.refusal(queue))
+
+    def test_a_group_writable_or_linked_file_refuses(self) -> None:
+        self.gate_run.chmod(0o464)
+        said = self.refusal(self.gate_user_queue(self.gate_unit()))
+        self.assertIn("mode", said)
+        self.gate_run.chmod(0o444)
+        link = self.pinned_dir / "gate-run-link.toml"
+        link.symlink_to(self.gate_run)
+        real = self.gate_run
+        self.gate_run = link
+        said = self.refusal(self.gate_user_queue(self.gate_unit()))
+        self.assertIn("link", said)
+        self.gate_run = real
+
+    def test_the_gate_user_without_the_runner_s_file_refuses(self) -> None:
+        import dataclasses
+
+        queue = self.gate_user_queue(self.unit(
+            self.gate_flags() + " --gate-user lq-gate" + f" --gate-exchange {self.root / 'exchange'}"))
+        queue.config = dataclasses.replace(queue.config, gate_run_config=None,
+                                           gate_run_config_sha256=None)
+        said = self.refusal(queue)
+        self.assertIn("--gate-user", said)
+        self.assertIn("--gate-run-config", said)
+
+    def test_run_takes_the_runner_s_file_from_argv_only(self) -> None:
+        from landing_queue import cli
+
+        args = cli._parser().parse_args(["run", "--gate-run-config", str(self.gate_run),
+                                         "--gate-run-config-sha256", self.gate_run_sha])
+        config = cli.run_config(args, self.env)
+        self.assertEqual(config.gate_run_config, self.gate_run)
+        self.assertEqual(config.gate_run_config_sha256, self.gate_run_sha)
+        unit = self.unit(self.gate_flags() + " --gate-user lq-gate"
+                         + f" --gate-exchange {self.root / 'exchange'}")
+        said = self.refusal(self.gate_user_queue(unit))
+        self.assertIn("--gate-run-config", said)
 
 
 class SigningKeyDriftTest(FlagDriftTest):
