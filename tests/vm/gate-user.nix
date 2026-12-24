@@ -645,8 +645,15 @@ pkgs.testers.runNixOSTest {
             "ExecStart=${pythonBin} -s -P -m landing_queue.cli run "
             f"--pinned-git-config /etc/landing-queue/gitconfig --pinned-git-config-sha256 {config_sha} "
             f"--signing-key-sha256 {key_sha} --gate-runner ${launcherPath} "
-            f"--gate-exchange ${exchange} --install-check-unit {check_name}\n"
+            f"--gate-exchange ${exchange} --install-check-unit {check_name} "
+            "--gate-user landing-gate --managed-hooks /etc/landing-queue/managed-hooks\n"
         )
+        # The hooks check on, which --gate-user needs: one manifest
+        # line, the product repositories' pre-push hook.
+        machine.succeed(
+            "printf 'product pre-push %s\\n' $(printf x | sha256sum | cut -d' ' -f1) "
+            "> /etc/landing-queue/managed-hooks",
+            "chmod 0644 /etc/landing-queue/managed-hooks")
         machine.succeed(f"cat > {check_unit} <<'EOF'\n{check_text}EOF", f"chmod 0644 {check_unit}",
                         f"cat > {unit} <<'EOF'\n{unit_text}EOF", f"chmod 0644 {unit}",
                         "systemctl daemon-reload")
