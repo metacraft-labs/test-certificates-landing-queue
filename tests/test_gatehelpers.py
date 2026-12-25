@@ -142,11 +142,23 @@ open(out, "w").write(" ".join(results))
 """
 
 
-@unittest.skipUnless(_landlock_abi() >= 6, "this kernel has no Landlock ABI 6 (Linux 6.12)")
 class ScopeTest(Scratch):
     """The command gateexec runs is scoped by Landlock: no abstract Unix
     socket made outside it, no signal to a process outside it. Real
-    kernel, real sockets."""
+    kernel, real sockets.
+
+    Never skipped: on a kernel without Landlock ABI 6 every test here
+    fails, naming the ABI it found. The runner refuses such a kernel, so a
+    skip would let a suite read green on a host where the gate cannot run
+    and this boundary was never checked."""
+
+    def setUp(self) -> None:
+        abi = _landlock_abi()
+        if abi < 6:
+            self.fail(f"this kernel reports Landlock ABI {abi}, below the 6 (Linux 6.12) the "
+                      "gate's scope needs: the scope cannot be tested here, and the runner "
+                      "refuses to run a gate on this kernel")
+        super().setUp()
 
     def run_scoped(self, through_gateexec: bool) -> str:
         word = "tclq-scope-" + os.urandom(8).hex()
@@ -394,6 +406,21 @@ class StandaloneTest(unittest.TestCase):
             self.assertNotEqual(done.returncode, 0, module.__name__)
             self.assertIn("usage", done.stderr)
             self.assertNotIn("Traceback", done.stderr)
+
+
+class ScopeTestNeverSkipsTest(unittest.TestCase):
+    """Without Landlock ABI 6, the scope tests end as failures, not skips."""
+
+    def test_an_old_kernel_fails_the_scope_tests(self) -> None:
+        tests = unittest.defaultTestLoader.loadTestsFromTestCase(ScopeTest)
+        result = unittest.TestResult()
+        with unittest.mock.patch(f"{__name__}._landlock_abi", return_value=5):
+            tests.run(result)
+        self.assertGreater(result.testsRun, 0)
+        self.assertEqual(result.skipped, [])
+        self.assertEqual(len(result.failures), result.testsRun)
+        for _, said in result.failures:
+            self.assertIn("Landlock ABI 5", said)
 
 
 if __name__ == "__main__":
