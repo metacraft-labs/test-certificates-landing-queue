@@ -159,10 +159,19 @@ ROLES = ("primary", "standby")
 _INSTANCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9@:._-]*")
 
 
+#: Environment names of the gate-user switch's flags (run --gate-user,
+#: --gate-runner, --gate-exchange, --gate-run-config and its sha256), and
+#: the names an earlier design gave them. They are an exact list, not a
+#: prefix: the acceptance tests' LAND_QUEUE_GATE_USER_ACCEPTANCE reaches the
+#: queues they start, and must not refuse them.
+_GATE_ARGV_ONLY = ("LANDING_GATE_USER", "LANDING_GATE_RUNNER", "LANDING_GATE_EXCHANGE",
+                   "LANDING_GATE_RUN_CONFIG", "LANDING_GATE_RUN_CONFIG_SHA256",
+                   "LAND_QUEUE_GATE_USER", "LAND_QUEUE_GATE_ROOT", "LAND_QUEUE_EXCHANGE")
+
 #: Environment names of the security flags, which are refused if set.
 _ARGV_ONLY = ("LANDING_MANAGED_HOOKS", "LANDING_PINNED_GIT_CONFIG",
               "LANDING_PINNED_GIT_CONFIG_SHA256", "LANDING_SIGNING_KEY_SHA256",
-              "LANDING_INSTALL_RECORD_SHA256")
+              "LANDING_INSTALL_RECORD_SHA256", *_GATE_ARGV_ONLY)
 
 
 #: The most bytes of a unit file (or drop-in) the queue reads. A larger

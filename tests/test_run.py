@@ -1951,6 +1951,18 @@ class SecurityFlagSourceTest(LoopFixture):
                 InstanceConfig.from_env({**self.env, name: "/etc/q/x"})
             self.assertIn(name, str(caught.exception))
 
+    def test_each_gate_switch_flag_in_the_environment_refuses(self) -> None:
+        names = ("LANDING_GATE_USER", "LANDING_GATE_RUNNER", "LANDING_GATE_EXCHANGE",
+                 "LANDING_GATE_RUN_CONFIG", "LANDING_GATE_RUN_CONFIG_SHA256",
+                 "LAND_QUEUE_GATE_USER", "LAND_QUEUE_GATE_ROOT", "LAND_QUEUE_EXCHANGE")
+        for name in names:
+            with self.subTest(variable=name), self.assertRaises(ConfigError) as caught:
+                InstanceConfig.from_env({**self.env, name: "/etc/q/x"})
+            self.assertIn(name, str(caught.exception))
+        # The list is exact: the acceptance tests' variable reaches the
+        # queues they start and must not refuse them.
+        InstanceConfig.from_env({**self.env, "LAND_QUEUE_GATE_USER_ACCEPTANCE": "lq-gate"})
+
     def test_managed_hooks_comes_from_run_s_argv(self) -> None:
         from landing_queue import cli
 
@@ -2036,11 +2048,14 @@ class GateUserTest(LoopFixture):
 
         args = cli._parser().parse_args(["run", "--gate-user", "lq-gate"])
         self.assertEqual(cli.run_config(args, self.env).gate_user, "lq-gate")
-        # Never from the environment, which a hand-started session sets.
+        # Never from the environment, which a hand-started session sets:
+        # there, either name refuses the start.
         args = cli._parser().parse_args(["run"])
-        self.assertIsNone(cli.run_config(
-            args, {**self.env, "LAND_QUEUE_GATE_USER": "lq-gate",
-                   "LANDING_GATE_USER": "lq-gate"}).gate_user)
+        for name in ("LAND_QUEUE_GATE_USER", "LANDING_GATE_USER"):
+            with self.subTest(variable=name):
+                with self.assertRaises(cli.CliError) as caught:
+                    cli.run_config(args, {**self.env, name: "lq-gate"})
+                self.assertIn(name, str(caught.exception))
 
     def test_the_gate_user_needs_the_switch_on(self) -> None:
         # With the switch off, gate code runs as the queue user: judging a
