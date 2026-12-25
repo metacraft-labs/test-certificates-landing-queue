@@ -8,7 +8,10 @@ when every expectation holds; prints NET-DONE at the end.
 Either way the host's abstract socket is out of reach (``closed``: a
 network namespace of its own; ``open``: the exec program's Landlock scope)
 and /run is empty but for the sockets the kind names: ``open``'s kind names
-one, which connects.
+one, which connects. ``open``'s kind also names one outside /run, in
+/srv/lq-other: it connects there, and for ``closed`` the whole directory
+is hidden (it cannot be listed), so a socket bound there again or late
+is hidden as well.
 
 Addresses match tests/vm/gate-user.nix.
 """
@@ -47,8 +50,17 @@ for (host, port), expected in wanted.items():
 run = sorted(os.listdir("/run"))
 print(f"run={run}")
 wrong += run != (["lq-test"] if mode == "open" else [])
+try:
+    os.listdir("/srv/lq-other")
+    listable = True
+except OSError as error:
+    print(f"/srv/lq-other unlistable: {error}")
+    listable = False
+print(f"lq-other listable={listable}")
+wrong += listable != (mode == "open")
 for address, expected in ((b"\0lq-host-abstract", False),
-                          ("/run/lq-test/allowed.sock", mode == "open")):
+                          ("/run/lq-test/allowed.sock", mode == "open"),
+                          ("/srv/lq-other/api.sock", mode == "open")):
     got = connects(address)
     print(f"{address!r} connects={got} expected={expected}")
     wrong += got != expected

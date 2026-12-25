@@ -17,6 +17,7 @@ from __future__ import annotations
 import ast
 import contextlib
 import dataclasses
+import errno
 import hashlib
 import io
 import json
@@ -25,6 +26,7 @@ import re
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -35,7 +37,7 @@ from pathlib import Path
 import envcheck
 
 from landing_queue import gaterun
-from landing_queue.gaterun import GateRunError, Host
+from landing_queue.gaterun import GateRunError, Host, UnixSocket
 
 ME = os.getuid()
 
@@ -110,13 +112,17 @@ class Fixture(unittest.TestCase):
             (self.root / name).mkdir()
             (self.root / name).chmod(0o755)
         (self.root / "proc/sys/kernel/yama").mkdir(parents=True)
-        # The runner's own mount namespace and PID 1's: one file under both
-        # names, so the two are the same namespace (MountNamespaceTest
-        # makes them differ).
-        for who in ("self", "1"):
+        # The runner's own namespaces and PID 1's: one file under both
+        # names for each, so they are the same namespaces
+        # (MountNamespaceTest and PidNamespaceTest make them differ).
+        # proc/self names this process, as the kernel's does.
+        me = str(os.getpid())
+        for who in (me, "1"):
             (self.root / "proc" / who / "ns").mkdir(parents=True)
-        (self.root / "proc/self/ns/mnt").write_text("mnt:[4026531841]\n")
-        os.link(self.root / "proc/self/ns/mnt", self.root / "proc/1/ns/mnt")
+        (self.root / "proc/self").symlink_to(me)
+        for kind in ("mnt", "pid"):
+            (self.root / "proc" / me / "ns" / kind).write_text(f"{kind}:[4026531841]\n")
+            os.link(self.root / "proc" / me / "ns" / kind, self.root / "proc/1/ns" / kind)
         (self.root / "state/commands").chmod(0o700)
         for name in ("verdict", "events"):
             (self.root / "exchange" / name).mkdir()
@@ -136,7 +142,13 @@ class Fixture(unittest.TestCase):
                          run_nix=self.run_nix, user_name=self.user_name,
                          group_members=self.group_members, shm_dir=self.root / "shm",
                          # No socket bound anywhere (SocketSweepTest gives some).
-                         socket_tables=lambda: [unix_table()], landlock_abi=lambda: 6)
+                         unix_sockets=lambda: [], mounts=lambda: [],
+                         landlock_abi=lambda: 6,
+                         # The fixture's stand-in for the initial PID
+                         # namespace (RealPidNamespaceTest checks the
+                         # kernel's own inode).
+                         initial_pid_namespace=os.stat(
+                             self.root / "proc/self/ns/pid").st_ino)
         self.shm_seen: list[list[str]] = []
         # The nix daemon's answers: as each uid, and the configuration.
         self.nix_trusted = {GATE_UID: b'{"trusted":false,"url":"daemon"}',
@@ -327,6 +339,37 @@ class ConfigTest(unittest.TestCase):
         for bad in ("/run/x.sock", ["/run/x", 1], [], ["/run/x", "/run/x"]):
             with self.subTest(value=bad), self.assertRaises(GateRunError):
                 self.parse(kinds={"check": {"argv": [STEP], "network": [], "sockets": bad}})
+
+    def test_a_socket_s_directory_holds_nothing_else_of_the_configuration(self) -> None:
+        # The directory is hidden from every other kind: it must hide
+        # nothing a kind needs.
+        def kinds(**named):
+            table = {kind: {"argv": [STEP], "network": []} for kind in ("check", "pre-push")}
+            for kind, sockets in named.items():
+                table[kind.replace("_", "-")]["sockets"] = sockets
+            return table
+
+        for name, bad in (
+            ("directly under a top directory", kinds(check=["/srv/api.sock"])),
+            ("above the configuration's paths", kinds(check=["/var/lib/lq/api.sock"])),
+            ("under a read-only path", kinds(check=["/var/lib/lq/checkout/sub/x.sock"])),
+            ("with another kind's socket", kinds(check=["/srv/a/x.sock"],
+                                                 pre_push=["/srv/a/y.sock"])),
+            ("above another kind's socket", kinds(check=["/srv/a/x.sock"],
+                                                  pre_push=["/srv/a/b/y.sock"])),
+        ):
+            with self.subTest(name=name), self.assertRaises(GateRunError) as caught:
+                self.parse(kinds=bad)
+            self.assertIn("directory", str(caught.exception))
+        # Controls: a directory of its own each, one shared by the same
+        # kinds, and anything under /run (not hidden by directory).
+        for good in (kinds(check=["/srv/a/x.sock"], pre_push=["/srv/b/y.sock"]),
+                     kinds(check=["/srv/a/x.sock", "/srv/a/y.sock"]),
+                     kinds(check=["/srv/a/x.sock", "/srv/a/y.sock"],
+                           pre_push=["/srv/a/x.sock", "/srv/a/y.sock"]),
+                     kinds(check=["/run/a/x.sock"], pre_push=["/run/a/y.sock"])):
+            with self.subTest(good=good):
+                self.parse(kinds=good)
 
     def test_the_nix_daemon_socket_is_the_switch_s_never_a_kind_s(self) -> None:
         # Reaching the daemon grants the network through fixed-output
@@ -606,9 +649,11 @@ class ServiceArgvTest(Fixture):
 
     def test_a_socket_elsewhere_is_hidden_from_every_kind_but_its_own(self) -> None:
         config = self.socket_config()
-        expected = {"check": {"-/var/lib/agent/agent.sock"},
-                    "pre-push": {"-/srv/api/api.sock"},
-                    "prepare": {"-/srv/api/api.sock", "-/var/lib/agent/agent.sock"}}
+        # By its directory: a socket bound again, or late, beside the
+        # hidden file would otherwise be reachable.
+        expected = {"check": {"-/var/lib/agent"},
+                    "pre-push": {"-/srv/api"},
+                    "prepare": {"-/srv/api", "-/var/lib/agent"}}
         for kind, hidden in expected.items():
             with self.subTest(kind=kind):
                 inaccessible = set(self.listed(self.properties(self.argv(config, kind=kind)),
@@ -616,7 +661,9 @@ class ServiceArgvTest(Fixture):
                 self.assertEqual(inaccessible & {"-/srv/api/api.sock",
                                                  "-/var/lib/agent/agent.sock",
                                                  "/srv/api/api.sock",
-                                                 "/var/lib/agent/agent.sock"}, hidden)
+                                                 "/var/lib/agent/agent.sock",
+                                                 "-/srv/api", "-/var/lib/agent",
+                                                 "/srv/api", "/var/lib/agent"}, hidden)
 
     def test_the_nix_gc_socket_is_hidden_from_every_command(self) -> None:
         # The gate builds, when it does, through the daemon's socket; the
@@ -1350,29 +1397,42 @@ REFS = (b"refs/heads/main " + b"a" * 40 + b" refs/heads/main " + b"b" * 40 + b"\
         b"refs/tags/v1 " + b"c" * 40 + b" refs/tags/v1 " + b"0" * 40 + b"\n")
 
 
-def unix_table(*paths: str) -> bytes:
-    """/proc/net/unix as the kernel writes it: a header, then one line per
-    socket, its path last when it has one (an abstract name starts "@")."""
-    lines = [b"Num       RefCount Protocol Flags    Type St Inode Path\n"]
-    for number, path in enumerate(paths):
-        line = f"{number:016x}: 00000002 00000000 00010000 0001 01 {1000 + number}"
-        lines.append((line + (f" {path}" if path else "") + "\n").encode())
-    return b"".join(lines)
+def at(path: str) -> UnixSocket:
+    """A socket as the dump gives one bound at ``path``: its file the one
+    there now, as root resolves it, or none when nothing is."""
+    try:
+        info = os.stat(path)
+    except OSError:
+        return UnixSocket(path.encode(), None)
+    return UnixSocket(path.encode(), (info.st_dev, info.st_ino & 0xFFFFFFFF))
+
+
+def dumped(name: bytes) -> UnixSocket:
+    """This process's socket bound at ``name``, from the real kernel's dump."""
+    found = [unix for _, unix in gaterun._parse_chunks(gaterun._dump_here())
+             if unix.name == name]
+    assert len(found) == 1, (name, found)
+    return found[0]
 
 
 class SocketSweepTest(Fixture):
     """Before each command (the probe's aside), root lists every bound Unix
     socket of the host, in every network namespace, and refuses unless each
     the gate could see is hidden from the command or named by its kind.
-    Real sockets on the real file system; the socket tables are given."""
+    Real sockets on the real file system; the list of sockets is given,
+    or read from the real kernel."""
 
     def setUp(self) -> None:
         super().setUp()
         # The fixture lives under the temporary directory, which the
         # sandbox hides: the hidden roots here are the fixture's own.
         self.host.hidden_roots = (f"{self.root}/run", f"{self.root}/home")
-        self.tables = [unix_table()]
-        self.host.socket_tables = lambda: list(self.tables)
+        self.sockets: list[UnixSocket] = []
+        self.host.unix_sockets = lambda: list(self.sockets)
+        # The fixture's device is taken to be mounted at the fixture's
+        # root only, so a walk reads the fixture, not the whole disk.
+        self.device = os.stat(self.root).st_dev
+        self.host.mounts = lambda: [(self.device, "/", str(self.root))]
         for name in ("srv", "home", "queue-home"):
             (self.root / name).mkdir(exist_ok=True)
 
@@ -1389,6 +1449,15 @@ class SocketSweepTest(Fixture):
             self.host.read_input = lambda limit: b""
         return gaterun.execute(config or self.config, ID, self.host).outcome
 
+    def refused_naming(self, *paths: Path) -> str:
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(self.outcome(), "refused")
+        self.assertEqual(self.ran, [])
+        for path in paths:
+            self.assertIn(str(path), stderr.getvalue())
+        return stderr.getvalue()
+
     def with_sockets(self, **kinds_sockets):
         kinds = {kind: dict(spec) for kind, spec in KINDS.items()}
         for kind, sockets in kinds_sockets.items():
@@ -1397,12 +1466,8 @@ class SocketSweepTest(Fixture):
 
     def test_a_socket_the_gate_could_reach_refuses_and_nothing_runs(self) -> None:
         exposed = self.bind(self.root / "srv/api.sock")
-        self.tables = [unix_table(str(exposed))]
-        stderr = io.StringIO()
-        with contextlib.redirect_stderr(stderr):
-            self.assertEqual(self.outcome(), "refused")
-        self.assertEqual(self.ran, [])
-        self.assertIn(str(exposed), stderr.getvalue())
+        self.sockets = [at(str(exposed))]
+        self.refused_naming(exposed)
         self.assertIn("refused", self.verdict())
 
     def test_control_with_no_socket_it_runs(self) -> None:
@@ -1411,21 +1476,36 @@ class SocketSweepTest(Fixture):
 
     def test_a_socket_the_kind_names_runs(self) -> None:
         named = self.bind(self.root / "srv/api.sock")
-        self.tables = [unix_table(str(named))]
+        self.sockets = [at(str(named))]
         self.assertEqual(self.outcome(config=self.with_sockets(check=[str(named)])), "passed")
 
     def test_a_socket_another_kind_names_is_hidden_from_this_one(self) -> None:
         named = self.bind(self.root / "srv/api.sock")
-        self.tables = [unix_table(str(named))]
+        self.sockets = [at(str(named))]
         config = self.with_sockets(pre_push=[str(named)])
         self.assertEqual(self.outcome(config=config), "passed")
-        self.assertIn(f"-{named}", gaterun.service_inaccessible(config, "check"))
+        self.assertIn(f"-{named.parent}", gaterun.service_inaccessible(config, "check"))
+
+    def test_a_later_socket_in_another_kind_s_directory_is_hidden_with_it(self) -> None:
+        # Bound beside the named one (a daemon binding again, or late): the
+        # other kinds cannot reach it, the naming kind can.
+        named = self.bind(self.root / "srv/api/api.sock")
+        late = self.bind(self.root / "srv/api/late.sock")
+        self.sockets = [at(str(named)), at(str(late))]
+        config = self.with_sockets(pre_push=[str(named)])
+        self.assertEqual(self.outcome(config=config), "passed")
+        (self.root / "exchange/verdict" / ID).unlink()
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(self.outcome(kind="pre-push", config=config), "refused")
+        self.assertIn(str(late), stderr.getvalue())
+        self.assertNotIn(str(named), stderr.getvalue().replace(str(late), ""))
 
     def test_a_socket_under_a_hidden_path_runs(self) -> None:
         for path in (self.root / "queue-home/agent.sock", self.root / "home/u/x.sock",
                      self.root / "run/dbus/system_bus_socket"):
             with self.subTest(path=path):
-                self.tables = [unix_table(str(self.bind(path)))]
+                self.sockets = [at(str(self.bind(path)))]
                 self.ran.clear()
                 self.assertEqual(self.outcome(), "passed")
                 (self.root / "exchange/verdict" / ID).unlink()
@@ -1434,44 +1514,193 @@ class SocketSweepTest(Fixture):
         # Bound through a link: the gate reaches it at its real place.
         real = self.bind(self.root / "srv/real/api.sock")
         (self.root / "srv/link").symlink_to(self.root / "srv/real")
-        self.tables = [unix_table(f"{self.root}/srv/link/api.sock")]
-        self.assertEqual(self.outcome(), "refused")
-        self.assertEqual(self.ran, [])
+        self.sockets = [at(f"{self.root}/srv/link/api.sock")]
+        self.refused_naming(real)
         # And a link into a hidden path is hidden.
         (self.root / "exchange/verdict" / ID).unlink()
         hidden = self.bind(self.root / "queue-home/agent.sock")
         (self.root / "srv/into-home").symlink_to(self.root / "queue-home")
-        self.tables = [unix_table(f"{self.root}/srv/into-home/agent.sock")]
+        self.sockets = [at(f"{self.root}/srv/into-home/agent.sock")]
         self.assertEqual(self.outcome(), "passed")
         self.assertTrue(real.exists() and hidden.exists())
 
-    def test_every_network_namespace_s_table_is_read(self) -> None:
-        exposed = self.bind(self.root / "srv/api.sock")
-        self.tables = [unix_table(), unix_table(str(exposed))]
-        self.assertEqual(self.outcome(), "refused")
+    def test_a_renamed_socket_is_found_where_it_is_now(self) -> None:
+        # The kernel keeps the bind name; the file is elsewhere.
+        bound = self.bind(self.root / "home/bound.sock")
+        self.sockets = [dumped(str(bound).encode())]
+        moved = self.root / "srv/moved.sock"
+        os.rename(bound, moved)
+        self.refused_naming(moved)
+        # Control: renamed to another hidden place, it is unreachable.
+        (self.root / "exchange/verdict" / ID).unlink()
+        os.rename(moved, self.root / "home/elsewhere.sock")
+        self.assertEqual(self.outcome(), "passed")
+
+    def test_a_second_link_at_a_visible_path_refuses(self) -> None:
+        hidden = self.bind(self.root / "home/agent.sock")
+        self.sockets = [dumped(str(hidden).encode())]
+        # Control: one link, under a hidden root.
+        self.assertEqual(self.outcome(), "passed")
+        (self.root / "exchange/verdict" / ID).unlink()
+        self.ran.clear()
+        linked = self.root / "srv/agent.sock"
+        os.link(hidden, linked)
+        self.refused_naming(linked)
+
+    def test_a_relative_name_beginning_with_at_is_a_path_socket(self) -> None:
+        # /proc/net/unix showed it as "@api", which read as abstract.
+        listening = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(listening.close)
+        here = os.getcwd()
+        os.chdir(self.root / "srv")
+        try:
+            listening.bind("@api")
+        finally:
+            os.chdir(here)
+        unix = dumped(b"@api")
+        self.assertIsNotNone(unix.file)
+        self.sockets = [unix]
+        self.refused_naming(self.root / "srv/@api")
+
+    def test_an_unlinked_socket_is_passed_over(self) -> None:
+        gone = self.bind(self.root / "srv/gone.sock")
+        self.sockets = [dumped(str(gone).encode())]
+        gone.unlink()
+        self.assertEqual(self.outcome(), "passed")
+
+    def test_a_device_mounted_only_under_hidden_trees_is_not_walked(self) -> None:
+        bound = self.bind(self.root / "home/bound.sock")
+        self.sockets = [dumped(str(bound).encode())]
+        os.rename(bound, self.root / "srv/moved.sock")
+        self.host.mounts = lambda: [(self.device, "/", f"{self.root}/home")]
+        self.host.walk_limit = 0          # a walk would refuse
+        self.assertEqual(self.outcome(), "passed")
+
+    def test_a_walk_past_its_limit_refuses_naming_the_socket(self) -> None:
+        bound = self.bind(self.root / "home/bound.sock")
+        self.sockets = [dumped(str(bound).encode())]
+        os.rename(bound, self.root / "home/moved.sock")
+        self.host.walk_limit = 1
+        said = self.refused_naming()
+        self.assertIn(repr(str(bound).encode()), said)
+        self.assertIn("1 entries", said)
+
+    def test_the_walk_does_not_enter_hidden_trees(self) -> None:
+        # /nix/store shares the root's device on most hosts: a walk that
+        # entered what the service cannot see would read it all, and pass
+        # its limit. The limit here fits the visible entries exactly.
+        for number in range(100):
+            (self.root / "home" / f"f{number}").write_text("")
+        bound = self.bind(self.root / "home/bound.sock")
+        self.sockets = [dumped(str(bound).encode())]
+        os.rename(bound, self.root / "home/moved.sock")
+        hidden = [str(self.root / "home"), str(self.root / "run")]
+        visible, stack = 0, [str(self.root)]
+        while stack:
+            entries = list(os.scandir(stack.pop()))
+            visible += len(entries)
+            stack += [e.path for e in entries if e.is_dir(follow_symlinks=False)
+                      and not any(e.path == top for top in hidden)]
+        self.host.walk_limit = visible
+        self.assertEqual(self.outcome(), "passed")
+
+    def stat_as(self, devices: dict) -> None:
+        """lstat as a file system would answer whose stat device is not
+        the kernel's: each path at or under a key reports that device."""
+        def lstat(path):
+            info = os.lstat(path)
+            for top, device in devices.items():
+                if str(path) == str(top) or str(path).startswith(f"{top}/"):
+                    fields = list(info)
+                    fields[2] = device
+                    return os.stat_result(fields)
+            return info
+        self.host.lstat = lstat
+
+    def moved_socket(self, to: str = "srv/moved.sock") -> Path:
+        # A socket not where it was bound, so a walk looks for it.
+        bound = self.bind(self.root / "home/bound.sock")
+        self.sockets = [dumped(str(bound).encode())]
+        os.rename(bound, self.root / to)
+        return self.root / to
+
+    def test_the_walk_stays_on_the_socket_s_device(self) -> None:
+        # Another device's mount under the walked one is not entered,
+        # though a socket there has this one's inode (the control for the
+        # next test: the same entry, listed as a mount point).
+        (self.root / "srv/other").mkdir()
+        self.moved_socket("srv/other/moved.sock")
+        other = self.device + 1
+        self.stat_as({self.root / "srv/other": other})
+        self.host.mounts = lambda: [(self.device, "/", str(self.root)),
+                                    (other, "/", str(self.root / "srv/other"))]
+        self.assertEqual(self.outcome(), "passed")
+
+    def test_another_device_inside_a_mount_that_is_no_mount_point_refuses(self) -> None:
+        # A btrfs subvolume, or a file of overlayfs's upper layer: stat
+        # gives a device that matches no socket, and the walk passed every
+        # entry over, so the socket went unjudged.
+        (self.root / "srv/sub").mkdir()
+        self.moved_socket("srv/sub/moved.sock")
+        self.stat_as({self.root / "srv/sub": self.device + 1})
+        said = self.refused_naming(self.root / "srv/sub")
+        self.assertIn("is no mount point", said)
+
+    def test_a_mount_whose_stat_device_is_not_mountinfo_s_refuses(self) -> None:
+        self.moved_socket()
+        self.stat_as({self.root: self.device + 7})
+        said = self.refused_naming(self.root)
+        self.assertIn("but stat gives", said)
+
+    def test_a_bind_name_on_a_device_mounted_twice_is_walked(self) -> None:
+        # A bind mount is a second path to the file; the walk, which
+        # reads every mount of the device, is taken (here it refuses at
+        # once). The control: one mount, root /, takes the bind name.
+        hidden = self.bind(self.root / "home/agent.sock")
+        self.sockets = [dumped(str(hidden).encode())]
+        self.host.walk_limit = 0
+        self.assertEqual(self.outcome(), "passed")
+        (self.root / "exchange/verdict" / ID).unlink()
+        self.ran.clear()
+        (self.root / "srv/alias").mkdir()
+        self.host.mounts = lambda: [(self.device, "/", str(self.root)),
+                                    (self.device, "/home", str(self.root / "srv/alias"))]
+        self.assertIn("0 entries", self.refused_naming())
+
+    def test_a_bind_name_whose_one_mount_is_of_a_part_is_walked(self) -> None:
+        hidden = self.bind(self.root / "home/agent.sock")
+        self.sockets = [dumped(str(hidden).encode())]
+        self.host.walk_limit = 0
+        self.host.mounts = lambda: [(self.device, "/part", str(self.root))]
+        self.assertIn("0 entries", self.refused_naming())
+
+    def test_sockets_of_one_device_share_one_walk(self) -> None:
+        first = self.bind(self.root / "home/first.sock")
+        second = self.bind(self.root / "home/second.sock")
+        self.sockets = [dumped(str(first).encode()), dumped(str(second).encode())]
+        os.rename(first, self.root / "srv/first.sock")
+        os.rename(second, self.root / "srv/second.sock")
+        tops = []
+
+        def lstat(path):
+            if str(path) == str(self.root):
+                tops.append(path)
+            return os.lstat(path)
+
+        self.host.lstat = lstat
+        said = self.refused_naming(self.root / "srv/first.sock", self.root / "srv/second.sock")
+        self.assertTrue(said)
+        self.assertEqual(len(tops), 1)
 
     def test_what_is_no_reachable_socket_is_passed_over(self) -> None:
         # Abstract and unnamed sockets (the Landlock scope's), a path gone
         # or a file that is no socket now, and the gate root (the gate's own).
         (self.root / "srv/plain").write_text("x")
         own = self.bind(self.root / "gate/attempt/work/own.sock")
-        self.tables = [unix_table("@/tmp/.X11-unix/X0", "", f"{self.root}/srv/gone.sock",
-                                  f"{self.root}/srv/plain", str(own))]
+        self.sockets = [UnixSocket(b"\0/tmp/.X11-unix/X0", None), UnixSocket(b"", None),
+                        at(f"{self.root}/srv/gone.sock"), at(f"{self.root}/srv/plain"),
+                        at(str(own))]
         self.assertEqual(self.outcome(), "passed")
-
-    def test_a_table_not_as_the_kernel_writes_it_refuses(self) -> None:
-        good = unix_table(f"{self.root}/srv/gone.sock")
-        for bad in (good + b"/srv/continued\n",                     # a path's newline
-                    good.replace(b": 00000002", b":00000002"),
-                    good + b"0000000000000000: 00000002\n",
-                    good + b"0000000000000000: 00000002 00000000 00010000 0001 01 7 rel.sock\n",
-                    good[:-1]):                                     # no final newline
-            with self.subTest(bad=bad[-40:]):
-                self.tables = [bad]
-                self.ran.clear()
-                self.assertEqual(self.outcome(), "refused")
-                self.assertEqual(self.ran, [])
-                (self.root / "exchange/verdict" / ID).unlink()
 
     def test_the_nix_sockets_are_judged_as_the_service_hides_them(self) -> None:
         # Paths outside the fixture: judged by name, never bound here.
@@ -1498,22 +1727,25 @@ class SocketSweepTest(Fixture):
         self.host.landlock_abi = lambda: 6
         self.assertEqual(self.outcome(), "passed")
 
-    def test_no_table_read_refuses(self) -> None:
+    def test_sockets_that_cannot_be_listed_refuse(self) -> None:
         # Nothing read is nothing checked: never a pass.
-        self.tables = []
+        def cannot() -> list:
+            raise gaterun.GateRunError("no network namespace's Unix sockets could be read")
+
+        self.host.unix_sockets = cannot
         self.assertEqual(self.outcome(), "refused")
         self.assertEqual(self.ran, [])
 
     def test_the_probe_is_not_swept(self) -> None:
         # The probe runs without the file-system narrowing on purpose.
         exposed = self.bind(self.root / "srv/api.sock")
-        self.tables = [unix_table(str(exposed))]
+        self.sockets = [at(str(exposed))]
         self.commands(kind="probe")
         self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "passed")
 
     def test_the_canary_and_pre_push_are_swept(self) -> None:
         exposed = self.bind(self.root / "srv/api.sock")
-        self.tables = [unix_table(str(exposed))]
+        self.sockets = [at(str(exposed))]
         for kind in ("canary", "pre-push", "prepare"):
             with self.subTest(kind=kind):
                 self.ran.clear()
@@ -1537,42 +1769,419 @@ class SocketSweepTest(Fixture):
         self.assertIs(Host().landlock_abi, gaterun.kernel_landlock_abi)
 
 
-class SocketTablesTest(unittest.TestCase):
-    """The default table reader: one /proc/<pid>/net/unix per network
-    namespace, on a /proc laid out as the kernel lays it out."""
+def diag_message(*attributes: tuple[int, bytes], family: int = socket.AF_UNIX,
+                 kind: int = gaterun.SOCK_DIAG_BY_FAMILY, inode: int = 7) -> bytes:
+    """One sock_diag record as the kernel writes it (netlink(7),
+    include/uapi/linux/unix_diag.h): the message header, unix_diag_msg,
+    then each attribute padded to 4 bytes."""
+    body = struct.pack("=BBBBIII", family, socket.SOCK_STREAM, 10, 0, inode, 0, 0)
+    for attribute, value in attributes:
+        body += struct.pack("=HH", 4 + len(value), attribute) + value
+        body += b"\0" * (-len(value) % 4)
+    return struct.pack("=IHHII", 16 + len(body), kind, 2, 1, 0) + body
+
+
+DONE = struct.pack("=IHHIIi", 20, 3, 2, 1, 0, 0)
+
+
+class UnixDiagTest(unittest.TestCase):
+    """The sock_diag dump, read strictly, and its device encoding."""
+
+    def test_a_record_gives_its_name_and_file(self) -> None:
+        vfs = struct.pack("=II", 4242, (8 << 20) | 3)
+        records, done = gaterun.parse_unix_diag(
+            diag_message((0, b"/srv/api.sock\0"), (1, vfs)) + diag_message((0, b"\0abstract"))
+            + diag_message() + DONE)
+        self.assertTrue(done)
+        self.assertEqual(records, [
+            (7, UnixSocket(b"/srv/api.sock", (os.makedev(8, 3), 4242))),
+            (7, UnixSocket(b"\0abstract", None)), (7, UnixSocket(b"", None))])
+
+    def test_the_device_is_the_kernel_s_encoding(self) -> None:
+        # Major in the high 12 bits, minor in the low 20 (MKDEV): not user
+        # space's encoding, which a minor of 256 and more tells apart.
+        self.assertEqual(gaterun.kernel_dev((259 << 20) | 70000), os.makedev(259, 70000))
+        self.assertEqual(gaterun.kernel_dev((8 << 20) | 1), os.makedev(8, 1))
+        self.assertNotEqual(gaterun.kernel_dev((259 << 20) | 70000), (259 << 20) | 70000)
+
+    def test_a_dump_not_of_the_kernel_s_form_refuses(self) -> None:
+        good = diag_message((0, b"/a\0"))
+        error = struct.pack("=IHHIIi", 20, 2, 0, 1, 0, -errno.EPERM)
+        for name, bad in (("short header", good[:10]),
+                          ("length past the end", good[:-4]),
+                          ("length below a header", struct.pack("=IHHII", 8, 20, 2, 1, 0)),
+                          ("the kernel's error", error),
+                          ("another type", diag_message(kind=21)),
+                          ("another family", diag_message(family=socket.AF_INET)),
+                          ("an attribute past its message",
+                           good[:-8] + struct.pack("=HH", 40, 0) + b"/a\0\0"),
+                          ("a file attribute of 4 bytes", diag_message((1, b"\0" * 4)))):
+            with self.subTest(name=name):
+                with self.assertRaises(gaterun.GateRunError):
+                    gaterun.parse_unix_diag(bad)
+
+    def test_a_dump_without_its_end_refuses(self) -> None:
+        with self.assertRaises(gaterun.GateRunError):
+            gaterun._parse_chunks([diag_message((0, b"/a\0"))])
+        with self.assertRaises(gaterun.GateRunError):
+            gaterun._parse_chunks([DONE, diag_message()])
+
+    def test_the_real_dump_gives_a_bound_socket_s_file(self) -> None:
+        base = Path(os.environ.get("TMPDIR") or tempfile.gettempdir())
+        directory = Path(tempfile.mkdtemp(prefix="gaterun-diag-", dir=base))
+        self.addCleanup(shutil.rmtree, directory, True)
+        listening = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(listening.close)
+        listening.bind(str(directory / "s"))
+        info = os.stat(directory / "s")
+        self.assertEqual(dumped(str(directory / "s").encode()),
+                         UnixSocket(str(directory / "s").encode(),
+                                    (info.st_dev, info.st_ino & 0xFFFFFFFF)))
+
+
+class UnixSocketSourcesTest(unittest.TestCase):
+    """Which network namespaces are dumped: every task's, a thread's own
+    included, and every held socket's that no dump listed; each once."""
 
     def setUp(self) -> None:
         base = Path(os.environ.get("TMPDIR") or tempfile.gettempdir())
         self.proc = Path(tempfile.mkdtemp(prefix="gaterun-proc-", dir=base))
         self.addCleanup(shutil.rmtree, self.proc, True)
+        self.spaces = Path(tempfile.mkdtemp(prefix="gaterun-ns-", dir=base))
+        self.addCleanup(shutil.rmtree, self.spaces, True)
+        self.contents: dict[str, list] = {}
+        self.dumps: list[str] = []
+        self.held_asked: list[tuple[int, int]] = []
+        self.held_answers: dict[tuple[int, int], str] = {}
+        self.held_inodes: list[int] = []
 
-    def process(self, pid: int, namespace: int | None, table: bytes | None) -> None:
-        (self.proc / str(pid) / "ns").mkdir(parents=True)
-        (self.proc / str(pid) / "net").mkdir()
-        if namespace is not None:
-            (self.proc / str(pid) / "ns/net").symlink_to(f"net:[{namespace}]")
-        if table is not None:
-            (self.proc / str(pid) / "net/unix").write_bytes(table)
+    def space(self, name: str, *sockets: tuple[int, "bytes | None"]) -> Path:
+        # A name of None is a socket the namespace's inet or netlink
+        # listing gave: known by its inode only.
+        path = self.spaces / name
+        if not path.exists():
+            path.write_text(name)
+            self.contents[name] = [(inode, None if n is None else UnixSocket(n, None))
+                                   for inode, n in sockets]
+        return path
 
-    def test_one_table_per_namespace(self) -> None:
-        self.process(1, 100, unix_table("/a"))
-        self.process(2, 100, unix_table("/b"))      # the same namespace: not read again
-        self.process(3, 200, unix_table("/c"))
-        self.process(4, 300, None)                   # gone while read: the next of 300
-        self.process(5, 300, unix_table("/e"))
-        self.process(6, None, unix_table("/f"))      # gone before its namespace is read
-        (self.proc / "self").mkdir()                 # not a process
-        tables = gaterun.unix_socket_tables(self.proc)
-        self.assertEqual(sorted(tables), sorted([unix_table("/a"), unix_table("/c"),
-                                                 unix_table("/e")]))
+    def task(self, pid: int, tid: int, space: str | None) -> None:
+        directory = self.proc / str(pid) / "task" / str(tid) / "ns"
+        directory.mkdir(parents=True)
+        (self.proc / str(pid) / "fd").mkdir(exist_ok=True)
+        if space is not None:
+            os.link(self.spaces / space, directory / "net")
 
-    def test_the_real_proc_gives_this_process_s_namespace(self) -> None:
-        tables = gaterun.unix_socket_tables(Path("/proc"))
-        self.assertTrue(tables)
-        own = Path("/proc/self/net/unix").read_bytes()
-        self.assertTrue(all(t.startswith(b"Num ") for t in tables))
-        self.assertTrue(own.startswith(b"Num "))
-        gaterun.unix_socket_paths(tables)  # the host's tables parse
+    def fd(self, pid: int, fd: int, link: str) -> None:
+        (self.proc / str(pid) / "fd" / str(fd)).symlink_to(link)
+
+    def dump(self, namespace: int) -> list:
+        name = os.read(namespace, 64).decode()
+        os.lseek(namespace, 0, os.SEEK_SET)
+        self.dumps.append(name)
+        return self.contents[name]
+
+    def held(self, pid: int, fd: int, inode: int):
+        self.held_asked.append((pid, fd))
+        self.held_inodes.append(inode)
+        name = self.held_answers.get((pid, fd))
+        return None if name is None else os.open(self.spaces / name, os.O_RDONLY)
+
+    def listed(self) -> list:
+        return gaterun.list_unix_sockets(self.proc, dump=self.dump, held=self.held)
+
+    def test_every_task_s_namespace_is_dumped_once(self) -> None:
+        self.space("a", (1, b"/a")), self.space("b", (2, b"/b")), self.space("t", (3, b"/t"))
+        self.task(10, 10, "a")
+        self.task(10, 11, "t")            # a thread in a namespace of its own
+        self.task(20, 20, "a")            # the same namespace: not dumped again
+        self.task(30, 30, "b")
+        self.task(40, 40, None)           # gone while read
+        (self.proc / "self").mkdir()      # not a process
+        names = sorted(unix.name for unix in self.listed())
+        self.assertEqual(names, [b"/a", b"/b", b"/t"])
+        self.assertEqual(sorted(self.dumps), ["a", "b", "t"])
+
+    def test_a_held_socket_s_namespace_is_dumped(self) -> None:
+        self.space("a", (5, b"/a")), self.space("orphan", (9, b"/orphan"))
+        self.task(10, 10, "a")
+        self.fd(10, 3, "socket:[5]")      # listed already: not asked
+        self.fd(10, 4, "socket:[9]")      # made in a namespace no task is in
+        self.fd(10, 5, "pipe:[77]")       # no socket
+        self.fd(10, 6, "socket:[11]")     # gone while asked
+        self.held_answers[(10, 4)] = "orphan"
+        names = sorted(unix.name for unix in self.listed())
+        self.assertEqual(names, [b"/a", b"/orphan"])
+        self.assertEqual(sorted(self.held_asked), [(10, 4), (10, 6)])
+
+    def test_a_held_socket_the_listings_gave_is_not_copied(self) -> None:
+        # TCP, UDP and netlink sockets are listed by inode with their
+        # namespace's dump, so no descriptor of theirs is copied.
+        self.space("a", (5, b"/a"), (7, None), (8, None))
+        self.task(10, 10, "a")
+        self.fd(10, 3, "socket:[7]")
+        self.fd(10, 4, "socket:[8]")
+        self.fd(10, 5, "socket:[12]")     # of a family no listing gave
+        self.assertEqual([unix.name for unix in self.listed()], [b"/a"])
+        self.assertEqual(self.held_asked, [(10, 5)])
+        # The copy is asked for the inode its link named.
+        self.assertEqual(self.held_inodes, [12])
+
+    def test_no_namespace_read_refuses(self) -> None:
+        self.task(40, 40, None)
+        with self.assertRaises(gaterun.GateRunError):
+            self.listed()
+
+    def test_the_real_kernel_lists_this_process_s_sockets(self) -> None:
+        # A /proc holding only this process: its namespace is the runner's
+        # own, dumped directly, and its bound socket is found with its file.
+        base = Path(os.environ.get("TMPDIR") or tempfile.gettempdir())
+        directory = Path(tempfile.mkdtemp(prefix="gaterun-diag-", dir=base))
+        self.addCleanup(shutil.rmtree, directory, True)
+        listening = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(listening.close)
+        listening.bind(str(directory / "s"))
+        (self.proc / str(os.getpid())).symlink_to(f"/proc/{os.getpid()}")
+        found = gaterun.list_unix_sockets(self.proc)
+        info = os.stat(directory / "s")
+        self.assertIn(UnixSocket(str(directory / "s").encode(),
+                                 (info.st_dev, info.st_ino & 0xFFFFFFFF)), found)
+
+    def test_a_held_socket_s_namespace_is_asked_of_the_kernel(self) -> None:
+        # SIOCGSKNS needs CAP_NET_ADMIN over the socket's namespace, which
+        # root has; a user has it in a user namespace of its own. So the
+        # check runs in a child that makes one with a network namespace,
+        # and a grandchild there holds a socket: it is copied with
+        # pidfd_getfd and its namespace asked, and must be the child's,
+        # not this process's.
+        src = str(Path(gaterun.__file__).resolve().parent.parent)
+        holder = ("import os, socket, sys\ns = socket.socket(socket.AF_UNIX)\n"
+                  "print(s.fileno(), os.fstat(s.fileno()).st_ino, flush=True)\n"
+                  "sys.stdin.read()\n")
+        script = f"""
+import os, subprocess, sys
+sys.path.insert(0, {src!r})
+from landing_queue import gaterun
+uid, gid = os.getuid(), os.getgid()
+os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNET)
+for name, text in (("setgroups", "deny"), ("uid_map", f"0 {{uid}} 1"),
+                   ("gid_map", f"0 {{gid}} 1")):
+    with open(f"/proc/self/{{name}}", "w") as out:
+        out.write(text)
+holder = subprocess.Popen([sys.executable, "-I", "-c", {holder!r}],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+fd, inode = map(int, holder.stdout.readline().split())
+namespace = gaterun.held_socket_namespace(holder.pid, fd, inode)
+gone = gaterun.held_socket_namespace(holder.pid, 900, inode)
+info, own = os.fstat(namespace), os.stat("/proc/self/ns/net")
+holder.stdin.close()
+holder.wait()
+print("same" if (info.st_dev, info.st_ino) == (own.st_dev, own.st_ino) else "other",
+      own.st_ino, "gone" if gone is None else "not-gone")
+"""
+        done = subprocess.run([sys.executable, "-I", "-c", script], capture_output=True,
+                              text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        answer, inode, gone = done.stdout.split()
+        self.assertEqual((answer, gone), ("same", "gone"))
+        # Not this process's namespace: the child's own.
+        self.assertNotEqual(int(inode), os.stat("/proc/self/ns/net").st_ino)
+
+
+class HeldCopyTest(unittest.TestCase):
+    """A copied descriptor is checked before the ioctl: it must be a socket
+    with the inode the process's /proc link named."""
+
+    def holder(self) -> tuple[subprocess.Popen, dict]:
+        code = ("import json, os, socket, sys\n"
+                "s = socket.socket(socket.AF_UNIX)\nr, w = os.pipe()\n"
+                "print(json.dumps({'socket': s.fileno(), 'inode': os.fstat(s.fileno()).st_ino,"
+                " 'pipe': r}), flush=True)\nsys.stdin.read()\n")
+        holder = subprocess.Popen([sys.executable, "-I", "-c", code], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, text=True)
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.stdin.close)
+        return holder, json.loads(holder.stdout.readline())
+
+    def test_a_copy_that_is_no_socket_refuses_before_the_ioctl(self) -> None:
+        holder, fds = self.holder()
+        with self.assertRaises(gaterun.GateRunError) as raised:
+            gaterun.held_socket_namespace(holder.pid, fds["pipe"], fds["inode"])
+        self.assertIn("now holds something else", str(raised.exception))
+
+    def test_a_socket_of_another_inode_refuses_before_the_ioctl(self) -> None:
+        holder, fds = self.holder()
+        with self.assertRaises(gaterun.GateRunError) as raised:
+            gaterun.held_socket_namespace(holder.pid, fds["socket"], fds["inode"] + 1)
+        self.assertIn("now holds something else", str(raised.exception))
+
+
+class ListingTest(unittest.TestCase):
+    """The inet and netlink listings that spare held sockets a copy."""
+
+    def message(self, inode_at: int, inode: int, kind: int = 20) -> bytes:
+        body = bytes(inode_at - 16) + struct.pack("=I", inode)
+        return struct.pack("=IHHII", 16 + len(body), kind, 2, 1, 0) + body
+
+    def test_records_give_their_inodes(self) -> None:
+        data = self.message(84, 11) + self.message(84, 12) + DONE
+        self.assertEqual(gaterun.parse_listing(data, 84), ([11, 12], True))
+
+    def test_a_dump_the_kernel_does_not_offer_is_told_apart(self) -> None:
+        for code in (errno.ENOENT, errno.EOPNOTSUPP):
+            with self.subTest(code=code), self.assertRaises(gaterun.NotOffered):
+                gaterun.parse_listing(struct.pack("=IHHIIi", 20, 2, 0, 1, 0, -code), 84)
+        # Any other error refuses.
+        with self.assertRaises(gaterun.GateRunError):
+            gaterun.parse_listing(struct.pack("=IHHIIi", 20, 2, 0, 1, 0, -errno.EPERM), 84)
+
+    def test_a_listing_not_of_its_form_refuses(self) -> None:
+        for name, bad in (("short header", self.message(84, 1)[:10]),
+                          ("a record too short for its inode", self.message(32, 1)),
+                          ("another type", self.message(84, 1, kind=21))):
+            with self.subTest(name=name), self.assertRaises(gaterun.GateRunError):
+                gaterun.parse_listing(bad, 84)
+        with self.assertRaises(gaterun.GateRunError):
+            gaterun._listing([self.message(84, 1)], 84)     # no end
+
+    def test_the_real_kernel_lists_tcp_udp_and_netlink_sockets(self) -> None:
+        tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(tcp.close)
+        tcp.bind(("127.0.0.1", 0))
+        tcp.listen()
+        udp = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        self.addCleanup(udp.close)
+        udp.bind(("::", 0))
+        link = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0)
+        self.addCleanup(link.close)
+        link.bind((0, 0))
+        unix = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(unix.close)
+        listed = set(gaterun._listed_here())
+        for name, held in (("tcp", tcp), ("udp", udp), ("netlink", link)):
+            self.assertIn(os.fstat(held.fileno()).st_ino, listed, name)
+        # The control: a Unix socket is not in these listings.
+        self.assertNotIn(os.fstat(unix.fileno()).st_ino, listed)
+
+    def test_a_namespace_s_dump_from_inside_it_has_both(self) -> None:
+        # dump_namespace enters the namespace in a child; a user can, in a
+        # user namespace of its own with a network namespace.
+        src = str(Path(gaterun.__file__).resolve().parent.parent)
+        base = os.environ.get("TMPDIR") or tempfile.gettempdir()
+        script = f"""
+import json, os, socket, sys, tempfile
+sys.path.insert(0, {src!r})
+from landing_queue import gaterun
+uid, gid = os.getuid(), os.getgid()
+os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNET)
+for name, text in (("setgroups", "deny"), ("uid_map", f"0 {{uid}} 1"),
+                   ("gid_map", f"0 {{gid}} 1")):
+    with open(f"/proc/self/{{name}}", "w") as out:
+        out.write(text)
+directory = tempfile.mkdtemp(dir={base!r})
+unix = socket.socket(socket.AF_UNIX)
+unix.bind(directory + "/s")
+udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+udp.bind(("0.0.0.0", 0))
+link = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0)
+link.bind((0, 0))
+namespace = os.open("/proc/self/ns/net", os.O_RDONLY)
+records = gaterun.dump_namespace(namespace)
+os.unlink(directory + "/s")
+os.rmdir(directory)
+print(json.dumps({{"names": [u.name.decode() for _, u in records if u is not None],
+                  "listed": [i for i, u in records if u is None],
+                  "path": directory + "/s",
+                  "udp": os.fstat(udp.fileno()).st_ino,
+                  "link": os.fstat(link.fileno()).st_ino}}))
+"""
+        done = subprocess.run([sys.executable, "-I", "-c", script], capture_output=True,
+                              text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        said = json.loads(done.stdout)
+        self.assertIn(said["path"], said["names"])
+        self.assertIn(said["udp"], said["listed"])
+        self.assertIn(said["link"], said["listed"])
+
+
+class BindAliasTest(unittest.TestCase):
+    """On the real kernel, in a user and mount namespace of the test's own:
+    a socket at a hidden path whose device is bind mounted elsewhere is
+    found at the second path too."""
+
+    def test_a_bind_mount_is_a_second_path(self) -> None:
+        src = str(Path(gaterun.__file__).resolve().parent.parent)
+        base = os.environ.get("TMPDIR") or tempfile.gettempdir()
+        script = f"""
+import ctypes, json, os, socket, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, {src!r})
+from landing_queue import gaterun
+uid, gid = os.getuid(), os.getgid()
+os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNS)
+for name, text in (("setgroups", "deny"), ("uid_map", f"0 {{uid}} 1"),
+                   ("gid_map", f"0 {{gid}} 1")):
+    with open(f"/proc/self/{{name}}", "w") as out:
+        out.write(text)
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mount.argtypes = [ctypes.c_char_p] * 3 + [ctypes.c_ulong, ctypes.c_void_p]
+def mount(source, target, kind, flags):
+    if libc.mount(source, target.encode(), kind, flags, None):
+        raise OSError(ctypes.get_errno(), "mount " + target)
+mount(None, "/", None, 0x4000 | (1 << 18))          # MS_REC | MS_PRIVATE
+root = tempfile.mkdtemp(dir={base!r})
+mount(b"tmpfs", root, b"tmpfs", 0)
+os.makedirs(root + "/home"); os.makedirs(root + "/srv/alias")
+unix = socket.socket(socket.AF_UNIX)
+unix.bind(root + "/home/agent.sock")
+info = os.stat(root + "/home/agent.sock")
+bound = gaterun.UnixSocket((root + "/home/agent.sock").encode(),
+                           (info.st_dev, info.st_ino & 0xFFFFFFFF))
+def places():
+    mounts = gaterun.mount_points(Path("/proc/self/mountinfo"))
+    return gaterun.socket_places([bound], [root + "/home"], lambda: mounts, 10000)
+alone = places()
+mount((root + "/home").encode(), root + "/srv/alias", None, 0x1000)   # MS_BIND
+aliased = places()
+print(json.dumps({{"root": root, "alone": alone, "aliased": aliased}}))
+"""
+        done = subprocess.run([sys.executable, "-I", "-c", script], capture_output=True,
+                              text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        said = json.loads(done.stdout)
+        root = said["root"]
+        # The control: one mount, root /, takes the bind name.
+        self.assertEqual(said["alone"], [f"{root}/home/agent.sock"])
+        self.assertIn(f"{root}/srv/alias/agent.sock", said["aliased"])
+
+
+class MountPointsTest(unittest.TestCase):
+    def test_mountinfo_is_read_strictly(self) -> None:
+        base = Path(os.environ.get("TMPDIR") or tempfile.gettempdir())
+        path = Path(tempfile.mkstemp(prefix="gaterun-mountinfo-", dir=base)[1])
+        self.addCleanup(path.unlink)
+        path.write_text("22 1 0:21 / /proc rw - proc proc rw\n"
+                        "30 1 259:70000 /sub /srv/with\\040space rw - zfs pool rw\n")
+        self.assertEqual(gaterun.mount_points(path),
+                         [(os.makedev(0, 21), "/", "/proc"),
+                          (os.makedev(259, 70000), "/sub", "/srv/with space")])
+        path.write_text("22 1 nodev / /proc rw - proc proc rw\n")
+        with self.assertRaises(gaterun.GateRunError):
+            gaterun.mount_points(path)
+
+    def test_pid_1_s_real_mounts_parse(self) -> None:
+        mounts = gaterun.mount_points(Path("/proc/1/mountinfo"))
+        self.assertIn("/", [point for _, _, point in mounts])
+
+    def test_a_real_mount_s_stat_device_is_its_mountinfo_device(self) -> None:
+        # The control for the refusal on file systems whose stat device is
+        # not the kernel's: on this host's temporary directory they agree.
+        base = os.path.realpath(os.environ.get("TMPDIR") or tempfile.gettempdir())
+        mounts = gaterun.mount_points(Path("/proc/self/mountinfo"))
+        point = max((p for _, _, p in mounts if base == p or base.startswith(p.rstrip("/") + "/")),
+                    key=len)
+        device = [d for d, _, p in mounts if p == point][-1]
+        self.assertEqual(os.lstat(point).st_dev, device)
 
 
 class RefsTest(Fixture):
@@ -1746,6 +2355,179 @@ class MountNamespaceTest(Fixture):
         self.assertEqual(status, 2)
         self.assertIn("1/ns/mnt", said)
         self.assertEqual(self.ran, [])
+
+
+class PidNamespaceTest(Fixture):
+    """Step 0 also requires that /proc is the runner's own and that the
+    runner and PID 1 are in the initial PID namespace: in a new PID
+    namespace with its own /proc, /proc/1 shares the new mount namespace,
+    so the mount check alone passes there."""
+
+    def refusal(self) -> str:
+        path, digest = MainTest.write_config(self)
+        self.commands()
+        status, said = MountNamespaceTest.main_errors(self, path, digest)
+        self.assertEqual(status, 2, said)
+        self.assertEqual(self.ran, [])
+        self.assertEqual(os.listdir(self.root / "exchange/verdict"), [])
+        return said
+
+    def replace(self, who: str, kind: str = "pid") -> None:
+        # A file of its own: another inode than the initial namespace's.
+        path = self.root / "proc" / who / "ns" / kind
+        path.unlink()
+        path.write_text(f"{kind}:[4026532001]\n")
+
+    def test_a_proc_of_another_pid_namespace_refuses(self) -> None:
+        (self.root / "proc/self").unlink()
+        (self.root / "proc/self").symlink_to("1")
+        said = self.refusal()
+        self.assertIn("/proc is not this process's", said)
+        self.assertIn("names '1'", said)
+        self.assertIn(f"pid {os.getpid()}", said)
+
+    def test_a_proc_without_self_refuses(self) -> None:
+        (self.root / "proc/self").unlink()
+        self.assertIn("proc/self", self.refusal())
+
+    def test_the_runner_outside_the_initial_pid_namespace_refuses(self) -> None:
+        self.replace(str(os.getpid()))
+        said = self.refusal()
+        self.assertIn("not in the initial PID namespace", said)
+        self.assertIn(f"{os.getpid()}/ns/pid", said)
+
+    def test_pid_1_outside_the_initial_pid_namespace_refuses(self) -> None:
+        self.replace("1")
+        said = self.refusal()
+        self.assertIn("not in the initial PID namespace", said)
+        self.assertIn("1/ns/pid", said)
+
+    def test_pid_namespace_files_on_two_devices_refuse(self) -> None:
+        real = os.stat
+        first = self.root / "proc/1/ns/pid"
+
+        def stat(path, *args, **kwargs):
+            info = real(path, *args, **kwargs)
+            if Path(path) == first:
+                fields = list(info)
+                fields[2] += 1          # st_dev
+                return os.stat_result(fields)
+            return info
+
+        self.host.namespace_stat = stat
+        self.assertIn("devices", self.refusal())
+
+    def test_the_pid_check_comes_before_the_configuration(self) -> None:
+        self.replace("1")
+        status, said = MountNamespaceTest.main_errors(
+            self, self.root / "install/missing.toml", "0" * 64)
+        self.assertEqual(status, 2)
+        self.assertIn("PID namespace", said)
+        self.assertNotIn("missing.toml", said)
+
+    def test_the_same_namespaces_go_on(self) -> None:
+        # The control for each refusal above.
+        path, digest = MainTest.write_config(self)
+        self.commands()
+        self.assertEqual(MountNamespaceTest.main_errors(self, path, digest)[0], 0)
+
+
+class RealPidNamespaceTest(unittest.TestCase):
+    """The check on the real kernel: in a new user, PID and mount
+    namespace with its own /proc, the two mount namespace files match,
+    and the check must still refuse."""
+
+    CLONE_NEWNS, CLONE_NEWUSER, CLONE_NEWPID = 0x00020000, 0x10000000, 0x20000000
+    MS_REC, MS_PRIVATE = 0x4000, 1 << 18
+    MS_NOSUID, MS_NODEV, MS_NOEXEC = 2, 4, 8
+
+    def test_the_initial_pid_namespace_has_the_kernel_s_fixed_inode(self) -> None:
+        # The control: this test runs in the host's initial PID namespace.
+        self.assertEqual(os.stat("/proc/self/ns/pid").st_ino, gaterun.INITIAL_PID_NAMESPACE)
+
+    def in_new_namespaces(self) -> dict:
+        """Runs the checks as a process (not PID 1) of a new PID namespace,
+        with /proc mounted for it; returns what they said."""
+        import ctypes
+        import json
+
+        read, write = os.pipe()
+        child = os.fork()
+        if child == 0:
+            status = 1
+            try:
+                os.close(read)
+                uid, gid = os.getuid(), os.getgid()
+                os.unshare(self.CLONE_NEWUSER | self.CLONE_NEWNS | self.CLONE_NEWPID)
+                Path("/proc/self/setgroups").write_text("deny")
+                Path("/proc/self/uid_map").write_text(f"0 {uid} 1")
+                Path("/proc/self/gid_map").write_text(f"0 {gid} 1")
+                first = os.fork()           # PID 1 of the new namespace
+                if first == 0:
+                    libc = ctypes.CDLL(None, use_errno=True)
+                    libc.mount.argtypes = [ctypes.c_char_p] * 3 + [ctypes.c_ulong,
+                                                                   ctypes.c_void_p]
+                    if libc.mount(None, b"/", None, self.MS_REC | self.MS_PRIVATE, None):
+                        raise OSError(ctypes.get_errno(), "making / private")
+                    if libc.mount(b"proc", b"/proc", b"proc",
+                                  self.MS_NOSUID | self.MS_NODEV | self.MS_NOEXEC, None):
+                        raise OSError(ctypes.get_errno(), "mounting /proc")
+                    runner = os.fork()      # the runner: PID 2, not PID 1
+                    if runner == 0:
+                        said = {"pid": os.getpid()}
+                        try:
+                            gaterun.check_mount_namespace(Path("/proc"))
+                            said["mount"] = "passed"
+                        except gaterun.GateRunError as error:
+                            said["mount"] = str(error)
+                        said["self"] = os.readlink("/proc/self")
+                        try:
+                            gaterun.check_namespaces(Path("/proc"), os.getpid())
+                            said["check"] = "passed"
+                        except gaterun.GateRunError as error:
+                            said["check"] = str(error)
+                        os.write(write, json.dumps(said).encode())
+                        os._exit(0)
+                    os._exit(os.waitstatus_to_exitcode(os.waitpid(runner, 0)[1]))
+                status = os.waitstatus_to_exitcode(os.waitpid(first, 0)[1])
+            except BaseException as error:  # noqa: BLE001 - reported below
+                os.write(write, json.dumps({"error": repr(error)}).encode())
+            finally:
+                os._exit(status)
+        os.close(write)
+        with os.fdopen(read, "rb") as stream:
+            data = stream.read()
+        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), 0, data)
+        return json.loads(data)
+
+    def test_a_new_pid_namespace_with_its_own_proc_refuses(self) -> None:
+        said = self.in_new_namespaces()
+        self.assertNotIn("error", said)
+        # Vacuity guard: the runner is PID 2 there, /proc is its own, and
+        # the mount check alone passes, so only the PID check can refuse.
+        self.assertEqual(said["pid"], 2)
+        self.assertEqual(said["self"], "2")
+        self.assertEqual(said["mount"], "passed")
+        self.assertIn("not in the initial PID namespace", said["check"])
+
+
+class PythonFloorTest(Fixture):
+    def test_a_python_older_than_3_12_refuses_first(self) -> None:
+        self.host.python_version = (3, 11)
+        # The namespace checks would refuse too: the Python's comes first.
+        (self.root / "proc/1/ns/pid").unlink()
+        path, digest = MainTest.write_config(self)
+        status, said = MountNamespaceTest.main_errors(self, path, digest)
+        self.assertEqual(status, 2)
+        self.assertIn("needs Python 3.12 or later", said)
+        self.assertIn("this is 3.11", said)
+        self.assertEqual(os.listdir(self.root / "exchange/verdict"), [])
+
+    def test_3_12_goes_on(self) -> None:
+        self.host.python_version = (3, 12)
+        path, digest = MainTest.write_config(self)
+        self.commands()
+        self.assertEqual(MountNamespaceTest.main_errors(self, path, digest)[0], 0)
 
 
 class MainTest(Fixture):
@@ -1946,7 +2728,10 @@ class ExampleTest(unittest.TestCase):
         "TemporaryFileSystem", "BindPaths", "BindReadOnlyPaths", "RootDirectory",
         "RootImage", "MountImages", "ExtensionImages", "ExtensionDirectories",
         "MountAPIVFS", "DynamicUser", "ReadOnlyDirectories", "ReadWriteDirectories",
-        "InaccessibleDirectories"))
+        "InaccessibleDirectories",
+        # A PID namespace of its own, or one shared or made with another
+        # unit's namespaces (step 0 also requires the initial one).
+        "PrivatePIDs", "MountFlags", "JoinsNamespaceOf", "RootEphemeral"))
 
     def unit_directives(self, text: str) -> set:
         return {line.split("=", 1)[0].strip() for line in text.splitlines()
@@ -1961,6 +2746,8 @@ class ExampleTest(unittest.TestCase):
         # Negative control: one such line is found.
         self.assertEqual(self.unit_directives(text + "\nPrivateTmp=yes\n")
                          & self.MOUNT_NAMESPACING, {"PrivateTmp"})
+        self.assertEqual(self.unit_directives(text + "\nPrivatePIDs=yes\n")
+                         & self.MOUNT_NAMESPACING, {"PrivatePIDs"})
 
     def test_the_example_configuration_parses(self) -> None:
         text = (self.deploy / "gate-run.toml.example").read_text()

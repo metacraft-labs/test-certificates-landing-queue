@@ -20,7 +20,7 @@ NIXPKGS=${1:?usage: run.sh <nixpkgs source path> [<log file>]}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 LOG=${2:-}
 #: The cases gate-user.nix defines, each of which must pass.
-EXPECTED=(1 2 2b 3 4 5 6 8 9 10 11 12)
+EXPECTED=(1 2 2b 3 4 5 6 8 9 9b 10 11 12 12b)
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/gate-user-vm.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT

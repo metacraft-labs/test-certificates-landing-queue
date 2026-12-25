@@ -41,12 +41,17 @@ let
   okProgram = pkgs.writeText "ok.py" "import sys\nsys.exit(0)\n";
   attackProgram = pkgs.writeText "attack.py" (builtins.readFile ./attack.py);
   netProgram = pkgs.writeText "netcheck.py" (builtins.readFile ./netcheck.py);
+  sockhideProgram = pkgs.writeText "sockhide.py" (builtins.readFile ./sockhide.py);
   # The host's sockets the network check expects: one the pre-push kind
   # names, bound into its empty /run, and an abstract one no kind reaches.
   allowedSocket = "/run/lq-test/allowed.sock";
+  # One the pre-push kind names outside /run: hidden from every other kind
+  # by its directory, not only its file.
+  otherSocket = "/srv/lq-other/api.sock";
   socketFixtures = pkgs.writeText "socket-fixtures.py" ''
     import os, socket, threading
     os.makedirs("/run/lq-test", exist_ok=True)
+    os.makedirs("/srv/lq-other", exist_ok=True)
     def serve(address, mode=None):
         listening = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         listening.bind(address)
@@ -57,6 +62,7 @@ let
             connection, _ = listening.accept()
             connection.close()
     threading.Thread(target=serve, args=(b"\0lq-host-abstract",), daemon=True).start()
+    threading.Thread(target=serve, args=("${otherSocket}", 0o666), daemon=True).start()
     serve("${allowedSocket}", 0o666)
   '';
   leftoverProgram = "${leftoverPackage}/bin/leftover";
@@ -134,7 +140,7 @@ let
     [kinds.pre-push]
     argv = ["${pythonBin}", "-I", "-S", "${netProgram}", "open"]
     network = ["${server}/32"]
-    sockets = ["${allowedSocket}"]
+    sockets = ["${allowedSocket}", "${otherSocket}"]
   '';
   configFile = pkgs.writeText "gate-run.toml" configText;
   configSha = builtins.hashString "sha256" configText;
@@ -329,8 +335,8 @@ pkgs.testers.runNixOSTest {
         """A listening socket at path, of user, mode 0777 for a queue
         user's (0666 for root's), in a transient service of its own, so
         that it outlives the command that starts it. Bound at path itself,
-        never renamed into place: the kernel's socket table, which the
-        runner reads, keeps the name a socket was bound at. Ready once the
+        so that its name and its file agree (case 12b covers sockets whose
+        name does not say where they are). Ready once the
         name exists and the service is still active. Stopped with
         systemctl stop <unit>."""
         mode = "0o666" if user == "root" else "0o777"
@@ -369,6 +375,7 @@ pkgs.testers.runNixOSTest {
     machine.wait_for_unit("local-listener.service")
     machine.wait_for_unit("socket-fixtures.service")
     machine.wait_until_succeeds("test -S ${allowedSocket}")
+    machine.wait_until_succeeds("test -S ${otherSocket}")
     # The queue's lingering user manager, which makes /run/user/991.
     machine.wait_for_unit("user@991.service")
 
@@ -440,6 +447,14 @@ pkgs.testers.runNixOSTest {
         status, out = machine.execute(f"unshare --mount ${launcherPath} run {good} 2>&1")
         expect("the runner refuses outside PID 1's mount namespace",
                (status, "mount namespace" in out), (2, True), out)
+        machine.fail(f"test -e ${exchange}/verdict/{good}")
+        # In a PID namespace of its own, with its own /proc, /proc/1 is that
+        # namespace's PID 1, in the same new mount namespace: the mount
+        # check alone passes, and the PID namespace check refuses.
+        status, out = machine.execute(
+            f"unshare --mount --pid --fork --mount-proc ${launcherPath} run {good} 2>&1")
+        expect("the runner refuses in a PID namespace of its own",
+               (status, "initial PID namespace" in out), (2, True), out)
         machine.fail(f"test -e ${exchange}/verdict/{good}")
         # The launcher is pinned: a changed one is refused by sudo itself.
         machine.succeed("cp ${launcherPath} /root/launcher.saved",
@@ -930,6 +945,26 @@ pkgs.testers.runNixOSTest {
         expect("its /run holds only its socket", "run=['lq-test']" in out, True, out)
         expect("the program ran (anti-vacuity)", "NET-DONE" in out, True, out)
 
+    with case("9b", "sockets: another kind's socket is hidden by its directory"):
+        # An unnamed socket bound beside the one pre-push names, as a daemon
+        # binding again or late would: hiding the named file alone would
+        # leave it reachable from the other kinds.
+        listen_at("/srv/lq-other/late.sock", "lq-test-late-sock")
+        status, out = as_gate("${pythonBin} -I -c \"import socket; "
+                              "socket.socket(socket.AF_UNIX).connect('/srv/lq-other/late.sock'); "
+                              "socket.socket(socket.AF_UNIX).connect('${otherSocket}')\"")
+        expect("the gate user reaches both outside the sandbox (anti-vacuity)", status, 0, out)
+        outcome, out = call("candidate-check")
+        expect("a kind that names neither runs: the directory is hidden from it",
+               outcome, "passed", out)
+        expect("it cannot list the directory", "lq-other listable=False" in out, True, out)
+        outcome, out = call("pre-push")
+        expect("the naming kind, which sees the directory, refuses", outcome, "refused", out)
+        expect("it names the unnamed socket", "/srv/lq-other/late.sock" in out, True, out)
+        machine.succeed("systemctl stop lq-test-late-sock", "rm -f /srv/lq-other/late.sock")
+        outcome, out = call("pre-push")
+        expect("with it gone pre-push runs again (control)", outcome, "passed", out)
+
     with case("10", "ptrace scope 0 refuses"):
         outcome, out = call("prepare")
         expect("a command runs with ptrace_scope 1 (positive control)", outcome, "passed", out)
@@ -965,5 +1000,31 @@ pkgs.testers.runNixOSTest {
         machine.succeed("systemctl stop lq-test-stray-sock", "rm -rf /srv/stray")
         outcome, out = call("check")
         expect("with it gone the check runs again", outcome, "passed", out)
+
+    with case("12b", "sockets: found by their file, wherever their name says they are"):
+        machine.succeed("mkdir -p /srv/stray")
+        for mode, args, path in (
+            ("thread", "/srv/stray/thread.sock", "/srv/stray/thread.sock"),
+            ("orphan", "/srv/stray/orphan.sock", "/srv/stray/orphan.sock"),
+            ("rename", "/run/lq-hidden.sock /srv/stray/renamed.sock",
+             "/srv/stray/renamed.sock"),
+        ):
+            unit = f"lq-test-sockhide-{mode}"
+            machine.succeed(
+                f"systemd-run --unit {unit} -p Type=exec ${pythonBin} -I ${sockhideProgram} "
+                f"{mode} {args}",
+                f"for i in $(seq 50); do test -S {path} && break; sleep 0.1; done",
+                f"test -S {path}", f"sleep 0.5 && systemctl is-active {unit}")
+            status, out = as_gate("${pythonBin} -I -c \"import socket; "
+                                  f"socket.socket(socket.AF_UNIX).connect('{path}')\"")
+            expect(f"{mode}: the gate user reaches it outside the sandbox (anti-vacuity)",
+                   status, 0, out)
+            outcome, out = call("check")
+            expect(f"{mode}: the runner refuses the check", outcome, "refused", out)
+            expect(f"{mode}: it names the socket where it is", path in out, True, out)
+            machine.succeed(f"systemctl stop {unit}", f"rm -f {path}")
+            outcome, out = call("check")
+            expect(f"{mode}: with it gone the check runs again", outcome, "passed", out)
+        machine.succeed("rm -rf /srv/stray")
   '';
 }
