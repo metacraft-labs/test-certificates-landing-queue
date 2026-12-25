@@ -882,20 +882,23 @@ class RunnerTest(GateFixture):
     def test_the_step_gets_only_the_two_store_variables(self) -> None:
         # With the switch on (a signer): after the full allow-list only the
         # store's two variables are set again, no other TEST_* one.
-        from test_fastpath import throwaway_signer
+        from test_fastpath import step_path_off_the_system_profile, throwaway_signer
 
         dump = self.root / "step-env"
         wrap = ("sh", "-c", f'env > {dump}; printf \'{{"event": "started"}}\\n\' >> "$1"',
                 "wrap")
         runner = self.runner(wrap)
         runner.signer = throwaway_signer(self.root)
+        runner.gate_path = step_path_off_the_system_profile(self)
         tip, base = self.batch_tip()
         with mock.patch.dict(os.environ, {"TEST_OTHER_SETTING": "/z"}), \
                 mock.patch.object(runner, "_step_argv", lambda t, b, u, status, log: [str(status)]):
             runner.run(tip, base)
-        names = {line.split("=", 1)[0] for line in dump.read_text().splitlines() if "=" in line}
-        self.assertIn("TEST_CERTIFICATES_DIR", names)
-        self.assertNotIn("TEST_OTHER_SETTING", names)
+        env = dict(line.split("=", 1) for line in dump.read_text().splitlines() if "=" in line)
+        self.assertIn("TEST_CERTIFICATES_DIR", env)
+        self.assertNotIn("TEST_OTHER_SETTING", env)
+        # The PATH the runner was given, not the system profile's.
+        self.assertEqual(env["PATH"], runner.gate_path)
 
     def test_admission_is_bounded(self) -> None:
         runner = self.runner(("sh", "-c", "sleep 60", "wrap"), admission_limit=1.0)
@@ -1474,6 +1477,27 @@ class GateStepEnvTest(unittest.TestCase):
         self.assertEqual((directory / "gate-gitconfig").read_text(), "")
         self.assertEqual((env["PATH"], env["HOME"]), ("/bin", "/home/q"))
 
+    def test_with_the_switch_on_the_step_path_is_the_one_given(self) -> None:
+        # A host without the system profile: the caller gives the step a
+        # PATH of its own, which replaces GATE_PATH and nothing else; with
+        # the switch off the step keeps the queue's PATH whatever is given.
+        directory = Path(tempfile.mkdtemp(prefix="landing-queue-stepenv-"))
+        self.addCleanup(shutil.rmtree, directory, True)
+        parent = {"PATH": "/opt/q/bin:/usr/bin", "HOME": "/home/q", "LANG": "C.UTF-8"}
+        given = "/opt/gate/bin:/usr/bin"
+        on = gate.gate_step_env(parent, directory / "on-gitconfig", full_allow_list=True,
+                                home=directory / "home", path=given)
+        default = gate.gate_step_env(parent, directory / "default-gitconfig",
+                                     full_allow_list=True, home=directory / "home")
+        self.assertEqual(on["PATH"], given)
+        self.assertEqual(default["PATH"], gate.GATE_PATH)
+        self.assertEqual(set(on), set(default))
+        self.assertEqual({k: v for k, v in on.items() if k not in ("PATH", "GIT_CONFIG_GLOBAL")},
+                         {k: v for k, v in default.items()
+                          if k not in ("PATH", "GIT_CONFIG_GLOBAL")})
+        off = gate.gate_step_env(parent, directory / "off-gitconfig", path=given)
+        self.assertEqual(off["PATH"], parent["PATH"])
+
     def test_with_the_switch_on_the_step_gets_exactly_the_allow_list(self) -> None:
         directory = Path(tempfile.mkdtemp(prefix="landing-queue-stepenv-"))
         self.addCleanup(shutil.rmtree, directory, True)
@@ -1543,7 +1567,7 @@ class QueuePushTest(GateFixture):
         in the checkout's own hooks that records a landing push (to main):
         the queue's push must never run it. The hold push, made with copies
         of these hooks, is not the one under test."""
-        from test_fastpath import throwaway_signer
+        from test_fastpath import step_path_off_the_system_profile, throwaway_signer
 
         signer = throwaway_signer(self.root)
         hooks = Path(git(self.gate_dir, "rev-parse", "--git-path", "hooks"))
@@ -1553,6 +1577,7 @@ class QueuePushTest(GateFixture):
         (hooks / "pre-push").chmod(0o755)
         runner = self.runner(())
         runner.signer = signer
+        runner.gate_path = step_path_off_the_system_profile(self)
         tip, base = self.signed_batch_tip(signer)
         return runner, tip, base
 

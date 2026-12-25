@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import subprocess
 import sys
 import textwrap
@@ -1056,6 +1057,29 @@ def throwaway_signer(directory: Path):
     return Signer(key, Path(keygen), "queue@example.invalid", pub_sha)
 
 
+def step_path_off_the_system_profile(test) -> str:
+    """A PATH for a switch-on gate step, given to it the way a caller gives
+    one (``GateRunner.gate_path``, ``Queue.gate_path``), on any host.
+
+    The step's default PATH is the NixOS system profile (``GATE_PATH``),
+    which a host off NixOS does not have. For the duration of ``test``,
+    ``GATE_PATH`` names a missing directory, so every host, NixOS included,
+    stands in for one without that profile: a step that took the default
+    instead of the PATH given here would find no ``git`` and fail. The
+    patch replaces a host fact, not a component under test. The PATH given
+    is the test process's own, which holds the git the suite runs.
+    """
+    from unittest import mock
+
+    from landing_queue import gate
+
+    patcher = mock.patch.object(gate, "GATE_PATH",
+                                str(Path(test.root) / "no-system-profile" / "bin"))
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    return os.environ.get("PATH", os.defpath)
+
+
 class SignedFastPathTest(FastPathFixture):
     """With the switch on, the fast path's merge is signed with the queue's
     key and verified before it lands: the landing branch never moves to a
@@ -1070,6 +1094,7 @@ class SignedFastPathTest(FastPathFixture):
         queue = self.queue()
         queue.start()
         queue.signer = throwaway_signer(self.root)
+        queue.gate_path = step_path_off_the_system_profile(self)
         # The queue's own push runs its hooks through its hook wrappers, or
         # refuses: a stand-in whose pre-push passes.
         wrappers = self.root / "hook-wrappers"

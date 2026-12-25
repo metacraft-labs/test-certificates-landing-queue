@@ -92,8 +92,8 @@ from landing_queue.fastpath import (
     try_fast_path,
 )
 from landing_queue.gate import (
-    CHECKED, LANDED, QUEUE_ERROR, RED, STALL_ALERT_FLOOR, TIMEOUT, GateOutcome, GateRunner,
-    certificate_store_env,
+    CHECKED, GATE_PATH, LANDED, QUEUE_ERROR, RED, STALL_ALERT_FLOOR, TIMEOUT, GateOutcome,
+    GateRunner, certificate_store_env,
 )
 from landing_queue.hold import HoldKeeper
 from landing_queue.landing import LandingError, LandingResult, fetch_landing_tip, land
@@ -938,6 +938,10 @@ class Queue:
         # on) runs its hooks through; without them that push refuses.
         # Nothing sets them yet: they come with the switch-on work.
         self.push_hooks: Path | None = None
+        # The gate step's PATH with the switch on, handed to the runner
+        # (GateRunner.gate_path): the system profile unless a caller on
+        # another host gives one of its own.
+        self.gate_path: str = GATE_PATH
         self.keeper: HoldKeeper | None = None
         self.host = socket.gethostname()
         self._renewed_at = 0.0
@@ -2160,6 +2164,7 @@ class Queue:
             self.runner.store = config.store
             self.runner.signer = self.signer
             self.runner.push_hooks = self.push_hooks
+            self.runner.gate_path = self.gate_path
             # The store's location from the queue's own configuration.
             self.runner.certificate_env = certificate_store_env(self._environ)
         self.runner.plugin_revision = self._plugin_revision

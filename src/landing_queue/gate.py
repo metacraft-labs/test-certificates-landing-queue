@@ -1099,6 +1099,11 @@ def _is_credential_variable(name: str) -> bool:
 #: With the switch on, the gate step's environment is exactly these, as the
 #: gate-user design lists them (env -i): a fixed PATH, a home of the
 #: attempt's own, and nothing else of the queue's.
+#:
+#: The PATH is the NixOS system profile, the deployment target's. It is only
+#: the default: the runner gives the step its own ``gate_path`` (see
+#: :class:`GateRunner`), so a caller on a host without that profile (a test
+#: suite off NixOS) gives the step a PATH that holds git there.
 GATE_PATH = "/run/current-system/sw/bin"
 #: The certificate store's location, which the runner gives the step after
 #: the allow-list: the queue's configuration, not a credential.
@@ -1123,7 +1128,8 @@ def certificate_store_env(config: Mapping[str, str]) -> dict[str, str]:
 
 
 def gate_step_env(env: Mapping[str, str], global_config: Path, *,
-                  full_allow_list: bool = False, home: Path | None = None) -> dict[str, str]:
+                  full_allow_list: bool = False, home: Path | None = None,
+                  path: str | None = None) -> dict[str, str]:
     """The environment for the gate step, from the queue's ``env``.
 
     The step runs candidate code, so it never inherits the queue's
@@ -1138,6 +1144,10 @@ def gate_step_env(env: Mapping[str, str], global_config: Path, *,
     gets through either: an ssh agent's socket or pid, a forge token, an
     askpass helper, or any name holding TOKEN, SECRET, PASSWORD,
     CREDENTIAL, ASKPASS or AUTH_SOCK.
+
+    With the switch on (``full_allow_list``) the step's ``PATH`` is
+    ``path``, or :data:`GATE_PATH` when it is ``None``; with the switch off
+    the step keeps the queue's own ``PATH`` and ``path`` is not used.
     """
     global_config.parent.mkdir(parents=True, exist_ok=True)
     global_config.write_text("")
@@ -1147,7 +1157,7 @@ def gate_step_env(env: Mapping[str, str], global_config: Path, *,
         if home is None:
             raise ValueError("the full allow-list needs the attempt's home")
         home.mkdir(parents=True, exist_ok=True)
-        allowed = {"PATH": GATE_PATH, "HOME": str(home),
+        allowed = {"PATH": GATE_PATH if path is None else path, "HOME": str(home),
                    "XDG_CONFIG_HOME": str(home / ".config"),
                    "XDG_CACHE_HOME": str(home / ".cache"),
                    "XDG_DATA_HOME": str(home / ".local" / "share"),
@@ -2130,6 +2140,10 @@ class GateRunner:
         # The certificate store's variables from the queue's configuration
         # (certificate_store_env); None: this process's own.
         self.certificate_env: dict[str, str] | None = None
+        # The step's PATH with the switch on (gate_step_env). The default is
+        # the deployment target's system profile; a caller on another host
+        # gives one of its own instead of the step finding no git.
+        self.gate_path: str = GATE_PATH
         self._tick = tick or (lambda: None)
         self._clock = clock
         self._wait_report = wait_report
@@ -2318,7 +2332,7 @@ class GateRunner:
         queue_env = gitcmd.git_env(self.checkout)
         env = gate_step_env(queue_env, self.work_dir / "gate-gitconfig",
                             full_allow_list=self.signer is not None,
-                            home=self.work_dir / "gate-home")
+                            home=self.work_dir / "gate-home", path=self.gate_path)
         # The certificate store's location is the queue's own configuration,
         # which the step needs to issue and find certificates: exactly its
         # two variables, by name, absolute and normalised, from the queue's
