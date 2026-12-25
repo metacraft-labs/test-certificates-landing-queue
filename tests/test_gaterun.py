@@ -110,6 +110,13 @@ class Fixture(unittest.TestCase):
             (self.root / name).mkdir()
             (self.root / name).chmod(0o755)
         (self.root / "proc/sys/kernel/yama").mkdir(parents=True)
+        # The runner's own mount namespace and PID 1's: one file under both
+        # names, so the two are the same namespace (MountNamespaceTest
+        # makes them differ).
+        for who in ("self", "1"):
+            (self.root / "proc" / who / "ns").mkdir(parents=True)
+        (self.root / "proc/self/ns/mnt").write_text("mnt:[4026531841]\n")
+        os.link(self.root / "proc/self/ns/mnt", self.root / "proc/1/ns/mnt")
         (self.root / "state/commands").chmod(0o700)
         for name in ("verdict", "events"):
             (self.root / "exchange" / name).mkdir()
@@ -1674,6 +1681,73 @@ class RefsTest(Fixture):
         self.assertEqual(self.ran, [])
 
 
+class MountNamespaceTest(Fixture):
+    """The runner refuses unless it runs in PID 1's mount namespace, and
+    checks that first, before it reads its configuration."""
+
+    def main_errors(self, config: Path, digest: str) -> tuple[int, str]:
+        import contextlib
+        import io
+
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            status = gaterun.main(["--config", str(config), "--config-sha256", digest, "run",
+                                   ID], self.host)
+        return status, said.getvalue()
+
+    def other_namespace(self) -> None:
+        (self.root / "proc/1/ns/mnt").unlink()
+        (self.root / "proc/1/ns/mnt").write_text("mnt:[4026532000]\n")
+
+    def test_another_namespace_refuses_naming_both(self) -> None:
+        path, digest = MainTest.write_config(self)
+        self.commands()
+        self.other_namespace()
+        own = os.stat(self.root / "proc/self/ns/mnt")
+        first = os.stat(self.root / "proc/1/ns/mnt")
+        status, said = self.main_errors(path, digest)
+        self.assertEqual(status, 2)
+        self.assertIn("mount namespace", said)
+        for number in (own.st_ino, first.st_ino):
+            self.assertIn(f"inode {number}", said)
+        self.assertEqual(self.ran, [])
+        self.assertEqual(os.listdir(self.root / "exchange/verdict"), [])
+
+    def test_the_same_namespace_goes_on(self) -> None:
+        path, digest = MainTest.write_config(self)
+        self.commands()
+        self.assertEqual(self.main_errors(path, digest)[0], 0)
+
+    def test_the_check_comes_before_the_configuration(self) -> None:
+        # No configuration file at all: in another namespace the refusal is
+        # the namespace's, so nothing was read first.
+        self.other_namespace()
+        status, said = self.main_errors(self.root / "install/missing.toml", "0" * 64)
+        self.assertEqual(status, 2)
+        self.assertIn("mount namespace", said)
+        self.assertNotIn("missing.toml", said)
+
+    def test_a_malformed_call_gets_its_usage_first(self) -> None:
+        # A user who runs a copy by hand cannot stat PID 1's namespace;
+        # the shape of the arguments, which reads nothing, is checked first.
+        (self.root / "proc/1/ns/mnt").unlink()
+        import contextlib
+        import io
+
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            self.assertEqual(gaterun.main(["run", ID], self.host), 2)
+        self.assertIn("gaterun: usage", said.getvalue())
+
+    def test_an_unreadable_namespace_refuses(self) -> None:
+        path, digest = MainTest.write_config(self)
+        (self.root / "proc/1/ns/mnt").unlink()
+        status, said = self.main_errors(path, digest)
+        self.assertEqual(status, 2)
+        self.assertIn("1/ns/mnt", said)
+        self.assertEqual(self.ran, [])
+
+
 class MainTest(Fixture):
     def write_config(self, mode: int = 0o444) -> tuple[Path, str]:
         path = self.root / "install/gate-run.toml"
@@ -1859,6 +1933,34 @@ class ExampleTest(unittest.TestCase):
     """The shipped examples stay what the runner and sudo accept."""
 
     deploy = Path(__file__).resolve().parent.parent / "deploy"
+
+    #: Directives that give a unit a mount namespace of its own (see
+    #: https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html,
+    #: "Sandboxing" and "Paths"): the runner the queue calls would refuse
+    #: every attempt from inside one.
+    MOUNT_NAMESPACING = frozenset((
+        "PrivateTmp", "PrivateDevices", "PrivateMounts", "ProtectSystem", "ProtectHome",
+        "ProtectKernelTunables", "ProtectKernelModules", "ProtectKernelLogs",
+        "ProtectControlGroups", "ProtectProc", "ProcSubset", "ReadOnlyPaths",
+        "ReadWritePaths", "InaccessiblePaths", "ExecPaths", "NoExecPaths",
+        "TemporaryFileSystem", "BindPaths", "BindReadOnlyPaths", "RootDirectory",
+        "RootImage", "MountImages", "ExtensionImages", "ExtensionDirectories",
+        "MountAPIVFS", "DynamicUser", "ReadOnlyDirectories", "ReadWriteDirectories",
+        "InaccessibleDirectories"))
+
+    def unit_directives(self, text: str) -> set:
+        return {line.split("=", 1)[0].strip() for line in text.splitlines()
+                if "=" in line and not line.lstrip().startswith(("#", ";"))}
+
+    def test_the_queue_unit_has_no_mount_namespace_of_its_own(self) -> None:
+        text = (self.deploy / "landing-queue@.service").read_text()
+        directives = self.unit_directives(text)
+        # Vacuity guard: the unit was really read as directives.
+        self.assertIn("ExecStart", directives)
+        self.assertEqual(directives & self.MOUNT_NAMESPACING, set())
+        # Negative control: one such line is found.
+        self.assertEqual(self.unit_directives(text + "\nPrivateTmp=yes\n")
+                         & self.MOUNT_NAMESPACING, {"PrivateTmp"})
 
     def test_the_example_configuration_parses(self) -> None:
         text = (self.deploy / "gate-run.toml.example").read_text()

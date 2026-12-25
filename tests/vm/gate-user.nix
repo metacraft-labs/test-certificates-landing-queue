@@ -433,6 +433,14 @@ pkgs.testers.runNixOSTest {
         status, out = as_queue(f"sudo -n ${launcherPath} 'run {good}'")
         expect("the runner refuses the one-word form", (status, "usage" in out), (2, True), out)
         machine.fail(f"test -e ${exchange}/verdict/{good}")
+        # In a mount namespace of its own the runner refuses before it reads
+        # anything, writing no verdict: what it would check is not the tree
+        # its services get. (The control is every other case: the same
+        # runner, in PID 1's namespace, reaches its verdicts.)
+        status, out = machine.execute(f"unshare --mount ${launcherPath} run {good} 2>&1")
+        expect("the runner refuses outside PID 1's mount namespace",
+               (status, "mount namespace" in out), (2, True), out)
+        machine.fail(f"test -e ${exchange}/verdict/{good}")
         # The launcher is pinned: a changed one is refused by sudo itself.
         machine.succeed("cp ${launcherPath} /root/launcher.saved",
                         "echo '# changed' >> ${launcherPath}")

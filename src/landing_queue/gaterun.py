@@ -1812,6 +1812,39 @@ def _execute(config: Config, command_id: str, tip: str, nonce: str, host: Host) 
                                      command.tree, nonce, result.arguments).encode(), host)
 
 
+def check_mount_namespace(proc: Path) -> None:
+    """Refuse unless this process runs in PID 1's mount namespace: the
+    device and inode of ``<proc>/self/ns/mnt`` and ``<proc>/1/ns/mnt`` must
+    be equal, which is the kernel's test for one namespace (see
+    https://man7.org/linux/man-pages/man7/namespaces.7.html).
+
+    sudo keeps its caller's mount namespace, but every service the runner
+    starts through systemd-run runs in PID 1's. In another namespace each
+    path the runner checks (its configuration, the commands file, the
+    exchange, /proc and /run for the socket sweep) would be a different
+    tree from the one the gate's services get, chosen by whoever made the
+    namespace. So this runs first, before anything is read.
+
+    Raises:
+        GateRunError: the two differ, or either cannot be read; the
+            message names both device and inode pairs.
+    """
+    pairs = {}
+    for who in ("self", "1"):
+        path = proc / who / "ns" / "mnt"
+        try:
+            info = os.stat(path)
+        except OSError as error:
+            raise GateRunError(f"cannot read {path} to check the mount namespace: "
+                               f"{error.strerror}") from error
+        pairs[who] = (info.st_dev, info.st_ino)
+    if pairs["self"] != pairs["1"]:
+        raise GateRunError(
+            f"the runner is not in PID 1's mount namespace (its own is device "
+            f"{pairs['self'][0]} inode {pairs['self'][1]}, PID 1's is device {pairs['1'][0]} "
+            f"inode {pairs['1'][1]}): the services it starts would see another tree")
+
+
 def main(argv: list[str] | None = None, host: Host | None = None) -> int:
     """``gaterun.py --config <file> --config-sha256 <hex> run <id>``, that
     shape exactly; exits 0 only for a ``passed`` verdict. The exit status
@@ -1828,6 +1861,12 @@ def main(argv: list[str] | None = None, host: Host | None = None) -> int:
             raise GateRunError("usage: gaterun.py --config <file> --config-sha256 <64 hex> "
                                "run <id>")
         parse_id(args[5])
+        # Before anything is read: every check below reads a path, which
+        # means nothing in another mount namespace than the services'
+        # (check_mount_namespace). Only the arguments' shape, which reads
+        # nothing, comes first, so a copy run by hand as a user (who
+        # cannot stat PID 1's namespace) still gets its usage.
+        check_mount_namespace(host.proc)
         config = parse_config(read_trusted(Path(args[1]), owners=host.root_owners,
                                            parents=host.root_owners, modes=(0o444,),
                                            limit=_MAX_CONFIG, sha256=args[3]))
