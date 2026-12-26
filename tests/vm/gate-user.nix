@@ -964,6 +964,17 @@ pkgs.testers.runNixOSTest {
         machine.succeed("systemctl stop lq-test-late-sock", "rm -f /srv/lq-other/late.sock")
         outcome, out = call("pre-push")
         expect("with it gone pre-push runs again (control)", outcome, "passed", out)
+        # The directory missing at the start: an optional entry would be
+        # skipped, and a daemon making it later reachable. The runner
+        # refuses instead, naming it.
+        machine.succeed("mv /srv/lq-other /srv/lq-other.away")
+        outcome, out = call("candidate-check")
+        expect("a missing socket directory refuses the other kinds", outcome, "refused", out)
+        expect("it names the directory", "/srv/lq-other," in out and "is not a directory" in out,
+               True, out)
+        machine.succeed("mv /srv/lq-other.away /srv/lq-other")
+        outcome, out = call("candidate-check")
+        expect("with it back candidate-check runs (control)", outcome, "passed", out)
 
     with case("10", "ptrace scope 0 refuses"):
         outcome, out = call("prepare")

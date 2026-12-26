@@ -1921,20 +1921,56 @@ def service_inaccessible(config: Config, kind: str | None) -> list[str]:
     """The service's ``InaccessiblePaths=``: :func:`inaccessible_paths`
     without what is under ``/run`` (not there: the empty ``/run`` would
     make a listed path a missing one, which fails the service), and the
-    directory of every other kind's socket outside ``/run``, each optional
-    (a leading ``-``): a socket one kind may reach is hidden from the rest.
-    The directory, not the file: hiding a file covers only that one, and a
-    daemon that binds again, or late, puts a new one beside it. The
-    configuration gives each such directory to its sockets alone
-    (:func:`_check_socket_directories`)."""
+    directory of every other kind's socket outside ``/run``: a socket one
+    kind may reach is hidden from the rest. The directory, not the file:
+    hiding a file covers only that one, and a daemon that binds again, or
+    late, puts a new one beside it. The configuration gives each such
+    directory to its sockets alone (:func:`_check_socket_directories`).
+    Each is mandatory: an optional entry (``-``) is skipped while the
+    directory is missing, and one made later would be reachable; the
+    runner refuses first (:func:`check_socket_directories`)."""
     paths = [path for path in inaccessible_paths(config) if not _under_run(path)]
     own = set(config.kinds[kind].sockets) if kind is not None else set()
     for other, spec in config.kinds.items():
         for item in spec.sockets:
-            hidden = f"-{os.path.dirname(item)}"
+            hidden = os.path.dirname(item)
             if item not in own and not _under_run(item) and hidden not in paths:
                 paths.append(hidden)
     return paths
+
+
+def hidden_socket_directories(config: Config, kind: str) -> list[str]:
+    """The other kinds' socket directories that ``kind``'s service hides."""
+    own = set(config.kinds[kind].sockets)
+    return list(dict.fromkeys(os.path.dirname(item) for spec in config.kinds.values()
+                              for item in spec.sockets
+                              if item not in own and not _under_run(item)))
+
+
+def check_socket_directories(config: Config, kind: str) -> None:
+    """Refuse unless each directory ``kind``'s service hides for another
+    kind's socket is a real directory now: one missing, a link, or under a
+    link would make the mandatory entry fail the service, or hide another
+    place than the one the configuration names.
+
+    Raises:
+        GateRunError: naming the directory.
+    """
+    for directory in hidden_socket_directories(config, kind):
+        try:
+            info = os.lstat(directory)
+        except OSError as error:
+            raise GateRunError(f"{directory}, where another kind's socket is, is not a "
+                               f"directory ({error.strerror}): it would not be hidden from "
+                               f"{kind}") from error
+        if not stat.S_ISDIR(info.st_mode):
+            raise GateRunError(f"{directory}, where another kind's socket is, is not a "
+                               f"directory (a link or another file): it would not be hidden "
+                               f"from {kind} as named")
+        if os.path.realpath(directory) != directory:
+            raise GateRunError(f"{directory}, where another kind's socket is, has a link on "
+                               f"its path (it is {os.path.realpath(directory)}): it would not "
+                               f"be hidden from {kind} as named")
 
 
 def run_sockets(config: Config, kind: str | None) -> list[str]:
@@ -2348,6 +2384,7 @@ def _execute(config: Config, command_id: str, tip: str, nonce: str, host: Host) 
                                "sockets and signals outside it")
         if command.kind != "probe":
             # The probe runs without the file-system narrowing, on purpose.
+            check_socket_directories(config, command.kind)
             sweep_sockets(config, command.kind, host)
         swept = sweep_shm(config, host)
         if swept:

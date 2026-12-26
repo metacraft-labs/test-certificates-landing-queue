@@ -650,10 +650,11 @@ class ServiceArgvTest(Fixture):
     def test_a_socket_elsewhere_is_hidden_from_every_kind_but_its_own(self) -> None:
         config = self.socket_config()
         # By its directory: a socket bound again, or late, beside the
-        # hidden file would otherwise be reachable.
-        expected = {"check": {"-/var/lib/agent"},
-                    "pre-push": {"-/srv/api"},
-                    "prepare": {"-/srv/api", "-/var/lib/agent"}}
+        # hidden file would otherwise be reachable. Mandatory: an optional
+        # entry is skipped while the directory is missing.
+        expected = {"check": {"/var/lib/agent"},
+                    "pre-push": {"/srv/api"},
+                    "prepare": {"/srv/api", "/var/lib/agent"}}
         for kind, hidden in expected.items():
             with self.subTest(kind=kind):
                 inaccessible = set(self.listed(self.properties(self.argv(config, kind=kind)),
@@ -1484,7 +1485,7 @@ class SocketSweepTest(Fixture):
         self.sockets = [at(str(named))]
         config = self.with_sockets(pre_push=[str(named)])
         self.assertEqual(self.outcome(config=config), "passed")
-        self.assertIn(f"-{named.parent}", gaterun.service_inaccessible(config, "check"))
+        self.assertIn(str(named.parent), gaterun.service_inaccessible(config, "check"))
 
     def test_a_later_socket_in_another_kind_s_directory_is_hidden_with_it(self) -> None:
         # Bound beside the named one (a daemon binding again, or late): the
@@ -1500,6 +1501,45 @@ class SocketSweepTest(Fixture):
             self.assertEqual(self.outcome(kind="pre-push", config=config), "refused")
         self.assertIn(str(late), stderr.getvalue())
         self.assertNotIn(str(named), stderr.getvalue().replace(str(late), ""))
+
+    def missing_directory_refusal(self, config) -> str:
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(self.outcome(config=config), "refused")
+        self.assertEqual(self.ran, [])
+        return stderr.getvalue()
+
+    def test_a_missing_socket_directory_refuses(self) -> None:
+        # Another kind's directory, hidden from this one: missing now, a
+        # daemon could make it once the command runs.
+        config = self.with_sockets(pre_push=[f"{self.root}/srv/api/api.sock"])
+        said = self.missing_directory_refusal(config)
+        self.assertIn(f"{self.root}/srv/api", said)
+        self.assertIn("is not a directory", said)
+        # The control: present as itself, the command runs.
+        (self.root / "exchange/verdict" / ID).unlink()
+        (self.root / "srv/api").mkdir()
+        self.assertEqual(self.outcome(config=config), "passed")
+
+    def test_a_socket_directory_that_is_a_link_refuses(self) -> None:
+        (self.root / "srv/real").mkdir()
+        (self.root / "srv/api").symlink_to(self.root / "srv/real")
+        config = self.with_sockets(pre_push=[f"{self.root}/srv/api/api.sock"])
+        self.assertIn(f"{self.root}/srv/api", self.missing_directory_refusal(config))
+
+    def test_a_socket_directory_under_a_link_refuses(self) -> None:
+        (self.root / "srv/real/api").mkdir(parents=True)
+        (self.root / "srv/via").symlink_to(self.root / "srv/real")
+        config = self.with_sockets(pre_push=[f"{self.root}/srv/via/api/api.sock"])
+        said = self.missing_directory_refusal(config)
+        self.assertIn(f"{self.root}/srv/via/api", said)
+        self.assertIn("link", said)
+
+    def test_the_probe_does_not_need_the_socket_directories(self) -> None:
+        # The probe hides nothing, so a missing directory is not its.
+        config = self.with_sockets(pre_push=[f"{self.root}/srv/api/api.sock"])
+        self.commands(kind="probe")
+        self.assertEqual(gaterun.execute(config, ID, self.host).outcome, "passed")
 
     def test_a_socket_under_a_hidden_path_runs(self) -> None:
         for path in (self.root / "queue-home/agent.sock", self.root / "home/u/x.sock",
