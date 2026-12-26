@@ -1527,6 +1527,14 @@ class SocketSweepTest(Fixture):
         config = self.with_sockets(pre_push=[f"{self.root}/srv/api/api.sock"])
         self.assertIn(f"{self.root}/srv/api", self.missing_directory_refusal(config))
 
+    def test_a_socket_directory_that_is_a_file_refuses(self) -> None:
+        # Not a link, so the path is its own: the file type alone tells.
+        (self.root / "srv/api").write_text("")
+        config = self.with_sockets(pre_push=[f"{self.root}/srv/api/api.sock"])
+        said = self.missing_directory_refusal(config)
+        self.assertIn(f"{self.root}/srv/api", said)
+        self.assertIn("a link or another file", said)
+
     def test_a_socket_directory_under_a_link_refuses(self) -> None:
         (self.root / "srv/real/api").mkdir(parents=True)
         (self.root / "srv/via").symlink_to(self.root / "srv/real")
