@@ -1691,7 +1691,9 @@ class PinnedGitConfigStartTest(LoopFixture):
         self.assertTrue(seen)
         self.assertTrue(all(signer is queue.signer for signer in seen))
 
-    def built_push_hooks_queue(self, digest: str | None = "f" * 64) -> Queue:
+    def built_push_hooks_queue(self, digest: str | None = "f" * 64,
+                               chain: dict | None = None, unit_chain: str | None = None
+                               ) -> Queue:
         """A switch-on queue that builds its push hooks from run's flags:
         the runner's launcher and exchange, and --managed-hook-sha256. The
         system's sh and env are the test host's."""
@@ -1703,14 +1705,20 @@ class PinnedGitConfigStartTest(LoopFixture):
         for name, mode in (("chain", 0o750), ("queue-hooks", 0o700)):
             (exchange / name).mkdir(parents=True, exist_ok=True)
             (exchange / name).chmod(mode)
+        from chainfixture import BUILD_FILE, FILES, FLAGS, VARIABLE
+
+        if chain is None:
+            chain = {"chain_files": ",".join(FILES), "chain_build_file": BUILD_FILE,
+                     "chain_build_variable": VARIABLE}
         queue.config = dataclasses.replace(
             queue.config, gate_runner=Path("/var/lib/landing-queue-root/bin/gaterun"),
-            gate_exchange=exchange, managed_hook_sha256=digest)
+            gate_exchange=exchange, managed_hook_sha256=digest, **chain)
         # The installed unit gives the same flags.
         unit = queue.config.unit_file
         flags = f" --gate-runner /var/lib/landing-queue-root/bin/gaterun --gate-exchange {exchange}"
         if digest is not None:
             flags += f" --managed-hook-sha256 {digest}"
+        flags += FLAGS if unit_chain is None else unit_chain
         unit.write_text(unit.read_text().rstrip("\n") + flags + "\n")
         queue.system_sh = Path(shutil.which("sh"))
         queue.system_env = Path(shutil.which("env"))
@@ -1726,6 +1734,67 @@ class PinnedGitConfigStartTest(LoopFixture):
                 self.assertIn("--managed-hook-sha256", str(caught.exception))
                 self.assertIsNone(queue.push_hooks)
 
+    def test_the_switch_on_needs_each_chain_flag(self) -> None:
+        # Missing on both the command line and the unit: the drift check
+        # passes (both None), and building the push hooks refuses.
+        from chainfixture import BUILD_FILE, FILES, VARIABLE
+
+        full = {"chain_files": ",".join(FILES), "chain_build_file": BUILD_FILE,
+                "chain_build_variable": VARIABLE}
+        for key, flag in (("chain_files", "--chain-files"),
+                          ("chain_build_file", "--chain-build-file"),
+                          ("chain_build_variable", "--chain-build-variable")):
+            with self.subTest(flag=flag):
+                chain = {**full, key: None}
+                unit_chain = "".join(f" --{name.replace('_', '-')} {value}"
+                                     for name, value in chain.items() if value is not None)
+                queue = self.built_push_hooks_queue(chain=chain, unit_chain=unit_chain)
+                with self.assertRaises(ConfigError) as caught:
+                    queue.start()
+                self.assertIn(f"{flag} is not given", str(caught.exception))
+                self.assertIsNone(queue.push_hooks)
+
+    def test_an_empty_chain_list_refuses_the_start(self) -> None:
+        from chainfixture import BUILD_FILE, VARIABLE
+
+        chain = {"chain_files": "", "chain_build_file": BUILD_FILE,
+                 "chain_build_variable": VARIABLE}
+        queue = self.built_push_hooks_queue(
+            chain=chain, unit_chain=f" --chain-files '' --chain-build-file {BUILD_FILE}"
+                                    f" --chain-build-variable {VARIABLE}")
+        with self.assertRaises(ConfigError) as caught:
+            queue.start()
+        self.assertIn("--chain-files", str(caught.exception))
+
+    def test_each_chain_flag_is_compared_with_the_unit_s(self) -> None:
+        # In PINNED_FLAGS: a running value other than the unit's refuses.
+        from chainfixture import FLAGS
+
+        for flag in ("--chain-files", "--chain-build-file", "--chain-build-variable"):
+            with self.subTest(flag=flag):
+                self.assertIn(flag, Queue.PINNED_FLAGS)
+                words = FLAGS.split()
+                at = words.index(flag)
+                words[at + 1] = words[at + 1] + "x"
+                queue = self.built_push_hooks_queue(unit_chain=" " + " ".join(words))
+                with self.assertRaises(ConfigError) as caught:
+                    queue.start()
+                self.assertIn(f"{flag} is", str(caught.exception))
+                self.assertIn("in the installed unit", str(caught.exception))
+
+    def test_a_chain_flag_twice_on_the_unit_s_run_line_refuses(self) -> None:
+        from chainfixture import FLAGS
+
+        for flag in ("--chain-files", "--chain-build-file", "--chain-build-variable"):
+            with self.subTest(flag=flag):
+                words = FLAGS.split()
+                at = words.index(flag)
+                queue = self.built_push_hooks_queue(
+                    unit_chain=" " + " ".join(words + words[at:at + 2]))
+                with self.assertRaises(ConfigError) as caught:
+                    queue.start()
+                self.assertIn(f"{flag} is given more than once", str(caught.exception))
+
     def test_the_push_hooks_are_built_from_run_s_flags(self) -> None:
         queue = self.built_push_hooks_queue()
         queue.start()
@@ -1737,6 +1806,9 @@ class PinnedGitConfigStartTest(LoopFixture):
         self.assertEqual(hooks.caller.launcher, Path("/var/lib/landing-queue-root/bin/gaterun"))
         self.assertEqual(hooks.caller.state_dir, queue.config.state_dir)
         self.assertEqual(hooks.sudo, Path("/run/wrappers/bin/sudo"))
+        from chainfixture import SPEC
+
+        self.assertEqual(hooks.spec, SPEC)
 
     def test_push_hook_directories_not_as_the_operator_made_them_refuse_the_start(self) -> None:
         for name, mode in (("chain", 0o770), ("queue-hooks", 0o750)):
@@ -1764,18 +1836,21 @@ class PinnedGitConfigStartTest(LoopFixture):
         hooks_dir = Path(git(self.gate, "rev-parse", "--git-path", "hooks"))
         hooks_dir = hooks_dir if hooks_dir.is_absolute() else self.gate / hooks_dir
         hooks_dir.mkdir(exist_ok=True)
-        (hooks_dir / "pre-push").write_text("#!/bin/sh\n# the checkout's pre-push\nexit 0\n")
-        (hooks_dir / "pre-push").chmod(0o755)
+        from chainfixture import write_chain_hooks
+
+        write_chain_hooks(hooks_dir, "#!/bin/sh\n# the checkout's pre-push\nexit 0\n")
         queue = self.pinned_queue()
         queue.start()
         chain = queue.push_hooks.chain
         (chain / "pre-push.stale").write_text("#!/bin/sh\n")
         git(self.gate, "fetch", "--quiet", "origin")
         queue._runner(load_plugin(self.gate, git(self.gate, "rev-parse", "origin/main")))
-        self.assertEqual(os.listdir(chain), ["pre-push"])
+        from chainfixture import FILES, SPEC
+
+        self.assertEqual(sorted(os.listdir(chain)), sorted(FILES))
         self.assertIn("the checkout's pre-push", (chain / "pre-push").read_text())
         # Its digest is what the operator pins; until it is, pushes refuse.
-        self.assertNotEqual(pushhooks.chain_digest(chain), queue.push_hooks.chain_sha256)
+        self.assertNotEqual(pushhooks.chain_digest(chain, SPEC), queue.push_hooks.chain_sha256)
         self.assertIs(queue.runner.push_hooks, queue.push_hooks)
 
     def test_a_stopped_push_raises_an_alert(self) -> None:

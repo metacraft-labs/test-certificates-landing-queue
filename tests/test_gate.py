@@ -1641,7 +1641,9 @@ class QueuePushTest(GateFixture):
                 hooks.wrappers.chmod(0o700)
                 for entry in os.listdir(hooks.wrappers):
                     (hooks.wrappers / entry).unlink()
-                hooks.chain_sha256 = pushhooks.chain_digest(hooks.chain)
+                from chainfixture import SPEC
+
+                hooks.chain_sha256 = pushhooks.chain_digest(hooks.chain, SPEC)
         self.assertFalse(own_hook.exists(), "the checkout's own hook ran")
 
     def landed_unjudged(self, verdict: str) -> None:

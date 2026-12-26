@@ -97,6 +97,16 @@ def _manifest(path: Path | None):
         raise CliError(str(error)) from error
 
 
+class _Once(argparse.Action):
+    """A flag that may be given once: argparse keeps the last of several,
+    and a pinned value given twice is not clear."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            parser.error(f"{option_string} is given more than once")
+        setattr(namespace, self.dest, values)
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the command; return its exit status (0 success, 1 error, 2 usage)."""
     parser = _parser()
@@ -230,6 +240,12 @@ def _parser() -> argparse.ArgumentParser:
                      help="the pinned sha256 of the root runner's configuration file")
     run.add_argument("--managed-hook-sha256",
                      help="the pinned digest of the queue push's chain copy (switch on)")
+    for flag, meaning in (
+            ("--chain-files", "the queue push's chain copy's files, comma-separated, in "
+                              "the digest's order (switch on; no default)"),
+            ("--chain-build-file", "the chain file that holds the build line (switch on)"),
+            ("--chain-build-variable", "the build line's variable (switch on)")):
+        run.add_argument(flag, action=_Once, help=meaning)
     run.add_argument("--install-check-unit",
                      help="the root unit that checks the install before each start "
                           "(switch on); the queue's unit Requires= and After= it")
@@ -342,6 +358,9 @@ def run_config(args: argparse.Namespace, environ):
                                managed_hooks=args.managed_hooks,
                                signing_key_sha256=args.signing_key_sha256,
                                managed_hook_sha256=args.managed_hook_sha256,
+                               chain_files=getattr(args, "chain_files", None),
+                               chain_build_file=getattr(args, "chain_build_file", None),
+                               chain_build_variable=getattr(args, "chain_build_variable", None),
                                gate_runner=args.gate_runner, gate_exchange=args.gate_exchange,
                                gate_user=getattr(args, "gate_user", None),
                                gate_run_config=getattr(args, "gate_run_config", None),

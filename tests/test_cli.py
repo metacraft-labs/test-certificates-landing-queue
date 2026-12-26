@@ -271,5 +271,32 @@ class VerifyInstallCommandTest(unittest.TestCase):
         self.assertIn("can be changed by others", err.getvalue())
 
 
+
+class PinnedFlagsOnceTest(unittest.TestCase):
+    """A chain flag given twice on the command line refuses: argparse would
+    keep the last, and a pinned value given twice is not clear."""
+
+    def test_each_chain_flag_given_twice_refuses(self) -> None:
+        for flag in ("--chain-files", "--chain-build-file", "--chain-build-variable"):
+            with self.subTest(flag=flag):
+                err = io.StringIO()
+                with redirect_stderr(err), self.assertRaises(SystemExit) as caught:
+                    main(["run", flag, "a", flag, "b"])
+                self.assertEqual(caught.exception.code, 2)
+                self.assertIn(f"{flag} is given more than once", err.getvalue())
+
+    def test_once_is_taken(self) -> None:
+        # The control: the same flags once each get as far as the
+        # configuration, which this test leaves incomplete.
+        err = io.StringIO()
+        with redirect_stderr(err):
+            try:
+                main(["run", "--chain-files", "a", "--chain-build-file", "a",
+                      "--chain-build-variable", "B"])
+            except SystemExit as stopped:
+                self.assertNotEqual(stopped.code, 2, err.getvalue())
+        self.assertNotIn("more than once", err.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

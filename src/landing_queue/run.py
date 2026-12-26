@@ -82,7 +82,7 @@ from urllib.parse import unquote, urlsplit
 from landing_queue import gatecall, gaterun, gitcmd, hookset, keystore, localconfig, pinnedconfig
 from landing_queue.installcheck import ownership_problems
 from landing_queue.signing import Signer, SigningError
-from landing_queue.pushhooks import PushHooks, PushHooksError, copy_chain
+from landing_queue.pushhooks import PushHooks, PushHooksError, chain_spec, copy_chain
 from landing_queue.trusted import TrustedFileError, parent_chain_problems, read_pinned_file
 from landing_queue.batch import gate_writable_problem
 from landing_queue.batch import Postponed
@@ -541,11 +541,16 @@ def _busctl_get(unit: str, interface: str, prop: str) -> str:
     return done.stdout
 
 
+#: The value :func:`_run_flags` gives a flag the command holds more than once.
+_DOUBLED = object()
+
+
 def _run_flags(command: str, flags: tuple[str, ...]) -> dict[str, str] | None:
     """The values ``flags`` have on a unit's ``ExecStart`` command when it
     is the queue's ``run`` (``... -m landing_queue.cli run ...`` or
-    ``.../landing-queue run ...``), as ``--flag value`` or ``--flag=value``;
-    ``None`` when it is not."""
+    ``.../landing-queue run ...``), as ``--flag value`` or ``--flag=value``
+    (:data:`_DOUBLED` for one given more than once); ``None`` when it is
+    not the queue's ``run``."""
     try:
         words = shlex.split(command.lstrip("-@:+!"))
     except ValueError:
@@ -563,6 +568,9 @@ def _run_flags(command: str, flags: tuple[str, ...]) -> dict[str, str] | None:
     for index, word in enumerate(rest):
         name, equals, value = word.partition("=")
         if name in flags:
+            if name in values:
+                values[name] = _DOUBLED     # type: ignore[assignment]
+                continue
             if equals:
                 values[name] = value
             elif index + 1 < len(rest):
@@ -651,6 +659,12 @@ class InstanceConfig:
     signing_key_sha256: str | None = None
     #: The pinned digest of the queue push's chain copy (the switch on).
     managed_hook_sha256: str | None = None
+    #: The chain copy's files, the one holding the build line, and its
+    #: variable (run --chain-files, --chain-build-file,
+    #: --chain-build-variable): the root-pinned unit's, with no default.
+    chain_files: str | None = None
+    chain_build_file: str | None = None
+    chain_build_variable: str | None = None
     gate_runner: Path | None = None
     gate_exchange: Path | None = None
     #: The gate user's name (run --gate-user): the identity the file://
@@ -1723,7 +1737,8 @@ class Queue:
     PINNED_FLAGS = ("--pinned-git-config", "--pinned-git-config-sha256", "--managed-hooks",
                     "--signing-key-sha256", "--gate-runner", "--gate-exchange",
                     "--install-check-unit", "--managed-hook-sha256", "--gate-user",
-                    "--gate-run-config", "--gate-run-config-sha256")
+                    "--gate-run-config", "--gate-run-config-sha256", "--chain-files",
+                    "--chain-build-file", "--chain-build-variable")
 
     def _check_flag_drift(self) -> None:
         """Refuse to start when the running security flags differ from the
@@ -1805,8 +1820,14 @@ class Queue:
                    "--gate-user": self.config.gate_user,
                    "--gate-run-config": (str(self.config.gate_run_config)
                                          if self.config.gate_run_config else None),
-                   "--gate-run-config-sha256": self.config.gate_run_config_sha256}
+                   "--gate-run-config-sha256": self.config.gate_run_config_sha256,
+                   "--chain-files": self.config.chain_files,
+                   "--chain-build-file": self.config.chain_build_file,
+                   "--chain-build-variable": self.config.chain_build_variable}
         for flag in self.PINNED_FLAGS:
+            if installed.get(flag) is _DOUBLED:
+                raise ConfigError(f"{flag} is given more than once in the installed unit "
+                                  f"{unit}'s run command: which one counts is not clear")
             if installed.get(flag) != running[flag]:
                 raise ConfigError(f"{flag} is {running[flag]!r} here but "
                                   f"{installed.get(flag)!r} in the installed unit {unit}: the "
@@ -2134,8 +2155,14 @@ class Queue:
         except gatecall.GateCallError as error:
             raise ConfigError(f"the hook wrapper has no sudo: {error}") from error
         exchange = caller.exchange
+        try:
+            spec = chain_spec(self.config.chain_files, self.config.chain_build_file,
+                              self.config.chain_build_variable)
+        except PushHooksError as error:
+            raise ConfigError(f"the gate-user switch is on, and the queue push's chain "
+                              f"copy is not named: {error}") from error
         hooks = PushHooks(caller, exchange / "chain", exchange / "queue-hooks", digest,
-                          self.system_sh, env, sudo)
+                          spec, self.system_sh, env, sudo)
         try:
             hooks.check_directories()
         except PushHooksError as error:
@@ -2151,7 +2178,7 @@ class Queue:
         try:
             if self.keeper.repository is None:
                 raise PushHooksError("the hold repository could not be prepared")
-            copy_chain(self.keeper.hooks_dir, self.push_hooks.chain,
+            copy_chain(self.keeper.hooks_dir, self.push_hooks.chain, self.push_hooks.spec,
                        self.push_hooks.chain_group)
         except PushHooksError as error:
             self._alert("push-chain", f"the queue push's chain copy could not be made: {error}")

@@ -20,6 +20,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from chainfixture import BUILD, FILES, MANAGED, SPEC, VARIABLE, write_chain_hooks
 from landing_queue import gatecall, gaterun, pushhooks
 from landing_queue.pushhooks import PushHooks, PushHooksError
 
@@ -79,13 +80,13 @@ def push_hooks_running(root: Path, body: str, verdict: str = "status") -> PushHo
     for directory, mode in ((chain, 0o750), (wrappers, 0o700), (source, 0o700)):
         directory.mkdir()
         directory.chmod(mode)
-    (source / "pre-push").write_text("#!/bin/sh\n" + body)
-    pushhooks.copy_chain(source, chain)
+    write_chain_hooks(source, "#!/bin/sh\n" + body)
+    pushhooks.copy_chain(source, chain, SPEC)
     sudo = base / "sudo-stand-in"
     _stand_in_sudo(sudo, state, chain, exchange, verdict)
     caller = gatecall.Caller(LAUNCHER, state, exchange, owners=(0, os.geteuid()),
                              group=os.getegid())
-    return PushHooks(caller, chain, wrappers, pushhooks.chain_digest(chain),
+    return PushHooks(caller, chain, wrappers, pushhooks.chain_digest(chain, SPEC), SPEC,
                      Path(shutil.which("sh")), Path(shutil.which("env")), sudo)
 
 
@@ -98,10 +99,9 @@ def pin_checkout_chain(hooks: PushHooks, checkout: Path, body: str) -> None:
                                 check=True, capture_output=True, text=True).stdout.strip())
     directory = found if found.is_absolute() else checkout / found
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / "pre-push").write_text("#!/bin/sh\n" + body)
-    (directory / "pre-push").chmod(0o755)
-    pushhooks.copy_chain(directory, hooks.chain)
-    hooks.chain_sha256 = pushhooks.chain_digest(hooks.chain)
+    write_chain_hooks(directory, "#!/bin/sh\n" + body)
+    pushhooks.copy_chain(directory, hooks.chain, SPEC)
+    hooks.chain_sha256 = pushhooks.chain_digest(hooks.chain, SPEC)
 
 
 class Fixture(unittest.TestCase):
@@ -122,62 +122,171 @@ class Fixture(unittest.TestCase):
         self.wrappers.chmod(0o700)
         self.source = self.root / "captured-hooks"
         self.source.mkdir()
-        (self.source / "pre-push").write_text("#!/bin/sh\nexit 0\n")
-        (self.source / "pre-push.local").write_text("#!/bin/sh\nexit 0\n")
+        write_chain_hooks(self.source)
         (self.source / "post-checkout").write_text("#!/bin/sh\nexit 0\n")
         (self.source / "pre-push.sample").write_text("#!/bin/sh\nexit 1\n")
-        pushhooks.copy_chain(self.source, self.chain)
+        pushhooks.copy_chain(self.source, self.chain, SPEC)
         self.sudo = self.root / "sudo-stand-in"
         self.caller = gatecall.Caller(LAUNCHER,
                                       self.state, self.exchange, owners=(0, os.geteuid()),
                                       group=os.getegid())
         self.hooks = PushHooks(self.caller, self.chain, self.wrappers,
-                               pushhooks.chain_digest(self.chain), Path(shutil.which("sh")),
-                               Path(shutil.which("env")), self.sudo)
+                               pushhooks.chain_digest(self.chain, SPEC), SPEC,
+                               Path(shutil.which("sh")), Path(shutil.which("env")), self.sudo)
 
 
 class ChainTest(Fixture):
     def test_the_copy_holds_only_the_pre_push_hooks_mode_0440(self) -> None:
-        self.assertEqual(sorted(os.listdir(self.chain)), ["pre-push", "pre-push.local"])
+        self.assertEqual(sorted(os.listdir(self.chain)),
+                         ["pre-push", "pre-push.repro-local", "pre-push.repro-managed"])
         for name in os.listdir(self.chain):
             self.assertEqual((self.chain / name).stat().st_mode & 0o777, 0o440)
             self.assertEqual((self.chain / name).read_bytes(),
                              (self.source / name).read_bytes())
 
-    def test_the_digest_is_one_line_per_file_in_name_order(self) -> None:
-        lines = "".join(f"{name} {hashlib.sha256((self.source / name).read_bytes()).hexdigest()}\n"
-                        for name in ("pre-push", "pre-push.local"))
-        self.assertEqual(pushhooks.chain_digest(self.chain),
-                         hashlib.sha256(lines.encode()).hexdigest())
+    def test_the_digest_is_the_spec_s_known_answer(self) -> None:
+        # Computed outside this code, from the spec's four lines, with
+        # printf and sha256sum: the three files as chainfixture writes them
+        # and the build line holding its store path, one space after each
+        # field and a newline after every line, the last included.
+        self.assertEqual(pushhooks.chain_digest(self.chain, SPEC),
+                         "144a5657ae9827db117919a2453719ecf70797a52280ce3f7e47b773cb261add")
+
+    def test_the_build_line_is_in_the_digest(self) -> None:
+        before = pushhooks.chain_digest(self.chain, SPEC)
+        other = BUILD.replace("reprobuild-0.2.38", "reprobuild-0.2.39")
+        self.write_in_chain("pre-push.repro-managed", MANAGED.replace(BUILD, other))
+        after = pushhooks.chain_digest(self.chain, SPEC)
+        self.assertNotEqual(before, after)
+        # And as the spec's fourth line exactly: three file lines alone, or
+        # the store path without its "build " field, give another value.
+        lines = "".join(f"{name} {hashlib.sha256((self.chain / name).read_bytes()).hexdigest()}\n"
+                        for name in FILES)
+        self.assertEqual(after, hashlib.sha256(f"{lines}build {other}\n".encode()).hexdigest())
+
+    def write_in_chain(self, name: str, text: str) -> None:
+        (self.chain / name).chmod(0o640)
+        (self.chain / name).write_text(text)
+        (self.chain / name).chmod(0o440)
+
+    def test_each_other_pre_push_file_refuses_and_is_named(self) -> None:
+        for name in ("pre-push.legacy", "pre-push.local", "pre-push.repro-managed.orig",
+                     "pre-push 0000", "pre-push.x\npre-push.y"):
+            with self.subTest(name=name):
+                (self.chain / name).write_text("#!/bin/sh\n")
+                with self.assertRaises(PushHooksError) as caught:
+                    pushhooks.chain_digest(self.chain, SPEC)
+                self.assertIn(ascii(name), str(caught.exception))
+                (self.chain / name).unlink()
+
+    def test_each_missing_file_refuses_and_is_named(self) -> None:
+        for name in FILES:
+            with self.subTest(name=name):
+                kept = (self.chain / name).read_bytes()
+                (self.chain / name).unlink()
+                with self.assertRaises(PushHooksError) as caught:
+                    pushhooks.chain_digest(self.chain, SPEC)
+                self.assertIn(f"lacks {name}", str(caught.exception))
+                (self.chain / name).write_bytes(kept)
+
+    def test_the_managed_file_names_exactly_one_build(self) -> None:
+        for text in ("#!/bin/sh\nexit 0\n", MANAGED + MANAGED.split("\n")[1] + "\n",
+                     MANAGED.replace("/nix/store/", "/opt/store/")):
+            with self.subTest(text=text):
+                self.write_in_chain("pre-push.repro-managed", text)
+                with self.assertRaises(PushHooksError) as caught:
+                    pushhooks.chain_digest(self.chain, SPEC)
+                self.assertIn(f"{VARIABLE}=", str(caught.exception))
 
     def test_a_stale_file_does_not_stay(self) -> None:
-        (self.source / "pre-push.local").unlink()
-        pushhooks.copy_chain(self.source, self.chain)
-        self.assertEqual(os.listdir(self.chain), ["pre-push"])
+        (self.source / "pre-push.repro-local").unlink()
+        pushhooks.copy_chain(self.source, self.chain, SPEC)
+        self.assertEqual(sorted(os.listdir(self.chain)), ["pre-push", "pre-push.repro-managed"])
 
     def test_a_linked_hook_in_the_source_refuses(self) -> None:
-        (self.source / "pre-push.local").unlink()
-        (self.source / "pre-push.local").symlink_to(self.root / "elsewhere")
+        (self.source / "pre-push.repro-local").unlink()
+        (self.source / "pre-push.repro-local").symlink_to(self.root / "elsewhere")
         (self.root / "elsewhere").write_text("#!/bin/sh\nexit 0\n")
         with self.assertRaises(PushHooksError):
-            pushhooks.copy_chain(self.source, self.chain)
+            pushhooks.copy_chain(self.source, self.chain, SPEC)
 
     def test_a_chain_directory_not_as_the_operator_made_it_refuses(self) -> None:
         linked = self.root / "linked-chain"
         linked.symlink_to(self.chain)
         with self.assertRaises(PushHooksError):
-            pushhooks.copy_chain(self.source, linked)
+            pushhooks.copy_chain(self.source, linked, SPEC)
         self.chain.chmod(0o770)
         with self.assertRaises(PushHooksError):
-            pushhooks.copy_chain(self.source, self.chain)
+            pushhooks.copy_chain(self.source, self.chain, SPEC)
         self.chain.chmod(0o750)
         with self.assertRaises(PushHooksError):
-            pushhooks.copy_chain(self.source, self.chain, group=os.getegid() + 1)
+            pushhooks.copy_chain(self.source, self.chain, SPEC, group=os.getegid() + 1)
 
     def test_another_file_in_the_chain_refuses_the_digest(self) -> None:
         (self.chain / "post-checkout").write_text("x")
         with self.assertRaises(PushHooksError):
-            pushhooks.chain_digest(self.chain)
+            pushhooks.chain_digest(self.chain, SPEC)
+
+
+class ChainSpecTest(unittest.TestCase):
+    """The three flags' values, checked, with nothing taken as a default;
+    no error text suggests a value."""
+
+    def refusal(self, files, build_file="pre-push.b", variable="BUILD_AT") -> str:
+        with self.assertRaises(PushHooksError) as caught:
+            pushhooks.chain_spec(files, build_file, variable)
+        said = str(caught.exception)
+        # No hint of the deployment's names (the boundary test's pattern).
+        from test_boundary import NAMES
+
+        self.assertIsNone(NAMES.search(said), said)
+        return said
+
+    def test_good_values_make_the_spec(self) -> None:
+        spec = pushhooks.chain_spec("pre-push,pre-push.a,pre-push.b", "pre-push.b", "BUILD_AT")
+        self.assertEqual((spec.files, spec.build_file, spec.build_variable),
+                         (("pre-push", "pre-push.a", "pre-push.b"), "pre-push.b", "BUILD_AT"))
+
+    def test_each_missing_value_refuses_naming_its_flag(self) -> None:
+        self.assertIn("--chain-files", self.refusal(None))
+        self.assertIn("--chain-build-file", self.refusal("pre-push,pre-push.b", None))
+        self.assertIn("--chain-build-variable",
+                      self.refusal("pre-push,pre-push.b", "pre-push.b", None))
+
+    def test_each_malformed_value_refuses_naming_its_flag(self) -> None:
+        for files, build_file, variable, flag in (
+                ("", "pre-push.b", "BUILD_AT", "--chain-files"),
+                ("pre-push,,pre-push.b", "pre-push.b", "BUILD_AT", "--chain-files"),
+                ("pre-push,post-checkout", "pre-push", "BUILD_AT", "--chain-files"),
+                ("pre-push,pre-push.b.sample", "pre-push", "BUILD_AT", "--chain-files"),
+                ("pre-push,pre-push x", "pre-push", "BUILD_AT", "--chain-files"),
+                ("pre-push.b,pre-push", "pre-push.b", "BUILD_AT", "--chain-files"),
+                ("pre-push,pre-push.b,pre-push.b", "pre-push.b", "BUILD_AT", "--chain-files"),
+                ("pre-push,pre-push.b", "pre-push.c", "BUILD_AT", "--chain-build-file"),
+                ("pre-push,pre-push.b", "pre-push.b", "build_at", "--chain-build-variable"),
+                ("pre-push,pre-push.b", "pre-push.b", "1BUILD", "--chain-build-variable"),
+                ("pre-push,pre-push.b", "pre-push.b", "", "--chain-build-variable")):
+            with self.subTest(files=files, build_file=build_file, variable=variable):
+                self.assertIn(flag, self.refusal(files, build_file, variable))
+
+    def test_the_first_file_is_the_hook_git_runs(self) -> None:
+        self.assertIn("the hook git runs", self.refusal("pre-push.b,pre-push"))
+
+    def test_other_names_give_another_digest_with_their_own_lines(self) -> None:
+        base = Path(os.environ.get("TMPDIR") or tempfile.gettempdir())
+        chain = Path(tempfile.mkdtemp(prefix="pushhooks-names-", dir=base))
+        self.addCleanup(shutil.rmtree, chain, True)
+        spec = pushhooks.chain_spec("pre-push,pre-push.b", "pre-push.b", "BUILD_AT")
+        (chain / "pre-push").write_text("#!/bin/sh\n")
+        (chain / "pre-push.b").write_text(f"BUILD_AT={BUILD}/bin/tool\n")
+        lines = "".join(f"{name} {hashlib.sha256((chain / name).read_bytes()).hexdigest()}\n"
+                        for name in spec.files) + f"build {BUILD}\n"
+        self.assertEqual(pushhooks.chain_digest(chain, spec),
+                         hashlib.sha256(lines.encode()).hexdigest())
+        # The fixture's variable is not this spec's: no build line then.
+        (chain / "pre-push.b").write_text(MANAGED)
+        with self.assertRaises(PushHooksError):
+            pushhooks.chain_digest(chain, spec)
 
 
 class PrepareTest(Fixture):
@@ -203,14 +312,14 @@ class PrepareTest(Fixture):
     def test_a_chain_that_does_not_hash_to_its_pin_refuses(self) -> None:
         for change in ("rewrite", "add", "remove"):
             with self.subTest(change=change):
-                pushhooks.copy_chain(self.source, self.chain)
+                pushhooks.copy_chain(self.source, self.chain, SPEC)
                 if change == "rewrite":
                     (self.chain / "pre-push").chmod(0o640)
                     (self.chain / "pre-push").write_text("#!/bin/sh\ntouch /tmp/x\n")
                 elif change == "add":
                     (self.chain / "pre-push.extra").write_text("#!/bin/sh\n")
                 else:
-                    (self.chain / "pre-push.local").unlink()
+                    (self.chain / "pre-push.repro-local").unlink()
                 with self.assertRaises(PushHooksError):
                     self.hooks.prepare(TIP, TREE, "origin", URL)
                 self.assertEqual(os.listdir(self.state / "commands"), [])
@@ -279,8 +388,8 @@ class RealPushTest(Fixture):
         self.seen = self.root / "chain-saw"
         (self.source / "pre-push").write_text(
             f"#!/bin/sh\necho \"$@\" > {self.seen}.args\ncat > {self.seen}\nexit 0\n")
-        pushhooks.copy_chain(self.source, self.chain)
-        self.hooks.chain_sha256 = pushhooks.chain_digest(self.chain)
+        pushhooks.copy_chain(self.source, self.chain, SPEC)
+        self.hooks.chain_sha256 = pushhooks.chain_digest(self.chain, SPEC)
         _stand_in_sudo(self.sudo, self.state, self.chain, self.exchange, "status")
         self.origin = self.root / "origin.git"
         git(self.root, "init", "-q", "--bare", "-b", "main", str(self.origin))
