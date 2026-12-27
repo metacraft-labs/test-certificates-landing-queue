@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+"""The landing queue's pre-push hook (prek id ``landing-pre-push-check``).
+
+Run by prek from a clone of this project (``language: script``), or as
+git's own ``pre-push`` hook. It needs no install: it puts this project's
+``src`` on the path and runs the check. It is written in the Python 3.6
+subset, so an older interpreter reaches the version test below instead of
+failing on syntax; see landing_queue/hookenv.py for what it does there.
+"""
+
+import os
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "src"))
+
+from landing_queue import hookenv  # noqa: E402
+
+
+def main():
+    if hookenv.interpreter_version(os.environ) >= (3, 11):
+        from landing_queue import prepush
+        return prepush.main(sys.argv[1:], sys.stdin, os.environ)
+    return hookenv.old_python_main(sys.argv[1:], sys.stdin, os.environ)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

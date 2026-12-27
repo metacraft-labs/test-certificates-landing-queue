@@ -1,0 +1,1409 @@
+"""The root runner (gaterun.py), without root.
+
+Root, systemd and the gate user are stood in for, and that is this file's
+one fake, justified because the real ones need root: a ``Host`` whose
+trusted owners include this test's user, which maps the configured queue
+and gate uids to this test's user on disk, runs ``systemd-run``'s command
+line through a recording stub instead of systemd, and reads a ``/proc``
+and a cgroup tree made in the test's scratch directory. Everything else
+(the trusted reads, the configuration and commands parsers, the
+root-written files, the verdict) runs for real against the real file
+system. The same program runs as real root under real systemd in the
+gate-user VM test.
+"""
+
+from __future__ import annotations
+
+import ast
+import contextlib
+import dataclasses
+import hashlib
+import io
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from landing_queue import gaterun
+from landing_queue.gaterun import GateRunError, Host
+
+ME = os.getuid()
+GATE_UID, GATE_GID, QUEUE_UID = 61000, 61000, 61001
+TIP = "a" * 40
+NONCE = "b" * 32
+ID = f"{TIP}-{NONCE}"
+ID2 = f"{TIP}-{'e' * 32}"
+TREE = "c" * 40
+SOURCE = Path(gaterun.__file__)
+STORE = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz"
+STEP = f"{STORE}-landing-queue/bin/gate-step"
+PROBE = f"{STORE}-landing-queue/bin/gate-probe"
+KINDS = {kind: {"argv": [STEP, kind, "--tip", "{tip}", "--tree", "{tree}"], "network": []}
+         for kind in gaterun.COMMAND_KINDS if kind not in ("probe", "pre-push", *gaterun.BUILT_IN_KINDS)}
+KINDS["pre-push"] = {"argv": [STEP, "pre-push", "{remote_name}", "{remote_url}"],
+                     "network": ["192.0.2.0/24"]}
+KINDS["probe"] = {"argv": [PROBE], "network": []}
+
+
+def config_text(root: Path, **changes) -> str:
+    values = {
+        "schema": gaterun.SCHEMA, "gate_user": "lq-gate", "gate_group": "lq-gate",
+        "gate_uid": GATE_UID, "gate_gid": GATE_GID, "queue_uid": QUEUE_UID,
+        "gate_timeout_seconds": 600, "gate_memory_max": "8G", "nix_daemon": False,
+        "gate_root": f"{root}/gate", "exchange": f"{root}/exchange",
+        "state_dir": f"{root}/state", "python": f"{STORE}-python3-3.12.8/bin/python3",
+        "exec_program": f"{STORE}-landing-queue-root/lib/gateexec.py",
+        "reset_program": f"{STORE}-landing-queue-root/lib/gatereset.py",
+        "env_program": f"{STORE}-coreutils-9.5/bin/env",
+        "systemd_run": f"{STORE}-systemd-257.10/bin/systemd-run",
+        "ssl_cert_file": "/etc/ssl/certs/ca-certificates.crt",
+        "signing_key": f"{root}/state/keys/signing",
+        "pinned_git_config": f"{root}/etc/gitconfig",
+        "path": ["/run/current-system/sw/bin"],
+        "inaccessible": [f"{root}/queue-home"],
+        "read_only": [f"{root}/checkout"],
+        "kinds": KINDS,
+    }
+    values.update(changes)
+    lines, tables = [], []
+    for key, value in values.items():
+        if value is None:
+            continue
+        if isinstance(value, dict):
+            for kind, spec in value.items():
+                tables.append(f"[{key}.{kind}]")
+                tables += [f"{name} = {json.dumps(item)}" for name, item in spec.items()]
+            if not value:
+                lines.append(f"{key} = {{}}")
+        else:
+            lines.append(f"{key} = {json.dumps(value)}")
+    return "\n".join(lines + tables) + "\n"
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self) -> None:
+        base = Path(os.environ.get("TMPDIR") or tempfile.gettempdir())
+        self.root = Path(tempfile.mkdtemp(prefix="gaterun-", dir=base))
+        self.root.chmod(0o755)
+        self.addCleanup(shutil.rmtree, self.root, True)
+        # Modes set explicitly: mkdir's are masked by the caller's umask.
+        for name in ("gate", "exchange", "state", "state/commands", "install", "proc",
+                     "cgroup", "run", "shm"):
+            (self.root / name).mkdir()
+            (self.root / name).chmod(0o755)
+        (self.root / "proc/sys/kernel/yama").mkdir(parents=True)
+        (self.root / "state/commands").chmod(0o700)
+        for name in ("verdict", "events"):
+            (self.root / "exchange" / name).mkdir()
+            (self.root / "exchange" / name).chmod(0o755)
+        (self.root / "exchange/args").mkdir()
+        (self.root / "exchange/args").chmod(0o711)
+        (self.root / "proc/sys/kernel/yama/ptrace_scope").write_text("1\n")
+        (self.root / "gate/attempt/work").mkdir(parents=True)
+        self.ran: list[list[str]] = []
+        self.status = 0
+        self.leftover = False
+        self.host = Host(root_owners=(0, ME), run_service=self.run_service,
+                         cgroup_root=self.root / "cgroup", proc=self.root / "proc",
+                         kill=self.kill, sleep=lambda _: None,
+                         uid_map={GATE_UID: ME, QUEUE_UID: ME},
+                         linger_dir=self.root / "linger", lock_dir=self.root / "run",
+                         run_nix=self.run_nix, user_name=self.user_name,
+                         group_members=self.group_members, shm_dir=self.root / "shm")
+        self.shm_seen: list[list[str]] = []
+        # The nix daemon's answers: as each uid, and the configuration.
+        self.nix_trusted = {GATE_UID: b'{"trusted":false,"url":"daemon"}',
+                            QUEUE_UID: b'{"trusted":false,"url":"daemon"}'}
+        self.nix_config = {"trusted-users": {"value": ["root", "@wheel"]},
+                           "require-sigs": {"value": True}}
+        self.nix_status = 0
+        self.nix_calls: list[tuple[list[str], int | None]] = []
+        self.groups = {"wheel": {"admin"}, "lq-gate": set(), "lq-queue": set()}
+        self.config = gaterun.parse_config(config_text(self.root).encode())
+
+    def run_nix(self, argv: list[str], uid: int | None) -> tuple[int, bytes]:
+        self.nix_calls.append((argv, uid))
+        status = self.nix_status.get(uid, 0) if isinstance(self.nix_status, dict) \
+            else self.nix_status
+        if uid is None:
+            return status, json.dumps(self.nix_config).encode()
+        return status, self.nix_trusted[uid]
+
+    def user_name(self, uid: int) -> str:
+        return {GATE_UID: "lq-gate", QUEUE_UID: "lq-queue"}[uid]
+
+    def group_members(self, group: str) -> set[str]:
+        return self.groups.get(group, set())
+
+    def run_service(self, argv: list[str], timeout: int) -> int:
+        self.ran.append(argv)
+        # What the host's /dev/shm holds as each service starts.
+        self.shm_seen.append(sorted(os.listdir(self.root / "shm")))
+        if "--" in argv and str(self.config.reset_program) not in argv:
+            # What the exec program would read, while the service runs.
+            self.arguments_seen = Path(argv[-2]).read_bytes()
+        if self.leftover:
+            pid = self.root / "proc" / "4242"
+            pid.mkdir(exist_ok=True)
+            (pid / "status").write_text(f"Name:\tx\nUid:\t1\t1\t{GATE_UID}\t1\n")
+        return self.status
+
+    def kill(self, pid: int, uid: int) -> None:
+        self.assertEqual(uid, GATE_UID)
+        shutil.rmtree(self.root / "proc" / str(pid), True)
+
+    def commands(self, kind: str = "check", command_id: str = ID, mode: int = 0o600,
+                 **changes) -> Path:
+        slots = {"tip": TIP, "tree": TREE}
+        if kind == "pre-push":
+            slots = {"remote_name": "origin", "remote_url": "https://example.invalid/o/r"}
+        if kind in ("probe", "canary"):
+            slots = {}
+        table = {"schema": gaterun.COMMANDS_SCHEMA, "id": command_id, "kind": kind,
+                 "tree": TREE, "slots": slots, "cwd": "" if kind in ("prepare", "probe", "canary")
+                 else "work"}
+        if kind == "probe":
+            # What a queue names: its home, state, store, instance file and
+            # pinned configuration, each hidden and probed by this config.
+            table["protected"] = [f"{self.root}/queue-home", f"{self.root}/queue-home/.config/gh",
+                                  f"{self.root}/state", f"{self.root}/etc/gitconfig"]
+        table.update(changes)
+        path = self.root / "state/commands" / f"{command_id}.json"
+        path.write_text(json.dumps(table))
+        path.chmod(mode)
+        return path
+
+    def verdict(self, command_id: str = ID) -> str:
+        return (self.root / "exchange/verdict" / command_id).read_text()
+
+
+#: The IPC and kernel protections every service carries.
+HARDENING = ("PrivateIPC=yes", "RemoveIPC=yes", "ProtectKernelTunables=yes",
+             "ProtectKernelModules=yes", "ProtectKernelLogs=yes", "ProtectControlGroups=yes",
+             "ProtectClock=yes", "ProtectHostname=yes", "RestrictRealtime=yes",
+             "SystemCallArchitectures=native", "TemporaryFileSystem=/dev/shm")
+
+
+class IdTest(unittest.TestCase):
+    def test_the_form(self) -> None:
+        self.assertEqual(gaterun.parse_id(ID), (TIP, NONCE))
+        for bad in (ID.upper(), ID[:-1], ID + "0", f"{TIP}_{NONCE}", f"{TIP}-{NONCE}\n", ""):
+            with self.subTest(bad=bad), self.assertRaises(GateRunError):
+                gaterun.parse_id(bad)
+
+
+class ConfigFormatTest(unittest.TestCase):
+    """The configuration format is specified outside this code: its key
+    table (each key and its type) is the authority, and the parser mirrors
+    it. This pins the parser to that table, so a key added to, dropped from
+    or retyped in either one fails here until both agree."""
+
+    #: The documented table, key by key, as of this format's version.
+    DOCUMENTED = {
+        "schema": str, "gate_user": str, "gate_group": str, "gate_uid": int,
+        "gate_gid": int, "queue_uid": int, "gate_timeout_seconds": int,
+        "gate_memory_max": str, "nix_daemon": bool, "gate_root": str, "exchange": str,
+        "state_dir": str, "python": str, "exec_program": str, "reset_program": str,
+        "env_program": str, "systemd_run": str, "ssl_cert_file": str, "signing_key": str,
+        "pinned_git_config": str, "path": list, "inaccessible": list, "read_only": list, "kinds": dict,
+    }
+    #: A kind's own table.
+    DOCUMENTED_KIND = {"argv", "network"}
+
+    def test_the_schema_names_the_implementation_that_parses_it(self) -> None:
+        self.assertEqual(gaterun.SCHEMA, "test-certificates-landing-queue.gate-run.v1")
+
+    def test_the_parser_reads_exactly_the_documented_keys(self) -> None:
+        self.assertEqual(gaterun._KEYS, self.DOCUMENTED)
+
+    def test_a_kind_holds_exactly_the_documented_keys(self) -> None:
+        self.assertEqual(set(gaterun._KIND_KEYS), self.DOCUMENTED_KIND)
+
+
+class ConfigTest(unittest.TestCase):
+    root = Path("/var/lib/lq")
+
+    def parse(self, **changes):
+        return gaterun.parse_config(config_text(self.root, **changes).encode())
+
+    def test_the_good_file_parses(self) -> None:
+        config = self.parse()
+        self.assertEqual(config.gate_uid, GATE_UID)
+        self.assertEqual(config.attempt_dir, Path("/var/lib/lq/gate/attempt"))
+
+    def test_each_key_is_required(self) -> None:
+        for key in gaterun._KEYS:
+            with self.subTest(key=key), self.assertRaises(GateRunError) as caught:
+                self.parse(**{key: None})
+            self.assertIn(key, str(caught.exception))
+
+    def test_what_root_runs_must_be_in_the_store(self) -> None:
+        # A path outside the store could be changed in place; a writable
+        # exec program could make even the probe "pass".
+        for key in ("python", "exec_program", "reset_program", "env_program", "systemd_run"):
+            for value in ("/run/current-system/sw/bin/env", "/var/lib/lq/bin/gateexec.py",
+                          f"{STORE}-x/../../../var/lib/lq/gateexec.py", f"{STORE}-x"):
+                with self.subTest(key=key, value=value), self.assertRaises(GateRunError) as caught:
+                    self.parse(**{key: value})
+                self.assertIn(key, str(caught.exception))
+
+    def test_an_unknown_key_refuses(self) -> None:
+        with self.assertRaises(GateRunError):
+            gaterun.parse_config((config_text(self.root) + "extra = 1\n").encode())
+
+    def test_a_value_of_the_wrong_type_refuses(self) -> None:
+        for key, value in (("gate_uid", "61000"), ("gate_uid", True), ("path", "/bin"),
+                           ("nix_daemon", "no"), ("gate_root", 1)):
+            with self.subTest(key=key, value=value), self.assertRaises(GateRunError):
+                self.parse(**{key: value})
+
+    def test_a_path_with_a_special_character_refuses(self) -> None:
+        for bad in ("relative/x", "/a/../b", "/a/./b", "/a//b", "/a/", "/a b", "/a$b",
+                    "/a%n", '/a"b', "/a\\b", "/a=b", "/a\nb", "/a\x7fb"):
+            for key in ("gate_root", "inaccessible"):
+                value = [bad] if key == "inaccessible" else bad
+                with self.subTest(bad=bad, key=key), self.assertRaises(GateRunError):
+                    self.parse(**{key: value})
+
+    def test_identities(self) -> None:
+        for changes in ({"gate_uid": QUEUE_UID}, {"gate_uid": 0}, {"queue_uid": 0},
+                        {"gate_gid": 0}, {"gate_user": "Root Me"}, {"gate_memory_max": "8 G"},
+                        {"gate_timeout_seconds": 0}):
+            with self.subTest(changes=changes), self.assertRaises(GateRunError):
+                self.parse(**changes)
+
+    def test_kinds_are_pinned_templates(self) -> None:
+        config = self.parse(kinds={"check": {"argv": [STEP, "{tip}"], "network": []}})
+        self.assertEqual(config.kinds["check"].slots, {"tip"})
+        # The narrowest allowed widths, and single hosts, pass.
+        for network in (["10.0.0.0/8"], ["2001::/16"], ["192.0.2.7/32"],
+                        ["2001:db8::1/128"], ["128.0.0.0/8"], ["126.0.0.0/8"]):
+            with self.subTest(network=network):
+                self.assertEqual(self.parse(kinds={"check": {"argv": [STEP], "network": network}})
+                                 .kinds["check"].network, tuple(network))
+        bad = [
+            {"shell": {"argv": [STEP], "network": []}},
+            {"check": {"argv": ["/run/current-system/sw/bin/make"], "network": []}},
+            {"check": {"argv": ["make"], "network": []}},
+            {"check": {"argv": [f"{STORE}-x/../../bin/sh"], "network": []}},
+            {"check": {"argv": [STEP, "--tip={tip}"], "network": []}},
+            {"check": {"argv": [STEP, "{argv}"], "network": []}},
+            {"check": {"argv": [STEP, "a b"], "network": []}},
+            {"check": {"argv": [], "network": []}},
+            {"check": {"argv": [STEP]}},
+            {"check": {"argv": [STEP], "network": [], "extra": 1}},
+            {"check": {"argv": [STEP], "network": ["0.0.0.0/0"]}},
+            {"check": {"argv": [STEP], "network": ["::/0"]}},
+            {"check": {"argv": [STEP], "network": ["127.0.0.0/8"]}},
+            {"check": {"argv": [STEP], "network": ["10.0.0.1/8"]}},
+            {"check": {"argv": [STEP], "network": ["any"]}},
+            # Wide prefixes that add up to the internet, or reach the host.
+            {"check": {"argv": [STEP], "network": ["0.0.0.0/1", "128.0.0.0/1"]}},
+            {"check": {"argv": [STEP], "network": ["128.0.0.0/1"]}},
+            {"check": {"argv": [STEP], "network": ["126.0.0.0/7"]}},
+            {"check": {"argv": [STEP], "network": ["127.0.0.1/32"]}},
+            {"check": {"argv": [STEP], "network": ["0.0.0.0/32"]}},
+            {"check": {"argv": [STEP], "network": ["::/1"]}},
+            {"check": {"argv": [STEP], "network": ["8000::/1"]}},
+            {"check": {"argv": [STEP], "network": ["::1/128"]}},
+            {"check": {"argv": [STEP], "network": ["::/128"]}},
+            {"check": {"argv": [STEP], "network": ["::ffff:127.0.0.1/128"]}},
+            {"check": {"argv": [STEP], "network": ["::ffff:0.0.0.0/96"]}},
+            {"check": {"argv": [STEP], "network": ["10.0.0.0/7"]}},
+            {"check": {"argv": [STEP], "network": ["2001::/15"]}},
+            {},
+        ]
+        for kinds in bad:
+            with self.subTest(kinds=kinds), self.assertRaises(GateRunError):
+                self.parse(kinds=kinds)
+
+
+class CommandsTest(unittest.TestCase):
+    kinds: dict
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        # Parsed here, not at import, so a parser change fails these tests
+        # rather than the whole module's import.
+        cls.kinds = gaterun.parse_config(config_text(Path("/var/lib/lq")).encode()).kinds
+
+    def parse(self, kinds=None, command_id=ID, **changes):
+        table = {"schema": gaterun.COMMANDS_SCHEMA, "id": ID, "kind": "check", "tree": TREE,
+                 "slots": {"tip": TIP, "tree": TREE}, "cwd": "work/sub"}
+        table.update(changes)
+        table = {key: value for key, value in table.items() if value is not None}
+        return gaterun.parse_commands(json.dumps(table).encode(), command_id,
+                                      self.kinds if kinds is None else kinds)
+
+    def test_the_template_is_filled(self) -> None:
+        command = self.parse()
+        self.assertEqual(command.argv, (STEP, "check", "--tip", TIP, "--tree", TREE))
+        self.assertEqual((command.kind, command.tree, command.cwd), ("check", TREE, "work/sub"))
+        pushed = self.parse(kind="pre-push", slots={"remote_name": "origin",
+                                                    "remote_url": "https://h.invalid/o/r"})
+        self.assertEqual(pushed.argv[2:], ("origin", "https://h.invalid/o/r"))
+
+    def test_the_probe_names_what_the_queue_protects_and_nothing_else_does(self) -> None:
+        listed = ["/var/lib/lq/queue-home", "/var/lib/lq/state", "/etc/lq/main.env"]
+        command = self.parse(kind="probe", slots={}, cwd="", protected=listed)
+        self.assertEqual(command.protected, tuple(listed))
+        self.assertEqual(self.parse().protected, ())
+        for changes in ({"protected": None}, {"protected": "/var/lib/lq"},
+                        {"protected": ["relative"]}, {"protected": ["/var/lib/lq/../etc"]},
+                        {"protected": ["/var/lib/lq/"]}, {"protected": ["/var/lib/\nlq"]},
+                        {"protected": [1]}, {"protected": ["/a"] * 65}):
+            with self.subTest(changes=changes), self.assertRaises(GateRunError):
+                self.parse(**{"kind": "probe", "slots": {}, "cwd": "", **changes})
+        with self.assertRaises(GateRunError):
+            self.parse(protected=listed)
+
+    def test_anything_else_refuses(self) -> None:
+        for changes in ({"schema": "other"}, {"id": "0" * 40 + "-" + "1" * 32},
+                        {"kind": "shell"}, {"kind": 1}, {"tree": "C" * 40},
+                        {"slots": {"tip": TIP}}, {"slots": {"tip": TIP, "tree": TREE, "x": "1"}},
+                        {"slots": {"tip": TIP, "tree": "x"}},
+                        {"slots": {"tip": TIP + "\n", "tree": TREE}},
+                        {"slots": {"tip": "/bin/sh", "tree": TREE}},
+                        {"argv": ["/bin/sh"]}, {"cwd": "/abs"}, {"cwd": "a/../b"},
+                        {"cwd": "a b"}, {"cwd": "a//b"}, {"extra": 1}, {"cwd": None}):
+            with self.subTest(changes=changes), self.assertRaises(GateRunError):
+                self.parse(**changes)
+
+    def test_each_slot_has_its_shape(self) -> None:
+        good = {"tip": TIP, "base": TIP, "tree": TREE, "index": "12",
+                "remote_name": "origin", "remote_url": "https://h.invalid/o/r"}
+        bad = {"tip": TIP.upper(), "base": TIP[:-1], "tree": TREE + "0", "index": "012",
+               "remote_name": "-o", "remote_url": "https://user@h.invalid/o/r"}
+        for name in gaterun.SLOTS:
+            self.assertIsNotNone(gaterun.SLOTS[name].fullmatch(good[name]), name)
+            self.assertIsNone(gaterun.SLOTS[name].fullmatch(bad[name]), name)
+        for url in ("http://h.invalid/o/r", "https://h.invalid", "https://h.invalid/o r",
+                    "https://h.invalid/o/r?x", "ext::sh -c id", "file:///etc"):
+            self.assertIsNone(gaterun.SLOTS["remote_url"].fullmatch(url), url)
+
+    def test_a_kind_the_configuration_does_not_define_refuses(self) -> None:
+        with self.assertRaises(GateRunError):
+            self.parse(kinds={"pins": self.kinds["pins"]})
+
+
+class ReadTrustedTest(Fixture):
+    def read(self, path: Path, **changes) -> bytes:
+        options = {"owners": (ME,), "parents": (0, ME), "modes": (0o600,), "limit": 100}
+        options.update(changes)
+        return gaterun.read_trusted(path, **options)
+
+    def test_a_good_file_reads(self) -> None:
+        path = self.root / "state/f"
+        path.write_text("x")
+        path.chmod(0o600)
+        self.assertEqual(self.read(path, sha256=hashlib.sha256(b"x").hexdigest()), b"x")
+
+    def test_each_problem_refuses(self) -> None:
+        path = self.root / "state/f"
+        path.write_text("x")
+        path.chmod(0o600)
+        link = self.root / "state/link"
+        link.symlink_to(path)
+        cases = {"link": lambda: self.read(link),
+                 "mode": lambda: self.read(path, modes=(0o400,)),
+                 "owner": lambda: self.read(path, owners=(0,)),
+                 "sha": lambda: self.read(path, sha256="0" * 64),
+                 "limit": lambda: self.read(path, limit=0)}
+        for name, read in cases.items():
+            with self.subTest(name=name), self.assertRaises(GateRunError):
+                read()
+
+    def test_a_second_link_refuses(self) -> None:
+        path = self.root / "state/f"
+        path.write_text("x")
+        path.chmod(0o600)
+        os.link(path, self.root / "state/g")
+        with self.assertRaises(GateRunError):
+            self.read(path)
+
+    def test_a_writable_parent_refuses(self) -> None:
+        path = self.root / "state/f"
+        path.write_text("x")
+        path.chmod(0o600)
+        (self.root / "state").chmod(0o777)
+        with self.assertRaises(GateRunError):
+            self.read(path)
+
+
+class ServiceArgvTest(Fixture):
+    def argv(self, config=None, arguments=Path("/x/args"), kind="check") -> list[str]:
+        return gaterun.service_argv(config or self.config, ID, arguments,
+                                    None if arguments is None else kind)
+
+    def properties(self, argv: list[str]) -> list[str]:
+        return [argv[i + 1] for i, word in enumerate(argv) if word == "-p"]
+
+    def test_the_sandbox_is_complete(self) -> None:
+        properties = self.properties(self.argv())
+        for wanted in ("User=lq-gate", "Group=lq-gate", "KillMode=control-group",
+                       "KillSignal=SIGKILL", "RuntimeMaxSec=600", "MemoryMax=8G",
+                       "PrivateTmp=yes", "PrivateDevices=yes", "NoNewPrivileges=yes",
+                       "ProtectSystem=strict", "ProtectHome=yes",
+                       "ProtectProc=invisible", "CapabilityBoundingSet=",
+                       *HARDENING,
+                       "RestrictSUIDSGID=yes", "LockPersonality=yes", "RestrictNamespaces=yes",
+                       "PrivateNetwork=yes", "RestrictAddressFamilies=AF_UNIX",
+                       f"ReadWritePaths={self.root}/gate/attempt",
+                       f"ReadOnlyPaths={self.root}/checkout"):
+            self.assertIn(wanted, properties)
+
+    def test_the_network_is_the_kind_s(self) -> None:
+        properties = self.properties(self.argv())
+        self.assertNotIn("IPAddressDeny=any", properties)
+        self.assertFalse([p for p in properties if p.startswith("IPAddressAllow=")])
+        pushing = self.properties(self.argv(kind="pre-push"))
+        self.assertIn("IPAddressDeny=any", pushing)
+        self.assertIn("IPAddressAllow=192.0.2.0/24", pushing)
+        self.assertIn("RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6", pushing)
+        self.assertNotIn("PrivateNetwork=yes", pushing)
+        self.assertIn("PrivateNetwork=yes", self.properties(self.argv(arguments=None)))
+
+    def test_the_probe_sees_plain_permissions(self) -> None:
+        properties = self.properties(self.argv(kind="probe"))
+        for prefix in ("InaccessiblePaths=", "ReadOnlyPaths=", "ProtectSystem=", "ProtectHome=",
+                       "ReadWritePaths="):
+            self.assertFalse([p for p in properties if p.startswith(prefix)], prefix)
+        for kept in ("User=lq-gate", "NoNewPrivileges=yes", "CapabilityBoundingSet=",
+                     "PrivateNetwork=yes", *HARDENING):
+            self.assertIn(kept, properties)
+
+    def test_every_service_is_hardened_alike(self) -> None:
+        # The reset and every kind carry the IPC and kernel protections.
+        for argv in (self.argv(arguments=None), self.argv(kind="pre-push"),
+                     self.argv(kind="prepare"), self.argv(kind="probe")):
+            properties = self.properties(argv)
+            for wanted in HARDENING:
+                self.assertIn(wanted, properties)
+
+    def test_the_signing_key_and_the_nix_socket_are_inaccessible(self) -> None:
+        inaccessible = [p for p in self.properties(self.argv())
+                        if p.startswith("InaccessiblePaths=")][0].split("=", 1)[1].split(" ")
+        self.assertIn(f"{self.root}/state/keys/signing", inaccessible)
+        self.assertIn(gaterun.NIX_DAEMON_SOCKET, inaccessible)
+        self.assertIn(f"{self.root}/queue-home", inaccessible)
+        building = gaterun.parse_config(config_text(self.root, nix_daemon=True).encode())
+        inaccessible = [p for p in self.properties(self.argv(building))
+                        if p.startswith("InaccessiblePaths=")][0]
+        self.assertNotIn(gaterun.NIX_DAEMON_SOCKET, inaccessible)
+        self.assertIn(f"{self.root}/state/keys/signing", inaccessible)
+
+    def test_the_host_s_sockets_are_hidden_from_every_command(self) -> None:
+        # nscd and resolved would carry name lookups off the host, the
+        # system bus reaches privileged services: none is the gate's.
+        for kind in ("check", "pre-push"):
+            inaccessible = [p for p in self.properties(self.argv(kind=kind))
+                            if p.startswith("InaccessiblePaths=")][0].split("=", 1)[1].split(" ")
+            for path in ("/run/nscd", "/run/systemd/resolve", "/run/dbus"):
+                self.assertIn(f"-{path}", inaccessible, kind)
+        # The probe asks about what the queue protects, not about these.
+        self.assertFalse(set(gaterun.HOST_SOCKETS) & set(gaterun.protected_paths(self.config)))
+
+    def test_the_environment_is_built_from_nothing(self) -> None:
+        argv = self.argv()
+        start = argv.index("--")
+        self.assertEqual(argv[start + 1:start + 3], [str(self.config.env_program), "-i"])
+        assigned = [w.split("=", 1)[0] for w in argv[start + 3:] if "=" in w]
+        self.assertEqual(sorted(assigned), sorted(
+            w.split("=", 1)[0] for w in gaterun.allow_list(self.config)))
+        self.assertEqual(argv[-6:], [str(self.config.python), "-I", "-S",
+                                     str(self.config.exec_program), "/x/args", ID])
+
+    def test_the_reset_service_runs_the_reset_program_only(self) -> None:
+        argv = self.argv(arguments=None)
+        self.assertEqual(argv[-3:], [str(self.config.reset_program), str(self.config.gate_root),
+                                     f"{self.root}/checkout"])
+        self.assertIn(f"--unit=lq-gate-{ID}-reset.service", argv)
+
+    def test_a_special_character_in_a_token_refuses(self) -> None:
+        import dataclasses
+        for change in ({"gate_user": "a%n"}, {"gate_memory_max": "8G$X"},
+                       {"python": Path("/a b")}):
+            bad = dataclasses.replace(self.config, **change)
+            with self.subTest(change=change), self.assertRaises(GateRunError):
+                self.argv(bad)
+
+
+class ExecuteTest(Fixture):
+    def test_a_passing_command_gives_a_bound_verdict(self) -> None:
+        self.commands()
+        outcome = gaterun.execute(self.config, ID, self.host)
+        self.assertEqual(outcome.outcome, "passed")
+        digest = hashlib.sha256(self.arguments_seen).hexdigest()
+        self.assertEqual(self.verdict(), f"{gaterun.VERDICT_SCHEMA} passed check 0 {TIP} "
+                                         f"{TREE} {NONCE} {digest}\n")
+        info = (self.root / "exchange/verdict" / ID).stat()
+        self.assertEqual(info.st_mode & 0o777, 0o444)
+
+    def test_the_arguments_file_names_the_command_and_goes(self) -> None:
+        self.commands()
+        gaterun.execute(self.config, ID, self.host)
+        self.assertEqual(self.arguments_seen.split(b"\0"),
+                         [ID.encode(), f"{self.root}/gate/attempt/work".encode(),
+                          STEP.encode(), b"check", b"--tip", TIP.encode(), b"--tree",
+                          TREE.encode(), b""])
+        self.assertEqual(list((self.root / "exchange/args").iterdir()), [])
+
+    def test_no_command_word_reaches_systemd_s_command_line(self) -> None:
+        self.commands()
+        gaterun.execute(self.config, ID, self.host)
+        for word in (STEP, "--tip", TIP, "--tree", TREE):
+            self.assertNotIn(word, self.ran[-1])
+
+    def test_the_probe_is_given_every_protected_path(self) -> None:
+        self.commands(kind="probe")
+        gaterun.execute(self.config, ID, self.host)
+        words = self.arguments_seen.split(b"\0")
+        self.assertEqual(words[:3], [ID.encode(), b"/", PROBE.encode()])
+        self.assertEqual([w.decode() for w in words[3:-1]],
+                         [*gaterun.protected_paths(self.config), "--not-writable",
+                          f"{self.root}/etc/gitconfig"])
+        self.assertIn(f"{self.root}/state/keys/signing", gaterun.protected_paths(self.config))
+        # The nix daemon's socket is world-reachable by design: only the
+        # sandbox keeps the gate from it, so the probe never asks about it.
+        self.assertNotIn(gaterun.NIX_DAEMON_SOCKET.encode(), words)
+
+    def test_what_the_runner_knows_is_protected_whatever_the_list_says(self) -> None:
+        # The signing key, the state directory and the queue's runtime
+        # directory are named by the configuration itself: the probe checks
+        # them closed, and the sandbox hides them, even when the list omits
+        # them; a path is never given twice. The pinned git configuration is
+        # readable by design (it holds no secret): the probe checks it is
+        # not writable, and the sandbox hides it too.
+        pinned = f"{self.root}/etc/gitconfig"
+        forced = [f"{self.root}/state/keys/signing", f"{self.root}/state",
+                  f"/run/user/{QUEUE_UID}"]
+        for listed in ([], [f"{self.root}/queue-home"], [f"{self.root}/state"], forced):
+            with self.subTest(listed=listed):
+                config = dataclasses.replace(self.config, inaccessible=tuple(listed))
+                protected = gaterun.protected_paths(config)
+                self.assertEqual(protected[:len(listed)], listed)
+                for path in forced:
+                    self.assertIn(path, protected)
+                    self.assertIn(path, gaterun.inaccessible_paths(config))
+                self.assertEqual(len(protected), len(set(protected)), protected)
+                self.assertEqual(gaterun.unwritable_paths(config), [pinned])
+                self.assertIn(pinned, gaterun.inaccessible_paths(config))
+                hidden = gaterun.inaccessible_paths(config)
+                self.assertEqual(len(hidden), len(set(hidden)), hidden)
+
+    def canary(self, output: bytes, status: int = 0):
+        seen = {}
+
+        def capturing(argv, timeout):
+            self.ran.append(argv)
+            # Both stages' arguments files, as the exec program reads them.
+            pre = [w for w in argv if w.startswith("ExecStartPre=")][0].split(" ")
+            main = argv[argv.index("--") + 1:]
+            seen["pre"] = Path(pre[-2]).read_bytes(), pre[-1], os.stat(pre[-2]).st_mode & 0o777
+            seen["main"] = Path(main[-2]).read_bytes(), main[-1], os.stat(main[-2]).st_mode & 0o777
+            seen["pre_words"], seen["main_words"] = pre[1:-2], main[:-2]
+            return status, output
+
+        self.host.run_capturing = capturing
+        self.commands(kind="canary")
+        return gaterun.execute(self.config, ID, self.host), seen
+
+    def test_the_canary_passes_on_its_words_twice(self) -> None:
+        outcome, seen = self.canary(gaterun.CANARY_OUTPUT)
+        self.assertEqual(outcome.outcome, "passed")
+        self.assertIn(" passed canary 0 ", self.verdict())
+        printf = str(self.config.env_program.parent / "printf")
+        expected = b"\0".join([ID.encode(), b"/", printf.encode(), b"%s\\n",
+                               *(w.encode() for w in gaterun.CANARY_WORDS)]) + b"\0"
+        # One arguments file per stage, alike, root's 0444, for this id; the
+        # stages start alike, through the exec program.
+        self.assertEqual(seen["pre"], (expected, ID, 0o444))
+        self.assertEqual(seen["main"], (expected, ID, 0o444))
+        self.assertEqual(seen["pre_words"][0], "-i")
+        self.assertEqual(seen["pre_words"][1:], seen["main_words"][2:])
+        self.assertEqual(seen["main_words"][:2], [str(self.config.env_program), "-i"])
+        self.assertEqual(seen["main_words"][-1], str(self.config.exec_program))
+        self.assertFalse(list((self.root / "exchange/args").iterdir()))
+
+    def test_the_canary_fails_on_anything_else(self) -> None:
+        words = "".join(w + "\n" for w in gaterun.CANARY_WORDS).encode()
+        for name, output, status in (
+                ("one stage only", words, 0),
+                ("a word expanded", gaterun.CANARY_OUTPUT.replace(b"$HOME\n", b"/root\n", 1), 0),
+                ("a quote dropped", gaterun.CANARY_OUTPUT.replace(b'"q"', b"q"), 0),
+                ("a space split", gaterun.CANARY_OUTPUT.replace(b"a b\n", b"a\nb\n"), 0),
+                ("one more line", gaterun.CANARY_OUTPUT + b"x\n", 0),
+                ("no output", b"", 0),
+                ("a failing status", gaterun.CANARY_OUTPUT, 1)):
+            with self.subTest(name):
+                command_id = hashlib.sha256(name.encode()).hexdigest()[:40] + "-" + "0" * 32
+                self.host.run_capturing = lambda argv, timeout: (status, output)
+                self.commands(kind="canary", command_id=command_id)
+                self.assertEqual(gaterun.execute(self.config, command_id, self.host).outcome,
+                                 "failed")
+
+    def test_no_configuration_defines_the_canary(self) -> None:
+        kinds = dict(KINDS)
+        kinds["canary"] = {"argv": [STEP], "network": []}
+        with self.assertRaises(GateRunError):
+            gaterun.parse_config(config_text(self.root, kinds=kinds).encode())
+
+    def test_the_working_directory_is_a_real_one_inside_the_attempt(self) -> None:
+        outside = self.root / "outside"
+        outside.mkdir()
+        (self.root / "gate/attempt/link").symlink_to(outside)
+        (self.root / "gate/attempt/file").write_text("x")
+        for cwd in ("link", "file", "missing", "work/../link"):
+            with self.subTest(cwd=cwd):
+                for name in ("verdict", "events"):
+                    for entry in (self.root / "exchange" / name).iterdir():
+                        entry.unlink()
+                self.ran.clear()
+                self.commands(cwd=cwd)
+                if cwd == "work/../link":
+                    with self.assertRaises(GateRunError):
+                        gaterun.execute(self.config, ID, self.host)
+                    continue
+                self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome,
+                                 "refused")
+                self.assertEqual(self.ran, [])
+
+    def test_a_failing_command(self) -> None:
+        self.commands()
+        self.status = 3
+        self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "failed")
+        self.assertIn(" failed check 3 ", self.verdict())
+
+    def test_a_leftover_is_killed_and_said(self) -> None:
+        self.commands()
+        self.leftover = True
+        self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome,
+                         "leftover-killed")
+        self.assertIn(" leftover-killed check 0 ", self.verdict())
+        self.assertFalse((self.root / "proc/4242").exists())
+
+    def test_a_cgroup_left_behind_is_killed_whole(self) -> None:
+        self.commands()
+        cgroup = self.root / "cgroup" / gaterun.unit_name(ID)
+        cgroup.mkdir()
+        killed = []
+
+        def sleep(_):
+            # The kernel removes the cgroup only once cgroup.kill was written.
+            kill = cgroup / "cgroup.kill"
+            if kill.exists() and kill.read_text() == "1":
+                killed.append(1)
+                shutil.rmtree(cgroup, True)
+
+        self.host.sleep = sleep
+        gaterun.execute(self.config, ID, self.host)
+        self.assertEqual(killed, [1])
+        self.assertFalse(cgroup.exists())
+
+    def test_a_process_forked_while_killing_is_killed_on_the_next_pass(self) -> None:
+        self.commands()
+        self.leftover = True
+        forked = []
+
+        def kill(pid, uid):
+            shutil.rmtree(self.root / "proc" / str(pid), True)
+            if not forked:
+                # It forked before it died.
+                child = self.root / "proc/4343"
+                child.mkdir()
+                (child / "status").write_text(f"Uid:\t1\t{GATE_UID}\t1\t1\n")
+            forked.append(pid)
+
+        self.host.kill = kill
+        self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "leftover-killed")
+        self.assertEqual(forked, [4242, 4343])
+
+    def test_an_interrupted_service_is_ended(self) -> None:
+        self.commands()
+        cgroup = self.root / "cgroup" / gaterun.unit_name(ID)
+
+        def interrupted(argv, timeout):
+            cgroup.mkdir()
+            raise gaterun.Interrupted("SIGTERM")
+
+        def sleep(_):
+            if (cgroup / "cgroup.kill").exists():
+                shutil.rmtree(cgroup, True)
+
+        self.host.run_service = interrupted
+        self.host.sleep = sleep
+        with self.assertRaises(gaterun.Interrupted):
+            gaterun.execute(self.config, ID, self.host)
+        self.assertFalse(cgroup.exists())
+        self.assertIn(" refused check - ", self.verdict())
+
+    def test_a_cgroup_that_will_not_go_refuses(self) -> None:
+        self.commands()
+        (self.root / "cgroup" / gaterun.unit_name(ID)).mkdir()
+        self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "refused")
+
+    def test_a_process_that_kept_only_the_gate_s_file_system_uid_is_the_gate_s(self) -> None:
+        for fields in ((GATE_UID, 1, 1, 1), (1, GATE_UID, 1, 1), (1, 1, GATE_UID, 1),
+                       (1, 1, 1, GATE_UID)):
+            with self.subTest(fields=fields):
+                pid = self.root / "proc/91"
+                pid.mkdir(exist_ok=True)
+                (pid / "status").write_text("Uid:\t" + "\t".join(map(str, fields)) + "\n")
+                self.assertEqual(gaterun.gate_processes(self.root / "proc", GATE_UID), [91])
+                shutil.rmtree(pid)
+        pid = self.root / "proc/92"
+        pid.mkdir()
+        (pid / "status").write_text("Uid:\t1\t1\t1\t1\n")
+        self.assertEqual(gaterun.gate_processes(self.root / "proc", GATE_UID), [])
+
+    def test_a_gate_root_below_a_writable_directory_refuses(self) -> None:
+        gaterun.check_cwd(self.config, "work", self.host)
+        self.root.chmod(0o777)
+        self.addCleanup(self.root.chmod, 0o755)
+        with self.assertRaises(GateRunError) as caught:
+            gaterun.check_cwd(self.config, "work", self.host)
+        self.assertIn(str(self.root), str(caught.exception))
+
+    def test_a_second_runner_refuses_while_one_runs(self) -> None:
+        import fcntl
+
+        self.commands()
+        lock = self.root / "exchange/lock"
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with self.assertRaises(GateRunError) as caught:
+            gaterun.execute(self.config, ID, self.host)
+        self.assertIn("another runner", str(caught.exception))
+        self.assertEqual(self.ran, [])
+        self.assertFalse((self.root / "exchange/verdict" / ID).exists())
+        # Shared would not do either: two runners must never both hold it.
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        with self.assertRaises(GateRunError):
+            gaterun.execute(self.config, ID, self.host)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "passed")
+
+    def test_the_probe_refuses_what_the_queue_protects_and_the_configuration_does_not(self) -> None:
+        # The queue names its own paths; a configuration that neither hides
+        # and probes one (in inaccessible, or below an entry of it) nor
+        # names it as the pinned configuration refuses the probe, before
+        # any service, so the start refuses.
+        for path in (f"{self.root}/store", f"{self.root}/queue-home2", "/etc/lq/main.env",
+                     f"{self.root}/etc", f"{self.root}/etc/gitconfig.d"):
+            with self.subTest(path=path):
+                (self.root / "state/commands" / f"{ID}.json").unlink(missing_ok=True)
+                table = json.loads(self.commands(kind="probe").read_text())
+                self.commands(kind="probe", protected=[*table["protected"], path])
+                with self.assertRaises(GateRunError) as caught:
+                    gaterun.execute(self.config, ID, self.host)
+                self.assertIn(path, str(caught.exception))
+                self.assertEqual(self.ran, [])
+        (self.root / "state/commands" / f"{ID}.json").unlink()
+        self.commands(kind="probe")
+        self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "passed")
+
+    def test_the_probe_asks_the_nix_daemon_as_each_user(self) -> None:
+        self.commands(kind="probe")
+        self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "passed")
+        asked = [(argv, uid) for argv, uid in self.nix_calls if uid is not None]
+        self.assertEqual(sorted(uid for _, uid in asked), sorted([GATE_UID, QUEUE_UID]))
+        for argv, _ in asked:
+            self.assertEqual(argv, [str(gaterun.NIX), "store", "info", "--store", "daemon",
+                                    "--json"])
+        self.assertIn(([str(gaterun.NIX), "config", "show", "--json"], None), self.nix_calls)
+        # Not for another kind.
+        self.nix_calls.clear()
+        self.commands(command_id=ID2)
+        gaterun.execute(self.config, ID2, self.host)
+        self.assertEqual(self.nix_calls, [])
+
+    def test_a_user_the_nix_daemon_trusts_refuses_the_probe(self) -> None:
+        # Either can add store paths unsigned, which breaks the store-path
+        # pin of everything root runs; asked of the running daemon.
+        cases = [
+            ("the gate user trusted", lambda: self.nix_trusted.update(
+                {GATE_UID: b'{"trusted":true,"url":"daemon"}'}), "lq-gate"),
+            ("the queue user trusted", lambda: self.nix_trusted.update(
+                {QUEUE_UID: b'{"trusted":1}'}), "lq-queue"),
+            ("no answer", lambda: self.nix_trusted.update({GATE_UID: b'{"url":"daemon"}'}),
+             "lq-gate"),
+            ("not JSON", lambda: self.nix_trusted.update({QUEUE_UID: b"trusted: false"}),
+             "lq-queue"),
+            ("nix failed", lambda: setattr(self, "nix_status", 1), "nix"),
+            # An answer from a nix that failed is no answer.
+            ("store info failed", lambda: setattr(self, "nix_status", {GATE_UID: 1}),
+             "exit 1"),
+            ("everyone trusted", lambda: self.nix_config.update(
+                {"trusted-users": {"value": ["root", "*"]}}), "trusted-users"),
+            ("the gate user by name", lambda: self.nix_config.update(
+                {"trusted-users": {"value": ["lq-gate"]}}), "lq-gate"),
+            ("the queue user's group", lambda: (self.nix_config.update(
+                {"trusted-users": {"value": ["@builders"]}}),
+                self.groups.update({"builders": {"lq-queue"}})), "lq-queue"),
+            ("signatures not required", lambda: self.nix_config.update(
+                {"require-sigs": {"value": False}}), "require-sigs"),
+            ("no require-sigs", lambda: self.nix_config.pop("require-sigs"), "require-sigs"),
+        ]
+        for number, (name, change, said) in enumerate(cases):
+            with self.subTest(name=name):
+                saved = (dict(self.nix_trusted), json.loads(json.dumps(self.nix_config)),
+                         self.nix_status, {k: set(v) for k, v in self.groups.items()})
+                command_id = f"{TIP}-{number:032x}"
+                self.commands(kind="probe", command_id=command_id)
+                change()
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    outcome = gaterun.execute(self.config, command_id, self.host)
+                self.assertEqual(outcome.outcome, "refused")
+                self.assertIn(said, stderr.getvalue())
+                self.assertEqual(self.ran, [])
+                self.nix_trusted, self.nix_config, self.nix_status, self.groups = saved
+
+    def plant_shm(self) -> Path:
+        """Gate-owned entries in the host's /dev/shm, as an earlier command
+        could leave them: a file, a nested folder, a socket, and a link to
+        a file outside, which must survive the sweep."""
+        import socket
+
+        shm = self.root / "shm"
+        outside = self.root / "outside"
+        outside.write_text("keep")
+        (shm / "segment").write_text("x")
+        (shm / "folder/nested").mkdir(parents=True)
+        (shm / "folder/nested/file").write_text("x")
+        (shm / "link").symlink_to(outside)
+        listener = socket.socket(socket.AF_UNIX)
+        self.addCleanup(listener.close)
+        listener.bind(str(shm / "sock"))
+        return outside
+
+    def test_the_gate_user_s_shm_is_swept_before_each_command(self) -> None:
+        # The services see a private /dev/shm; the host's must hold nothing
+        # of the gate user's when any command starts, the reset included.
+        outside = self.plant_shm()
+        self.commands(kind="prepare")
+        self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "passed")
+        self.assertGreaterEqual(len(self.shm_seen), 2)
+        self.assertEqual(self.shm_seen, [[]] * len(self.shm_seen))
+        self.assertEqual(outside.read_text(), "keep")
+        # Again before the next command.
+        self.plant_shm()
+        self.shm_seen.clear()
+        self.commands(command_id=ID2)
+        gaterun.execute(self.config, ID2, self.host)
+        self.assertEqual(self.shm_seen, [[]])
+
+    def test_the_shm_sweep_keeps_what_is_not_the_gate_user_s(self) -> None:
+        self.plant_shm()
+        host = dataclasses.replace(self.host, uid_map={GATE_UID: ME + 1, QUEUE_UID: ME})
+        self.assertEqual(gaterun.sweep_shm(self.config, host), [])
+        self.assertEqual(sorted(os.listdir(self.root / "shm")),
+                         ["folder", "link", "segment", "sock"])
+        # Control: as the gate user's, all four go.
+        self.assertEqual(sorted(gaterun.sweep_shm(self.config, self.host)),
+                         ["folder", "link", "segment", "sock"])
+        self.assertEqual(os.listdir(self.root / "shm"), [])
+
+    def test_one_runner_at_a_time_per_gate_user(self) -> None:
+        # Another instance (its own exchange and gate root) with the same
+        # gate user: its runner kills the gate user's processes and sweeps
+        # its IPC, so the two must never run side by side.
+        import fcntl
+
+        self.commands()
+        lock = self.root / "run" / f"landing-queue-gate-{GATE_UID}.lock"
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with self.assertRaises(GateRunError) as caught:
+            gaterun.execute(self.config, ID, self.host)
+        self.assertIn("gate user", str(caught.exception))
+        self.assertEqual(self.ran, [])
+        self.assertFalse((self.root / "exchange/verdict" / ID).exists())
+        # The exchange's own lock is free: it is the gate user's that refused.
+        probe = os.open(self.root / "exchange/lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(probe)
+        # Another gate user's lock does not hold this one up.
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        other = self.root / "run" / f"landing-queue-gate-{GATE_UID + 1}.lock"
+        held = os.open(other, os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, held)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "passed")
+
+    def test_the_gate_user_s_lock_is_a_file_only_root_can_write(self) -> None:
+        self.commands()
+        lock = self.root / "run" / f"landing-queue-gate-{GATE_UID}.lock"
+        target = self.root / "elsewhere"
+        target.write_text("")
+        for make in (lambda: lock.symlink_to(target),
+                     lambda: (lock.write_text(""), lock.chmod(0o666)),
+                     lambda: lock.mkdir()):
+            with self.subTest(make=make):
+                make()
+                with self.assertRaises(GateRunError):
+                    gaterun.execute(self.config, ID, self.host)
+                self.assertEqual(self.ran, [])
+                lock.rmdir() if lock.is_dir() and not lock.is_symlink() else lock.unlink()
+        (self.root / "run").chmod(0o777)
+        self.addCleanup((self.root / "run").chmod, 0o755)
+        with self.assertRaises(GateRunError):
+            gaterun.execute(self.config, ID, self.host)
+        self.assertEqual(self.ran, [])
+
+    def test_a_reused_id_refuses_before_its_command_runs(self) -> None:
+        self.commands()
+        self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "passed")
+        first = self.verdict()
+        ran = len(self.ran)
+        self.commands()
+        with self.assertRaises(GateRunError) as caught:
+            gaterun.execute(self.config, ID, self.host)
+        self.assertIn("runs once", str(caught.exception))
+        self.assertEqual(len(self.ran), ran)
+        self.assertEqual(self.verdict(), first)
+        # A link planted in the verdict's place counts as a verdict too.
+        other = "c" * 40 + "-" + "d" * 32
+        (self.root / "exchange/verdict" / other).symlink_to(self.root / "nowhere")
+        self.commands(command_id=other)
+        with self.assertRaises(GateRunError):
+            gaterun.execute(self.config, other, self.host)
+        self.assertEqual(len(self.ran), ran)
+
+    def test_a_root_file_is_never_written_over(self) -> None:
+        # O_EXCL: a verdict or event file that appeared after the runs-once
+        # check (even one writable, where truncating it would succeed) is
+        # refused, never replaced.
+        verdicts = self.root / "exchange/verdict"
+        existing = verdicts / ID
+        existing.write_text("theirs\n")
+        existing.chmod(0o644)
+        with self.assertRaises(GateRunError):
+            gaterun.write_root_file(verdicts, ID, b"ours\n", self.host)
+        self.assertEqual(existing.read_text(), "theirs\n")
+
+    def test_a_lingering_gate_user_refuses(self) -> None:
+        self.commands()
+        (self.root / "linger").mkdir()
+        (self.root / "linger" / "lq-other").write_text("")
+        self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "passed")
+        (self.root / "linger" / "lq-gate").write_text("")
+        self.commands(command_id="e" * 40 + "-" + "f" * 32)
+        with self.assertRaises(GateRunError) as caught:
+            gaterun.execute(self.config, "e" * 40 + "-" + "f" * 32, self.host)
+        self.assertIn("lingers", str(caught.exception))
+
+    def test_a_lock_others_can_write_refuses(self) -> None:
+        self.commands()
+        lock = self.root / "exchange/lock"
+        lock.write_text("")
+        lock.chmod(0o666)
+        with self.assertRaises(GateRunError):
+            gaterun.execute(self.config, ID, self.host)
+        self.assertEqual(self.ran, [])
+
+    def test_a_leftover_before_the_command_is_ended_first(self) -> None:
+        self.commands()
+        pid = self.root / "proc/77"
+        pid.mkdir()
+        (pid / "status").write_text(f"Uid:\t{GATE_UID}\t{GATE_UID}\t{GATE_UID}\t{GATE_UID}\n")
+        gaterun.execute(self.config, ID, self.host)
+        self.assertFalse(pid.exists())
+
+    def test_prepare_resets_then_runs(self) -> None:
+        self.commands(kind="prepare")
+        self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "passed")
+        self.assertIn(str(self.config.reset_program), self.ran[0])
+        self.assertEqual(self.ran[1][-1], ID)
+        self.assertFalse((self.root / "exchange/events" / ID).exists())
+
+    def test_a_planted_entry_is_an_event(self) -> None:
+        self.commands(kind="prepare")
+        shutil.rmtree(self.root / "gate/attempt")
+        (self.root / "gate/attempt").symlink_to(self.root / "state")
+
+        def reset(argv, timeout):
+            self.ran.append(argv)
+            if str(self.config.reset_program) in argv:
+                (self.root / "gate/attempt").unlink()
+                (self.root / "gate/attempt").mkdir()
+            return 0
+
+        self.host.run_service = reset
+        self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "passed")
+        self.assertEqual((self.root / "exchange/events" / ID).read_text(),
+                         f"{gaterun.EVENT_SCHEMA} planted-entry symlink\n")
+
+    def test_an_entry_that_comes_back_refuses(self) -> None:
+        self.commands(kind="prepare")
+        shutil.rmtree(self.root / "gate/attempt")
+        (self.root / "gate/attempt").write_text("planted")
+        self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "refused")
+        self.assertEqual(len(self.ran), 1)
+        self.assertIn(" refused prepare - ", self.verdict())
+
+    def test_a_failed_reset_refuses(self) -> None:
+        self.commands(kind="prepare")
+        self.status = 1
+        self.assertEqual(gaterun.execute(self.config, ID, self.host).outcome, "refused")
+        self.assertEqual(len(self.ran), 1)
+
+    def test_no_verdict_without_a_trusted_commands_file(self) -> None:
+        cases = {"mode": lambda: self.commands(mode=0o644),
+                 "other id": lambda: self.commands(id="0" * 40 + "-" + "1" * 32),
+                 "missing": lambda: None}
+        for name, make in cases.items():
+            with self.subTest(name=name):
+                shutil.rmtree(self.root / "state/commands")
+                (self.root / "state/commands").mkdir(mode=0o700)
+                make()
+                with self.assertRaises(GateRunError):
+                    gaterun.execute(self.config, ID, self.host)
+                self.assertFalse((self.root / "exchange/verdict" / ID).exists())
+                self.assertEqual(self.ran, [])
+
+    def test_a_kind_the_configuration_does_not_allow_runs_nothing(self) -> None:
+        self.commands(kind="pre-push")
+        config = gaterun.parse_config(config_text(self.root,
+                                                  kinds={"check": KINDS["check"]}).encode())
+        with self.assertRaises(GateRunError):
+            gaterun.execute(config, ID, self.host)
+        self.assertEqual(self.ran, [])
+
+    def test_ptrace_must_be_restricted(self) -> None:
+        self.commands()
+        (self.root / "proc/sys/kernel/yama/ptrace_scope").write_text("0\n")
+        with self.assertRaises(GateRunError):
+            gaterun.execute(self.config, ID, self.host)
+        self.assertEqual(self.ran, [])
+
+    def test_the_verdict_directory_must_be_0755(self) -> None:
+        self.commands()
+        # Not writable by others (which the directory check refuses on its
+        # own), but not readable by the queue either: 0755 exactly.
+        (self.root / "exchange/verdict").chmod(0o700)
+        with self.assertRaises(GateRunError):
+            gaterun.execute(self.config, ID, self.host)
+        self.assertEqual(self.ran, [])
+
+    def test_a_verdict_is_never_replaced(self) -> None:
+        self.commands()
+        (self.root / "exchange/verdict" / ID).write_text("forged\n")
+        with self.assertRaises(GateRunError):
+            gaterun.execute(self.config, ID, self.host)
+        self.assertEqual(self.verdict(), "forged\n")
+
+    def test_old_verdicts_are_pruned_and_recent_ones_kept(self) -> None:
+        old = self.root / "exchange/verdict/old"
+        recent = self.root / "exchange/verdict/recent"
+        old.write_text("x")
+        recent.write_text("x")
+        gaterun.prune(self.root / "exchange/verdict", 1200, self.host,
+                      now=recent.stat().st_ctime + 1199)
+        self.assertTrue(recent.exists())
+        self.assertTrue(old.exists())
+        gaterun.prune(self.root / "exchange/verdict", 1200, self.host,
+                      now=old.stat().st_ctime + 1201)
+        self.assertFalse(old.exists())
+
+
+class MainTest(Fixture):
+    def write_config(self, mode: int = 0o444) -> tuple[Path, str]:
+        path = self.root / "install/gate-run.toml"
+        data = config_text(self.root).encode()
+        path.write_bytes(data)
+        path.chmod(mode)
+        return path, hashlib.sha256(data).hexdigest()
+
+    def test_the_one_shape_runs(self) -> None:
+        path, digest = self.write_config()
+        self.commands()
+        self.assertEqual(gaterun.main(["--config", str(path), "--config-sha256", digest, "run",
+                                       ID], self.host), 0)
+
+    def test_every_other_shape_refuses(self) -> None:
+        path, digest = self.write_config()
+        self.commands()
+        good = ["--config", str(path), "--config-sha256", digest, "run", ID]
+        shapes = [good[:5], good + ["check"], good[:4] + ["prepare", ID],
+                  good[:4] + ["probe", ID], good[:5] + [ID.upper()], good[:5] + [ID + "0"],
+                  good[:2] + good[4:], ["--config-sha256", digest, "--config", str(path),
+                                        "run", ID],
+                  good[:3] + ["0" * 64] + good[4:], good[:3] + [digest.upper()] + good[4:],
+                  []]
+        for shape in shapes:
+            with self.subTest(shape=shape):
+                self.assertEqual(gaterun.main(shape, self.host), 2)
+        self.assertEqual(self.ran, [])
+
+    def test_a_configuration_others_can_change_refuses(self) -> None:
+        path, digest = self.write_config(0o644)
+        self.commands()
+        self.assertEqual(gaterun.main(["--config", str(path), "--config-sha256", digest,
+                                       "run", ID], self.host), 2)
+        self.assertEqual(self.ran, [])
+
+
+    def test_sigterm_ends_the_service_and_leaves_a_refused_verdict(self) -> None:
+        self.interrupted_by(signal.SIGTERM)
+
+    def test_sighup_ends_the_service_and_leaves_a_refused_verdict(self) -> None:
+        # sudo forwards SIGHUP too.
+        self.interrupted_by(signal.SIGHUP)
+
+    def interrupted_by(self, sig: int) -> None:
+        path, digest = self.write_config()
+        self.commands()
+        cgroup = self.root / "cgroup" / gaterun.unit_name(ID)
+
+        def interrupted(argv, timeout):
+            # The service is running, with a process of the gate's, when the
+            # runner is told to stop.
+            cgroup.mkdir()
+            pid = self.root / "proc/4242"
+            pid.mkdir()
+            (pid / "status").write_text(f"Uid:\t{GATE_UID}\t{GATE_UID}\t{GATE_UID}\t{GATE_UID}\n")
+            os.kill(os.getpid(), sig)
+            self.fail(f"{sig} did not interrupt the runner")
+
+        def sleep(_):
+            if (cgroup / "cgroup.kill").exists():
+                shutil.rmtree(cgroup, True)
+
+        self.host.run_service = interrupted
+        self.host.sleep = sleep
+        # A handler of the test's own, which main must put back. It only
+        # records the signal and returns: were main to leave it in place,
+        # the signal would not interrupt the runner, and the service fake
+        # above fails the test.
+        before = signal.signal(sig, signal.SIG_DFL)
+        self.addCleanup(signal.signal, sig, before)
+        seen: list[int] = []
+
+        def sentinel(signum, frame) -> None:
+            seen.append(signum)
+
+        signal.signal(sig, sentinel)
+        before = sentinel
+        self.assertEqual(gaterun.main(["--config", str(path), "--config-sha256", digest, "run",
+                                       ID], self.host), 2)
+        self.assertFalse(cgroup.exists())
+        self.assertFalse((self.root / "proc/4242").exists())
+        self.assertIn(" refused check - ", self.verdict())
+        self.assertFalse(list((self.root / "exchange/args").iterdir()))
+        self.assertIs(signal.getsignal(sig), before)
+        self.assertEqual(seen, [])
+
+
+class KillTest(unittest.TestCase):
+    """The real kill, on a real child process of this test's own uid."""
+
+    def child(self) -> subprocess.Popen:
+        process = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(process.wait)
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        return process
+
+    def test_it_kills_a_process_of_the_uid(self) -> None:
+        process = self.child()
+        gaterun.kill_if_uid(Path("/proc"), process.pid, os.getuid())
+        self.assertEqual(process.wait(timeout=10), -signal.SIGKILL)
+
+    def test_it_spares_a_process_of_another_uid(self) -> None:
+        process = self.child()
+        gaterun.kill_if_uid(Path("/proc"), process.pid, 2**31 - 7)
+        time.sleep(0.2)
+        self.assertIsNone(process.poll())
+
+    def test_a_gone_process_is_no_error(self) -> None:
+        process = self.child()
+        process.kill()
+        process.wait()
+        gaterun.kill_if_uid(Path("/proc"), process.pid, os.getuid())
+
+    def test_the_host_kills_through_it_by_default(self) -> None:
+        process = self.child()
+        Host().kill(process.pid, os.getuid())
+        self.assertEqual(process.wait(timeout=10), -signal.SIGKILL)
+
+
+class KillPathTest(unittest.TestCase):
+    """Root signals a process only through a pidfd whose process's uid it
+    re-read after the open: a pid number could have been reused by another
+    uid's process since the /proc scan."""
+
+    def calls(self) -> list[tuple[str, ast.Call]]:
+        found = []
+        for node in ast.walk(ast.parse(SOURCE.read_text())):
+            if isinstance(node, ast.Call):
+                found.append((ast.unparse(node.func), node))
+        return found
+
+    def test_pidfd_send_signal_is_the_only_kill(self) -> None:
+        names = [name for name, _ in self.calls()]
+        self.assertEqual(names.count("signal.pidfd_send_signal"), 1)
+        for forbidden in ("os.kill", "os.killpg", "signal.pthread_kill", "kill", "killpg"):
+            self.assertNotIn(forbidden, names, forbidden)
+        # The one kill is kill_if_uid's, after the pidfd is opened and the
+        # uid re-read through /proc/<pid>/status.
+        function = next(node for node in ast.walk(ast.parse(SOURCE.read_text()))
+                        if isinstance(node, ast.FunctionDef) and node.name == "kill_if_uid")
+        order = [ast.unparse(node.func) for node in ast.walk(function)
+                 if isinstance(node, ast.Call)]
+        self.assertLess(order.index("os.pidfd_open"), order.index("signal.pidfd_send_signal"))
+        self.assertIn("_uid_fields", order)
+        source = ast.unparse(function)
+        self.assertLess(source.index("os.pidfd_open"), source.index("read_text"))
+        self.assertLess(source.index("read_text"), source.index("signal.pidfd_send_signal"))
+
+    def test_the_kill_signals_the_pidfd_not_the_number(self) -> None:
+        sends = [node for name, node in self.calls() if name == "signal.pidfd_send_signal"]
+        self.assertEqual([ast.unparse(node.args[0]) for node in sends], ["pidfd"])
+
+
+class StandaloneTest(unittest.TestCase):
+    def test_it_imports_nothing_of_the_queue(self) -> None:
+        tree = ast.parse(SOURCE.read_text())
+        for node in ast.walk(tree):
+            names = []
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                names = [node.module or ""]
+            for name in names:
+                self.assertFalse(name.startswith("landing_queue"), name)
+
+    def test_a_copy_runs_isolated_and_refuses_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            copy = Path(directory) / "gaterun.py"
+            shutil.copy(SOURCE, copy)
+            done = subprocess.run([sys.executable, "-I", str(copy), "run", ID],
+                                  capture_output=True, text=True, cwd="/")
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("gaterun: usage", done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class ExampleTest(unittest.TestCase):
+    """The shipped examples stay what the runner and sudo accept."""
+
+    deploy = Path(__file__).resolve().parent.parent / "deploy"
+
+    def test_the_example_configuration_parses(self) -> None:
+        text = (self.deploy / "gate-run.toml.example").read_text()
+        text = text.replace("<hash>", "0123456789abcdfghijklmnpqrsvwxyz").replace(
+            "<version>", "3.12.8")
+        config = gaterun.parse_config(text.encode())
+        self.assertIn("probe", config.kinds)
+        # No network for any kind unless a reviewed root configuration says.
+        self.assertEqual({kind: spec.network for kind, spec in config.kinds.items()},
+                         {kind: () for kind in config.kinds})
+        self.assertIn(str(config.signing_key), gaterun.protected_paths(config))
+        # The queue's runtime directory comes from queue_uid: a uid written
+        # into the list goes stale on any host where it differs, and the
+        # probe then refuses every start on a missing path.
+        self.assertFalse([path for path in config.inaccessible if path.startswith("/run/user")],
+                         config.inaccessible)
+        self.assertIn(f"/run/user/{config.queue_uid}", gaterun.protected_paths(config))
+
+    def test_the_sudo_rule_allows_exactly_run_and_an_id(self) -> None:
+        import re
+
+        rule = [line for line in (self.deploy / "sudoers.example").read_text().splitlines()
+                if line.startswith("landing-queue ")][0]
+        pattern = rule.split("gaterun ", 1)[1]
+        self.assertTrue(pattern.startswith("^") and pattern.endswith("$"))
+        self.assertIsNotNone(re.fullmatch(pattern[1:-1], f"run {ID}"))
+        for other in (f"run {ID} x", f"prepare {ID}", f"run {ID.upper()}", "run", f" run {ID}",
+                      f"--config /x run {ID}"):
+            self.assertIsNone(re.fullmatch(pattern[1:-1], other), other)
+        self.assertNotIn("SETENV", rule)
+        # The launcher is pinned by its digest, right before its path.
+        self.assertIn("NOPASSWD: sha256:<the launcher's sha256> "
+                      "/var/lib/landing-queue-root/bin/gaterun ^run ", rule)
+
+    def test_the_sudo_rule_passes_none_of_the_caller_s_environment(self) -> None:
+        # env_reset alone still keeps the distribution's env_keep list (a
+        # terminal database path, say) and lets env_check pass TZ, LANG and
+        # LC_* from the caller; !env_keep and !env_check clear both lists
+        # (sudoers(5), "Command environment").
+        defaults = [line for line in (self.deploy / "sudoers.example").read_text().splitlines()
+                    if line.startswith("Defaults!")]
+        self.assertEqual(len(defaults), 1, defaults)
+        command, _, flags = defaults[0][len("Defaults!"):].partition(" ")
+        self.assertEqual(command, "/var/lib/landing-queue-root/bin/gaterun")
+        self.assertEqual([flag.strip() for flag in flags.split(",")],
+                         ["env_reset", "!env_keep", "!env_check", "!setenv"])
+
+    def test_the_launcher_runs_only_store_programs_isolated(self) -> None:
+        import shlex
+
+        text = (self.deploy / "gaterun.launcher.example").read_text()
+        lines = text.splitlines()
+        self.assertRegex(lines[0], r"^#!/nix/store/<hash>-bash-<version>/bin/bash$")
+        command = " ".join(line.rstrip("\\").strip() for line in lines
+                           if line and not line.startswith("#"))
+        words = shlex.split(command.replace("<the configuration's sha256>", "SHA"))
+        self.assertEqual(words[0], "exec")
+        store = [word for word in words if word.startswith("/nix/store/")]
+        self.assertEqual(store, words[1:2] + words[3:4] + words[6:7])
+        self.assertEqual(words[2], "-i")
+        self.assertEqual(words[4:6], ["-I", "-S"])
+        self.assertEqual(words[7:], ["--config", "/var/lib/landing-queue-root/main/gate-run.toml",
+                                     "--config-sha256", "SHA", "$@"])
+
+
+class NixUserConfigTest(unittest.TestCase):
+    """The trust probe's nix reads no user configuration. Run as the queue
+    or gate user with HOME=/var/empty, which that user does not own, nix
+    falls back to the passwd home and would read its ~/.config/nix/nix.conf
+    (plugin-files included): a file the queue user could plant while the
+    switch was off. Real nix, where the host has it."""
+
+    PLANTED = "connect-timeout = 4242\n"
+
+    def test_the_environment_names_no_user_configuration(self) -> None:
+        env = gaterun._NIX_ENV
+        self.assertEqual(env["NIX_USER_CONF_FILES"], "")
+        for key in ("XDG_CONFIG_HOME", "XDG_CONFIG_DIRS", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+                    "XDG_STATE_HOME", "NIX_CONFIG_HOME", "NIX_CACHE_HOME", "NIX_DATA_HOME",
+                    "NIX_STATE_HOME"):
+            with self.subTest(key=key):
+                self.assertEqual(env[key], "/var/empty")
+
+    def planted_home(self) -> Path:
+        home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, home)
+        (home / ".config" / "nix").mkdir(parents=True)
+        (home / ".config" / "nix" / "nix.conf").write_text(self.PLANTED)
+        return home
+
+    def connect_timeout(self, env: dict[str, str]) -> str:
+        done = subprocess.run([str(gaterun.NIX), "config", "show", "connect-timeout"], env=env,
+                              capture_output=True, text=True, timeout=60, cwd="/")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout.strip()
+
+    @unittest.skipUnless(os.access(gaterun.NIX, os.X_OK), "no system nix here")
+    def test_a_planted_user_nix_conf_is_not_read(self) -> None:
+        # A home this user owns stands for the passwd home nix falls back to.
+        home = self.planted_home()
+        # Control: with only the variables nix needs, it reads the file.
+        bare = {"NIX_CONFIG": gaterun._NIX_ENV["NIX_CONFIG"], "HOME": str(home), "LC_ALL": "C"}
+        self.assertEqual(self.connect_timeout(bare), "4242")
+        self.assertNotEqual(self.connect_timeout({**gaterun._NIX_ENV, "HOME": str(home)}),
+                            "4242")

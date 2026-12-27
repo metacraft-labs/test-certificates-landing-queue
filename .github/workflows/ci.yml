@@ -1,0 +1,92 @@
+name: CI
+
+# Runs on the product mainline and on pull requests into it (and into
+# `stable`), never on `agents`: work reaches `dev` through a promotion pull
+# request, whose checks are these. The two jobs are the repository's own
+# gates: `just lint`, and the whole unit suite through
+# tests/run-full-suite.sh, which takes every program from the nixpkgs below
+# and runs the suite in an environment built from nothing.
+on:
+  workflow_dispatch:
+  push:
+    branches: [dev, stable]
+  pull_request:
+    branches: [dev, stable]
+
+permissions:
+  contents: read
+
+# Cancel superseded pull-request runs only; every other event gets a group
+# unique to its run, so it is never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The nixpkgs every program of both jobs comes from (python3, git, openssh,
+  # prek, just, ...), pinned by commit.
+  NIXPKGS_REF: github:NixOS/nixpkgs/549bd84d6279f9852cae6225e372cc67fb91a4c1
+
+jobs:
+  lint:
+    # Our own runners run a pull request only when its branch is in this
+    # repository.
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    name: lint
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # Installs Nix and reads the cache. Every input is public, so no GitHub
+      # token is passed.
+      - name: Setup dev env
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591
+        with:
+          env-flavor: nix
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
+          attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
+
+      - name: just lint
+        shell: bash
+        run: nix shell "$NIXPKGS_REF#python3" "$NIXPKGS_REF#just" --command just lint
+
+  test:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    name: test (linux-x64)
+    runs-on: [self-hosted, linux, x64]
+    # The suite takes 20 to 40 minutes, depending on the host's load.
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup dev env
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591
+        with:
+          env-flavor: nix
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
+          attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
+
+      # The script takes a nixpkgs source tree: the pinned one's. Its log goes
+      # outside the checkout, which the script requires to be clean.
+      - name: Unit suite (tests/run-full-suite.sh)
+        shell: bash
+        run: |
+          nixpkgs="$(nix eval --raw "$NIXPKGS_REF#path")"
+          bash tests/run-full-suite.sh "$nixpkgs" "$RUNNER_TEMP/unit-suite.log"
+
+      - name: Upload the suite log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: unit-suite-log
+          path: ${{ runner.temp }}/unit-suite.log
+          retention-days: 14

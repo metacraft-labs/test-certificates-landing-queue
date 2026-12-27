@@ -1,0 +1,69 @@
+# The root runner's configuration (gaterun.py), root:root 0444, pinned by
+# its sha256 in the runner's launcher. Every key is required; an unknown key
+# refuses. Paths are absolute and normalized, with no whitespace, '$', '%',
+# '"', '\', '=' or control character.
+schema = "test-certificates-landing-queue.gate-run.v1"
+gate_user = "landing-gate"
+gate_group = "landing-gate"
+gate_uid = 990
+gate_gid = 990
+queue_uid = 991
+gate_timeout_seconds = 3600
+gate_memory_max = "8G"
+# Whether the gate builds through the nix daemon. Off: the daemon's socket
+# is inaccessible to the gate. On: the queue's start checks that the gate
+# user is not one of nix's trusted users.
+nix_daemon = false
+gate_root = "/var/lib/landing-queue-gate/main"
+exchange = "/var/lib/landing-queue-root/main"
+state_dir = "/var/lib/landing-queue/main"
+# What root runs or hands the gate to run: each a program in /nix/store,
+# whose content nobody can change in place.
+python = "/nix/store/<hash>-python3-<version>/bin/python3"
+exec_program = "/nix/store/<hash>-landing-queue-root/lib/gateexec.py"
+reset_program = "/nix/store/<hash>-landing-queue-root/lib/gatereset.py"
+# The canary runs printf from this same directory.
+env_program = "/nix/store/<hash>-coreutils-<version>/bin/env"
+systemd_run = "/nix/store/<hash>-systemd-<version>/bin/systemd-run"
+ssl_cert_file = "/etc/ssl/certs/ca-certificates.crt"
+# Always inaccessible to the gate, and always probed, as are state_dir and
+# the queue's runtime directory (/run/user/<queue_uid>, from queue_uid).
+signing_key = "/var/lib/landing-queue/main/keys/signing"
+# The queue's pinned global git configuration (its --pinned-git-config).
+pinned_git_config = "/etc/landing-queue/gitconfig"
+path = ["/run/current-system/sw/bin"]
+# What else the gate may neither read nor write: the queue's home, hold
+# repository, record store and instance file, and every local daemon
+# socket the gate does not need.
+inaccessible = ["/var/lib/landing-queue/main", "/etc/landing-queue"]
+# The queue's checkouts, which the attempt clones from.
+read_only = ["/var/lib/landing-queue/checkouts/main"]
+
+# One table per kind the queue may run. argv[0] is a /nix/store path; a
+# slot ({tip}, {base}, {tree}, {index}, {remote_name}, {remote_url}) is a
+# whole word the commands file fills with a value of its shape, and no
+# other word comes from the queue.
+#
+# network: the address prefixes the kind may reach; empty means a network
+# namespace of its own. It is EMPTY FOR EVERY KIND by default:
+# - check: a project that really needs the network gets an explicit list
+#   of prefixes here, reviewed like code, never taken from the
+#   repository's own content;
+# - pre-push (verify-only): empty, unless a measured run shows it must
+#   fetch; then exactly the remote's (or substituter's) prefixes, each
+#   named in a comment, with the measurement recorded beside it.
+[kinds.prepare]
+argv = ["/nix/store/<hash>-landing-queue/bin/gate-prepare", "{tip}"]
+network = []
+
+[kinds.pre-push]
+argv = ["/nix/store/<hash>-landing-queue/bin/gate-pre-push", "{remote_name}", "{remote_url}"]
+network = []
+
+[kinds.check]
+argv = ["/nix/store/<hash>-landing-queue/bin/gate-check", "{tip}", "{tree}"]
+network = []
+
+[kinds.probe]
+argv = ["/nix/store/<hash>-python3-<version>/bin/python3", "-I", "/nix/store/<hash>-landing-queue/lib/gateprobe.py"]
+network = []

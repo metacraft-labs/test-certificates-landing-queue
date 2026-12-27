@@ -1,0 +1,49 @@
+# A drop-in that gives the queue's security flags on its run command line.
+#
+# Install it as <unit>.d/security-flags.conf beside the installed unit (for
+# a system unit, /etc/systemd/system/landing-queue@.service.d/), owned by
+# root and writable by no one else. The unit itself stays the program's
+# template (the check-unit step refuses an edited unit); host settings go in
+# drop-ins like this one.
+#
+# These flags are read only from the command line, never from the instance
+# file or the environment, and at start the queue compares them, flag by
+# flag, with this drop-in's command. Give the pinned git configuration and
+# the signing key's sha256 together (the switch on); --managed-hooks may be
+# given alone. The digests come from the operator's signing record.
+#
+# Not yet: until the queue makes the landing push itself, a start with the
+# pin flags (the switch on) refuses, saying so. Leave those two lines out
+# for now; --managed-hooks works today.
+[Unit]
+# With the switch on, root checks the install before every start in a unit
+# of its own (landing-queue-install-check@.service.example), which no
+# environment reaches: as this unit's ExecStartPre=+, the check would get
+# this unit's environment, the instance file's included. Requires= with
+# After= makes a failed check fail this start.
+Requires=landing-queue-install-check@%i.service
+After=landing-queue-install-check@%i.service
+
+[Service]
+# The queue's import path is the install's src only: -P keeps the working
+# directory off it, -s keeps the user site off it (a switch-on start refuses
+# either missing), and the python is named by its store path, never through
+# a variable an instance file could set.
+Environment=PYTHONPATH=<the install>/src
+# No other command of the unit loads what the queue's user can write. The
+# template's ExecStartPre= runs the unit check through env, with a python the
+# instance file names, from the queue's home; emptied here, then given again
+# in the run line's form. A switch-on start refuses any other command of the
+# unit (ExecCondition=, ExecStartPre=, ExecStartPost=, ExecReload=,
+# ExecStop=, ExecStopPost=) not in that form, and any working directory but /.
+WorkingDirectory=/
+ExecStartPre=
+ExecStartPre=/nix/store/<hash>-python3-<version>/bin/python3 -s -P -m landing_queue.cli check-unit \
+    --template <the install>/deploy/landing-queue@.service
+ExecStart=
+ExecStart=/nix/store/<hash>-python3-<version>/bin/python3 -s -P -m landing_queue.cli run \
+    --managed-hooks /etc/landing-queue/managed-hooks \
+    --pinned-git-config /etc/landing-queue/gitconfig \
+    --pinned-git-config-sha256 <the pinned configuration's sha256> \
+    --signing-key-sha256 <the signing public key's sha256> \
+    --install-check-unit landing-queue-install-check@%i.service
