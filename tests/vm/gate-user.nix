@@ -714,6 +714,9 @@ pkgs.testers.runNixOSTest {
         # value of the right form: the start checks its form, and only a
         # push compares it with the copy.
         hook_sha = "0" * 64
+        # --gate-user is tied to the root runner's configuration file: the
+        # start reads it and compares its gate user, ids and exchange.
+        run_config_sha = machine.succeed("sha256sum ${configPath}").split()[0]
         chain_flags = ("--chain-files pre-push,pre-push.repro-managed,pre-push.repro-local "
                        "--chain-build-file pre-push.repro-managed "
                        "--chain-build-variable REPRO_INSTALLING_BUILD ")
@@ -728,6 +731,7 @@ pkgs.testers.runNixOSTest {
             f"--signing-key-sha256 {key_sha} --gate-runner ${launcherPath} "
             f"--gate-exchange ${exchange} --install-check-unit {check_name} "
             "--gate-user landing-gate --managed-hooks /etc/landing-queue/managed-hooks "
+            f"--gate-run-config ${configPath} --gate-run-config-sha256 {run_config_sha} "
             f"{chain_flags}--managed-hook-sha256 {hook_sha}\n"
         )
         # The hooks check on, which --gate-user needs: one manifest
