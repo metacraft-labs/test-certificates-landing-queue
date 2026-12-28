@@ -918,21 +918,42 @@ def parse_unix_diag(data: bytes) -> tuple[list[tuple[int, UnixSocket]], bool]:
     return records, False
 
 
-def _diag_reads(family: int, request: bytes) -> list[bytes]:
+def _diag_reads(family: int, request: bytes,
+                diag: socket.socket | None = None) -> list[bytes]:
     """The kernel's reads of one sock_diag dump of ``family``'s sockets in
-    this process's network namespace, up to its end message."""
+    this process's network namespace, up to its end message.
+
+    Only the kernel's own datagrams (sender port 0, netlink(7)) are read.
+    Whoever holds CAP_NET_ADMIN over the namespace (the owner of a user
+    namespace that owns it) can send to the dump's port, which is easy to
+    guess; a forged end message would cut the dump short and hide the
+    sockets after it, so any other sender's datagram is dropped.
+
+    ``diag`` is a NETLINK_SOCK_DIAG socket to use, already bound (a test's,
+    to send to); by default one is made and closed here.
+    """
     header = struct.pack("=IHHII", 16 + len(request), SOCK_DIAG_BY_FAMILY,
                          _NLM_F_REQUEST | _NLM_F_DUMP, 1, 0)
     chunks = []
-    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_SOCK_DIAG) as diag:
+    own = diag is None
+    if diag is None:
+        diag = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_SOCK_DIAG)
+    try:
+        if own:
+            diag.bind((0, 0))
         diag.sendall(header + request)
         while True:
-            chunk = diag.recv(1 << 20)
+            chunk, (sender, _groups) = diag.recvfrom(1 << 20)
+            if sender != 0:
+                continue
             if not chunk:
                 raise GateRunError("the sock_diag dump ended without its end message")
             chunks.append(chunk)
             if _diag_done(chunk):
                 return chunks
+    finally:
+        if own:
+            diag.close()
 
 
 def _diag_done(chunk: bytes) -> bool:
@@ -948,12 +969,13 @@ def _diag_done(chunk: bytes) -> bool:
     return False
 
 
-def _dump_here() -> list[bytes]:
+def _dump_here(diag: socket.socket | None = None) -> list[bytes]:
     """A sock_diag dump of every Unix socket in this process's network
-    namespace, with names and files, as the kernel's reads."""
+    namespace, with names and files, as the kernel's reads (through
+    ``diag``, as :func:`_diag_reads` takes it)."""
     request = struct.pack("=BBBBIIIII", socket.AF_UNIX, 0, 0, 0, 0xFFFFFFFF, 0,
                           _UDIAG_SHOW_NAME | _UDIAG_SHOW_VFS, 0, 0)
-    return _diag_reads(socket.AF_UNIX, request)
+    return _diag_reads(socket.AF_UNIX, request, diag)
 
 
 def parse_listing(data: bytes, inode_at: int) -> tuple[list[int], bool]:
@@ -1237,11 +1259,21 @@ def _unescape_mount(field: str) -> str:
     return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), field)
 
 
+#: A mount's root that is no path: the name the kernel gives a file of a
+#: file system without a directory tree (nsfs: ``net:[4026531840]``).
+_PSEUDO_ROOT = re.compile(r"[a-z_]+:\[[0-9]+\]")
+
+
 def mount_points(mountinfo: Path) -> list[tuple[int, str, str]]:
     """``(device, root, mount point)`` for each line of a mountinfo file
     (proc(5): "id parent major:minor root mount-point options ..."), read
     strictly. ``root`` is the directory of the file system the mount
-    shows: ``/`` for the whole of it, another for a bind mount of a part.
+    shows: ``/`` for the whole of it, another for a bind mount of a part,
+    or, for a bind mount of a file of a file system that has no directory
+    tree, that file's name: ``net:[4026531840]`` for a network namespace
+    bound by ``ip netns add`` (nsfs). Such a mount holds no socket file,
+    and its root is never ``/``, so the bind-name shortcut is not taken
+    for its device.
 
     Raises:
         GateRunError: the file cannot be read, or a line not of that form.
@@ -1254,7 +1286,8 @@ def mount_points(mountinfo: Path) -> list[tuple[int, str, str]]:
     for line in text.splitlines():
         fields = line.split(" ")
         device = re.fullmatch(r"([0-9]+):([0-9]+)", fields[2]) if len(fields) > 5 else None
-        if device is None or not fields[3].startswith("/") or not fields[4].startswith("/"):
+        if (device is None or not fields[4].startswith("/")
+                or not (fields[3].startswith("/") or _PSEUDO_ROOT.fullmatch(fields[3]))):
             raise GateRunError(f"a line of {mountinfo} is not of its form: {line[:120]!r}")
         mounts.append((os.makedev(int(device.group(1)), int(device.group(2))),
                        _unescape_mount(fields[3]), _unescape_mount(fields[4])))
@@ -2255,6 +2288,15 @@ def _ptrace_scope(host: Host) -> None:
     if scope < 1:
         # A leftover of one command could trace the next one's processes.
         raise GateRunError("kernel.yama.ptrace_scope must be at least 1")
+    try:
+        links = int((host.proc / "sys/fs/protected_hardlinks").read_text().strip())
+    except (OSError, ValueError) as error:
+        raise GateRunError(f"cannot read fs.protected_hardlinks: {error}") from error
+    if links != 1:
+        # Without it a command could hard-link a socket file it does not
+        # own (another kind's) into the gate root, which the sweep passes
+        # over as the gate's own, and the next kind could reach it there.
+        raise GateRunError("fs.protected_hardlinks must be 1")
 
 
 def execute(config: Config, command_id: str, host: Host) -> Outcome:

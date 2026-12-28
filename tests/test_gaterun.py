@@ -130,6 +130,8 @@ class Fixture(unittest.TestCase):
         (self.root / "exchange/args").mkdir()
         (self.root / "exchange/args").chmod(0o711)
         (self.root / "proc/sys/kernel/yama/ptrace_scope").write_text("1\n")
+        (self.root / "proc/sys/fs").mkdir(parents=True, exist_ok=True)
+        (self.root / "proc/sys/fs/protected_hardlinks").write_text("1\n")
         (self.root / "gate/attempt/work").mkdir(parents=True)
         self.ran: list[list[str]] = []
         self.status = 0
@@ -1364,6 +1366,20 @@ class ExecuteTest(Fixture):
             gaterun.execute(self.config, ID, self.host)
         self.assertEqual(self.ran, [])
 
+    def test_hard_links_must_be_protected(self) -> None:
+        # The control is every other test of this class: "1" runs.
+        self.commands()
+        for value in ("0\n", "2\n", ""):
+            with self.subTest(value=value):
+                (self.root / "proc/sys/fs/protected_hardlinks").write_text(value)
+                with self.assertRaises(GateRunError) as caught:
+                    gaterun.execute(self.config, ID, self.host)
+                self.assertIn("protected_hardlinks", str(caught.exception))
+        (self.root / "proc/sys/fs/protected_hardlinks").unlink()
+        with self.assertRaises(GateRunError):
+            gaterun.execute(self.config, ID, self.host)
+        self.assertEqual(self.ran, [])
+
     def test_the_verdict_directory_must_be_0755(self) -> None:
         self.commands()
         # Not writable by others (which the directory check refuses on its
@@ -2111,6 +2127,52 @@ class ListingTest(unittest.TestCase):
         # The control: a Unix socket is not in these listings.
         self.assertNotIn(os.fstat(unix.fileno()).st_ino, listed)
 
+    def test_a_forged_end_message_does_not_cut_the_dump_short(self) -> None:
+        # In a user and network namespace of the test's own, the test holds
+        # CAP_NET_ADMIN over the namespace, as its owner would, and sends
+        # an end message to the dump's port before the dump is asked for.
+        # Only the kernel's datagrams count, so the socket bound before it
+        # is still listed. The control is the forged message itself: read
+        # from any sender, it is first in the queue and ends the dump.
+        src = str(Path(gaterun.__file__).resolve().parent.parent)
+        base = os.environ.get("TMPDIR") or tempfile.gettempdir()
+        script = f"""
+import json, os, socket, struct, sys, tempfile
+sys.path.insert(0, {src!r})
+from landing_queue import gaterun
+uid, gid = os.getuid(), os.getgid()
+os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNET)
+for name, text in (("setgroups", "deny"), ("uid_map", f"0 {{uid}} 1"),
+                   ("gid_map", f"0 {{gid}} 1")):
+    with open(f"/proc/self/{{name}}", "w") as out:
+        out.write(text)
+directory = tempfile.mkdtemp(dir={base!r})
+unix = socket.socket(socket.AF_UNIX)
+unix.bind(directory + "/s")
+diag = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, gaterun.NETLINK_SOCK_DIAG)
+diag.bind((0, 0))
+port = diag.getsockname()[0]
+forger = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, gaterun.NETLINK_SOCK_DIAG)
+forger.bind((0, 0))
+done = struct.pack("=IHHIIi", 20, 3, 0, 1, port, 0)
+forger.sendto(done, (port, 0))
+first, (sender, _) = diag.recvfrom(1 << 16, socket.MSG_PEEK)
+names = []
+for chunk in gaterun._dump_here(diag):
+    records, _ = gaterun.parse_unix_diag(chunk)
+    names += [u.name.decode() for _, u in records]
+os.unlink(directory + "/s")
+os.rmdir(directory)
+print(json.dumps({{"names": names, "path": directory + "/s",
+                  "forged_first": first == done and sender != 0}}))
+"""
+        done = subprocess.run([sys.executable, "-I", "-c", script], capture_output=True,
+                              text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        said = json.loads(done.stdout)
+        self.assertTrue(said["forged_first"])
+        self.assertIn(said["path"], said["names"])
+
     def test_a_namespace_s_dump_from_inside_it_has_both(self) -> None:
         # dump_namespace enters the namespace in a child; a user can, in a
         # user namespace of its own with a network namespace.
@@ -2216,6 +2278,53 @@ class MountPointsTest(unittest.TestCase):
         path.write_text("22 1 nodev / /proc rw - proc proc rw\n")
         with self.assertRaises(gaterun.GateRunError):
             gaterun.mount_points(path)
+        # A network namespace bound by `ip netns add`: nsfs shows the
+        # file's name as the root. Anything else that is no path refuses.
+        path.write_text("40 22 0:4 net:[4026531840] /run/netns/a rw - nsfs nsfs rw\n")
+        self.assertEqual(gaterun.mount_points(path),
+                         [(os.makedev(0, 4), "net:[4026531840]", "/run/netns/a")])
+        for root in ("net", ":[12]", "net:[]", "net:[12]x", "Net:[12]", "net:[1 2]"):
+            path.write_text(f"40 22 0:4 {root} /run/netns/a rw - nsfs nsfs rw\n")
+            with self.assertRaises(gaterun.GateRunError, msg=root):
+                gaterun.mount_points(path)
+
+    def test_a_bound_network_namespace_on_the_real_kernel_parses(self) -> None:
+        # In a user and mount namespace of the test's own, the test's
+        # network namespace file is bound onto a file, as `ip netns add`
+        # does; the kernel's own mountinfo line for it must parse.
+        base = os.environ.get("TMPDIR") or tempfile.gettempdir()
+        src = str(Path(gaterun.__file__).resolve().parent.parent)
+        script = f"""
+import ctypes, json, os, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, {src!r})
+from landing_queue import gaterun
+uid, gid = os.getuid(), os.getgid()
+os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNS | os.CLONE_NEWNET)
+for name, text in (("setgroups", "deny"), ("uid_map", f"0 {{uid}} 1"),
+                   ("gid_map", f"0 {{gid}} 1")):
+    with open(f"/proc/self/{{name}}", "w") as out:
+        out.write(text)
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mount.argtypes = [ctypes.c_char_p] * 3 + [ctypes.c_ulong, ctypes.c_void_p]
+def mount(source, target, kind, flags):
+    if libc.mount(source, target.encode(), kind, flags, None):
+        raise OSError(ctypes.get_errno(), "mount " + target)
+mount(None, "/", None, 0x4000 | (1 << 18))          # MS_REC | MS_PRIVATE
+root = tempfile.mkdtemp(dir={base!r})
+mount(b"tmpfs", root, b"tmpfs", 0)
+open(root + "/ns", "w").close()
+mount(b"/proc/self/ns/net", root + "/ns", None, 0x1000)   # MS_BIND
+mounts = gaterun.mount_points(Path("/proc/self/mountinfo"))
+print(json.dumps({{"point": root + "/ns",
+                   "roots": [r for _, r, p in mounts if p == root + "/ns"],
+                   "inode": os.stat("/proc/self/ns/net").st_ino}}))
+"""
+        done = subprocess.run([sys.executable, "-I", "-c", script], capture_output=True,
+                              text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        said = json.loads(done.stdout)
+        self.assertEqual(said["roots"], [f"net:[{said['inode']}]"])
 
     def test_pid_1_s_real_mounts_parse(self) -> None:
         mounts = gaterun.mount_points(Path("/proc/1/mountinfo"))
