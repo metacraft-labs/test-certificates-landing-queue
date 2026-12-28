@@ -49,7 +49,7 @@ from landing_queue import gatecall
 
 #: The chain copy's directory mode, and its files'.
 CHAIN_MODE = 0o750
-CHAIN_FILE_MODE = 0o440
+CHAIN_FILE_MODE = 0o550
 #: The wrappers' directory mode, and the wrapper's.
 WRAPPERS_MODE = 0o700
 WRAPPER_MODE = 0o500
@@ -214,7 +214,8 @@ def chain_digest(chain: Path, spec: ChainSpec) -> str:
 def copy_chain(source: Path, chain: Path, spec: ChainSpec, group: int | None = None) -> None:
     """Copy each of ``spec``'s files that ``source`` holds (the managed
     hooks the queue captured, never a live hooks directory) into
-    ``chain``, mode 0440, after removing everything ``chain`` held. One
+    ``chain``, mode 0550 (the dispatcher execs the files after
+    the first), after removing everything ``chain`` held. One
     missing is left out: the check before each push, against the pin,
     refuses then (:func:`chain_digest`).
 

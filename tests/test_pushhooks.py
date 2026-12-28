@@ -136,11 +136,15 @@ class Fixture(unittest.TestCase):
 
 
 class ChainTest(Fixture):
-    def test_the_copy_holds_only_the_pre_push_hooks_mode_0440(self) -> None:
+    def test_the_copy_holds_only_the_pre_push_hooks_mode_0550(self) -> None:
+        # Executable: the managed dispatcher (pre-push) execs
+        # pre-push.repro-local and pre-push.repro-managed directly, and
+        # refuses a managed hook that is not executable.
         self.assertEqual(sorted(os.listdir(self.chain)),
                          ["pre-push", "pre-push.repro-local", "pre-push.repro-managed"])
         for name in os.listdir(self.chain):
-            self.assertEqual((self.chain / name).stat().st_mode & 0o777, 0o440)
+            self.assertEqual((self.chain / name).stat().st_mode & 0o777, 0o550)
+            self.assertTrue(os.access(self.chain / name, os.X_OK), name)
             self.assertEqual((self.chain / name).read_bytes(),
                              (self.source / name).read_bytes())
 
@@ -167,7 +171,7 @@ class ChainTest(Fixture):
     def write_in_chain(self, name: str, text: str) -> None:
         (self.chain / name).chmod(0o640)
         (self.chain / name).write_text(text)
-        (self.chain / name).chmod(0o440)
+        (self.chain / name).chmod(0o550)
 
     def test_each_other_pre_push_file_refuses_and_is_named(self) -> None:
         for name in ("pre-push.legacy", "pre-push.local", "pre-push.repro-managed.orig",

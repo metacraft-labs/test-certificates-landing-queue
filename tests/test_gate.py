@@ -1614,7 +1614,7 @@ class QueuePushTest(GateFixture):
         def rewrite_chain() -> None:
             chain_hook.chmod(0o640)
             chain_hook.write_text(chain_hook.read_text() + "true\n")
-            chain_hook.chmod(0o440)
+            chain_hook.chmod(0o550)
 
         def plant_wrapper() -> None:
             (hooks.wrappers / "post-merge").write_text("#!/bin/sh\n")
