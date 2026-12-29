@@ -1022,7 +1022,9 @@ pkgs.testers.runNixOSTest {
         for mode, args, path in (
             ("thread", "/srv/stray/thread.sock", "/srv/stray/thread.sock"),
             ("orphan", "/srv/stray/orphan.sock", "/srv/stray/orphan.sock"),
-            ("rename", "/run/lq-hidden.sock /srv/stray/renamed.sock",
+            # Bound under /root (hidden, and on the root file system like
+            # /srv: rename(2) cannot cross file systems, so not /run).
+            ("rename", "/root/lq-hidden.sock /srv/stray/renamed.sock",
              "/srv/stray/renamed.sock"),
         ):
             unit = f"lq-test-sockhide-{mode}"
